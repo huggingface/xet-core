@@ -382,7 +382,11 @@ impl DiskCache {
         }
 
         // check if we already contain the range
-        while let Some(cache_item) = self.state.read().await.find_match(key, range) {
+        loop {
+            // the read guard must be dropped before validate_match, which takes the write lock to remove a stale item
+            let Some(cache_item) = self.state.read().await.find_match(key, range) else {
+                break;
+            };
             if self.validate_match(key, range, chunk_byte_indices, data, &cache_item).await? {
                 return Ok(());
             }
@@ -821,6 +825,7 @@ impl ChunkCache for DiskCache {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::time::Duration;
 
     use rand::SeedableRng;
     use rand::rngs::StdRng;
@@ -973,6 +978,37 @@ mod tests {
         let (key, range, offsets, data) = it.next().unwrap();
         assert!(cache.put(&key, &range, &offsets, &data).await.is_ok());
         assert!(cache.put(&key, &range, &offsets, &data).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_put_over_stale_item_does_not_deadlock() {
+        let cache_root = TempDir::new().unwrap();
+        let config = CacheConfig {
+            cache_directory: cache_root.path().to_path_buf(),
+            cache_size: DEFAULT_CHUNK_CACHE_CAPACITY,
+        };
+        let xet_config = XetConfig::new();
+        let cache = DiskCache::initialize(&xet_config, &config).unwrap();
+        let mut it = RandomEntryIterator::std_from_seed(RANDOM_SEED);
+        let (key, range, offsets, data) = it.next().unwrap();
+        let (other_key, other_range, other_offsets, other_data) = it.next().unwrap();
+        cache.put(&key, &range, &offsets, &data).await.unwrap();
+        cache.put(&other_key, &other_range, &other_offsets, &other_data).await.unwrap();
+
+        let cache_item = cache.state.read().await.find_match(&key, &range).unwrap();
+        std::fs::remove_file(cache.item_path(&key, &cache_item).unwrap()).unwrap();
+
+        let timeout = Duration::from_secs(5);
+        let put_result = tokio::time::timeout(timeout, cache.put(&key, &range, &offsets, &data))
+            .await
+            .expect("put over a stale item deadlocked");
+        assert!(put_result.is_ok(), "{put_result:?}");
+
+        let get_result = tokio::time::timeout(timeout, cache.get(&other_key, &other_range))
+            .await
+            .expect("get after a put over a stale item deadlocked");
+        assert_eq!(get_result.unwrap().unwrap().data, other_data);
+        assert_eq!(cache.get(&key, &range).await.unwrap().unwrap().data, data);
     }
 
     #[tokio::test]
