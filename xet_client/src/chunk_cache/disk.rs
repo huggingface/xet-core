@@ -999,10 +999,10 @@ mod tests {
         std::fs::remove_file(cache.item_path(&key, &cache_item).unwrap()).unwrap();
 
         let timeout = Duration::from_secs(5);
-        let put_result = tokio::time::timeout(timeout, cache.put(&key, &range, &offsets, &data))
+        tokio::time::timeout(timeout, cache.put(&key, &range, &offsets, &data))
             .await
-            .expect("put over a stale item deadlocked");
-        assert!(put_result.is_ok(), "{put_result:?}");
+            .expect("put over a stale item deadlocked")
+            .unwrap();
 
         let get_result = tokio::time::timeout(timeout, cache.get(&other_key, &other_range))
             .await
