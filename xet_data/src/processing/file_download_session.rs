@@ -403,7 +403,7 @@ impl FileDownloadSession {
         let n_bytes = reconstructor.reconstruct_to_writer(writer).await?;
 
         let expected_size = match range {
-            Some(r) if r.end < u64::MAX => Some(r.end - r.start),
+            Some(r) if r.end < u64::MAX => Some(file_info.file_size().map_or(r.end, |size| r.end.min(size)) - r.start),
             None => file_info.file_size(),
             _ => None,
         };

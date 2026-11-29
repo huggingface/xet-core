@@ -117,6 +117,14 @@ mod tests {
         assert_eq!(buf, h.data[50..=149]);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_writer_range_past_end() {
+        let h = setup().await;
+        let (n_bytes, buf) = writer_download(&h.session, &h.xfi, 8000..9000).await;
+        assert_eq!(n_bytes, 192);
+        assert_eq!(buf, h.data[8000..]);
+    }
+
     // ── download_stream_range with various range types ───────────────────────
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -138,6 +146,13 @@ mod tests {
         let h = setup().await;
         let collected = stream_download(&h.session, &h.xfi, ..128).await;
         assert_eq!(collected, h.data[..128]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_stream_range_past_end() {
+        let h = setup().await;
+        let collected = stream_download(&h.session, &h.xfi, 8000..9000).await;
+        assert_eq!(collected, h.data[8000..]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
