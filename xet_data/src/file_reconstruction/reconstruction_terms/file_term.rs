@@ -29,7 +29,7 @@ pub struct FileTerm {
     // Absolute chunk range within the full xorb.  Doesn't account for only a partial xorb being downloaded.
     pub xorb_chunk_range: ChunkRange,
 
-    // The index of the (chunk index, byte offset) pair in the xorb block that starts this file term.
+    // The index of the (chunk index, chunk data) pair in the xorb block that starts this file term.
     pub xorb_block_start_index: usize,
 
     // The byte offset into the first range of the xorb block should this term not start on a chunk boundary.
@@ -43,13 +43,18 @@ pub struct FileTerm {
 }
 
 impl FileTerm {
-    pub fn extract_bytes(&self, xorb_block_data: &XorbBlockData) -> Bytes {
-        let (_, start_byte_offset) = xorb_block_data.chunk_offsets[self.xorb_block_start_index];
-        let start_byte_offset = start_byte_offset + self.offset_into_first_range as usize;
+    pub fn extract_bytes(&self, xorb_block_data: &XorbBlockData) -> (Bytes, Vec<u32>) {
+        let chunk_count = (self.xorb_chunk_range.end - self.xorb_chunk_range.start) as usize;
+        let chunk_end_index = self.xorb_block_start_index + chunk_count;
+        let chunks = &xorb_block_data.chunks[self.xorb_block_start_index..chunk_end_index];
+
+        let start_byte_offset = chunks[0].1.offset + self.offset_into_first_range as usize;
         let expected_size = (self.byte_range.end - self.byte_range.start) as usize;
         let end_byte_offset = start_byte_offset + expected_size;
 
-        xorb_block_data.data.slice(start_byte_offset..end_byte_offset)
+        let chunk_lengths = chunks.iter().map(|(_, chunk)| chunk.size as u32).collect();
+
+        (xorb_block_data.data.slice(start_byte_offset..end_byte_offset), chunk_lengths)
     }
 
     /// Get a future that will retrieve and extract the data bytes for this file term.
@@ -67,8 +72,8 @@ impl FileTerm {
     ) -> Result<DataFuture> {
         // Fast path: data already cached, no need to spawn a task.
         if let Some(xorb_block_data) = self.xorb_block.data.get() {
-            let bytes = self.extract_bytes(xorb_block_data);
-            return Ok(Box::pin(async move { Ok(bytes) }));
+            let data = self.extract_bytes(xorb_block_data);
+            return Ok(Box::pin(async move { Ok(data) }));
         }
 
         let file_term = self.clone();
@@ -101,7 +106,7 @@ struct FileTermEntry {
     offset_into_first_range: u64,
     /// Index into the `xorb_blocks` / `xorb_block_retrieval_urls` vectors.
     xorb_block_index: usize,
-    /// Flattened index into the xorb block's `chunk_offsets` for this term's start chunk.
+    /// Flattened index into the xorb block's `chunks` for this term's start chunk.
     xorb_block_start_index: usize,
 }
 
@@ -255,7 +260,7 @@ pub async fn retrieve_file_term_block(
             uncompressed_size: term.unpacked_length as usize,
         });
 
-        // Compute the flattened index into the block's chunk_offsets for this term's
+        // Compute the flattened index into the block's chunks for this term's
         // starting chunk. This accounts for disjoint chunk ranges in multi-range blocks.
         //
         // The term_contained check above guarantees term.range.start falls within one of
@@ -490,11 +495,16 @@ mod tests {
                 .get_data_task(ctx.clone(), dyn_client.clone(), None, None)
                 .await
                 .unwrap();
-            let data = data_future.await.unwrap();
+            let (data, chunk_lengths) = data_future.await.unwrap();
 
-            // Verify the data size matches the byte range.
+            // Verify the data size and original chunk metadata.
             let expected_size = (file_term.byte_range.end - file_term.byte_range.start) as usize;
             assert_eq!(data.len(), expected_size, "Term {term_count} data size mismatch");
+            assert_eq!(
+                chunk_lengths.len(),
+                (file_term.xorb_chunk_range.end - file_term.xorb_chunk_range.start) as usize
+            );
+            assert!(chunk_lengths.iter().all(|&size| size == TEST_CHUNK_SIZE as u32));
 
             reconstructed_data.extend_from_slice(&data);
 
