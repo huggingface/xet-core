@@ -290,7 +290,7 @@ impl DataWriter for SequentialWriter {
             let result = async {
                 run_state.check_error()?;
 
-                let data = data_future.await?;
+                let (data, _chunk_lengths) = data_future.await?;
 
                 if data.len() as u64 != expected_size {
                     return Err(FileReconstructionError::InternalWriterError(format!(
@@ -607,7 +607,8 @@ mod tests {
     }
 
     fn immediate_future(data: Bytes) -> DataFuture {
-        Box::pin(async move { Ok(data) })
+        let chunk_lengths = vec![data.len() as u32];
+        Box::pin(async move { Ok((data, chunk_lengths)) })
     }
 
     #[tokio::test]
@@ -656,13 +657,13 @@ mod tests {
         // Create futures that resolve with delays
         let f0: DataFuture = Box::pin(async {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            Ok(Bytes::from("Hello"))
+            Ok((Bytes::from("Hello"), vec![5]))
         });
         let f1: DataFuture = Box::pin(async {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            Ok(Bytes::from(" "))
+            Ok((Bytes::from(" "), vec![1]))
         });
-        let f2: DataFuture = Box::pin(async { Ok(Bytes::from("World")) });
+        let f2: DataFuture = Box::pin(async { Ok((Bytes::from("World"), vec![5])) });
 
         writer.set_next_term_data_source(FileRange::new(0, 5), None, f0).await.unwrap();
         writer.set_next_term_data_source(FileRange::new(5, 6), None, f1).await.unwrap();
@@ -960,13 +961,13 @@ mod tests {
         // Create futures that resolve with different delays
         let f0: DataFuture = Box::pin(async {
             tokio::time::sleep(Duration::from_millis(30)).await;
-            Ok(Bytes::from("A"))
+            Ok((Bytes::from("A"), vec![1]))
         });
         let f1: DataFuture = Box::pin(async {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            Ok(Bytes::from("B"))
+            Ok((Bytes::from("B"), vec![1]))
         });
-        let f2: DataFuture = Box::pin(async { Ok(Bytes::from("C")) });
+        let f2: DataFuture = Box::pin(async { Ok((Bytes::from("C"), vec![1])) });
 
         writer.set_next_term_data_source(FileRange::new(0, 1), None, f0).await.unwrap();
         writer.set_next_term_data_source(FileRange::new(1, 2), None, f1).await.unwrap();

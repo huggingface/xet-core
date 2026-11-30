@@ -7,11 +7,12 @@ use xet_runtime::utils::adjustable_semaphore::AdjustableSemaphorePermit;
 
 use super::super::Result;
 
-/// A future that produces the data bytes to be written.
+/// A future that produces data bytes and the original lengths of their constituent chunks.
+/// The chunk lengths may cover more bytes than the returned data when a range starts or ends mid-chunk.
 #[cfg(not(target_family = "wasm"))]
-pub type DataFuture = Pin<Box<dyn Future<Output = Result<Bytes>> + Send + 'static>>;
+pub type DataFuture = Pin<Box<dyn Future<Output = Result<(Bytes, Vec<u32>)>> + Send + 'static>>;
 #[cfg(target_family = "wasm")]
-pub type DataFuture = Pin<Box<dyn Future<Output = Result<Bytes>> + 'static>>;
+pub type DataFuture = Pin<Box<dyn Future<Output = Result<(Bytes, Vec<u32>)>> + 'static>>;
 
 #[cfg_attr(not(target_family = "wasm"), async_trait::async_trait)]
 #[cfg_attr(target_family = "wasm", async_trait::async_trait(?Send))]
