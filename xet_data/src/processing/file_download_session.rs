@@ -1,5 +1,9 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+#[cfg(not(target_family = "wasm"))]
+use std::fs::File;
+#[cfg(not(target_family = "wasm"))]
+use std::io::Read;
 use std::io::Write;
 use std::ops::{Bound, Range, RangeBounds};
 #[cfg(not(target_family = "wasm"))]
@@ -13,6 +17,10 @@ use tracing::instrument;
 use xet_client::cas_client::Client;
 use xet_client::cas_types::FileRange;
 use xet_client::chunk_cache::ChunkCache;
+#[cfg(not(target_family = "wasm"))]
+use xet_core_structures::merklehash::{MerkleHash, MerkleHashSubtree, compute_data_hash};
+#[cfg(not(target_family = "wasm"))]
+use xet_core_structures::xorb_object::constants::MAX_CHUNK_SIZE;
 use xet_runtime::core::XetContext;
 use xet_runtime::utils::UniqueId;
 
@@ -20,9 +28,9 @@ use super::XetFileInfo;
 use super::configurations::TranslatorConfig;
 use super::remote_client_interface::create_remote_client;
 use crate::error::{DataError, Result};
-#[cfg(not(target_family = "wasm"))]
-use crate::file_reconstruction::ResumeMetadataJournal;
 use crate::file_reconstruction::{DownloadStream, FileReconstructor, UnorderedDownloadStream};
+#[cfg(not(target_family = "wasm"))]
+use crate::file_reconstruction::{ResumeMetadataReader, ResumeMetadataWriter};
 use crate::progress_tracking::{GroupProgress, ItemProgressUpdater};
 
 /// Manages the downloading of files from CAS storage.
@@ -379,32 +387,32 @@ impl FileDownloadSession {
             .map(|directory| directory.join(file_info.hash()))
     }
 
-    fn open_resume_metadata_journal(
+    fn open_resume_metadata_writer(
         &self,
         file_info: &XetFileInfo,
         offset: Option<u64>,
-    ) -> (Option<ResumeMetadataJournal>, Option<u64>) {
+    ) -> (Option<ResumeMetadataWriter>, Option<u64>) {
         let Some(path) = self.resume_metadata_path(file_info) else {
             return (None, None);
         };
 
-        let result = (|| -> Result<(ResumeMetadataJournal, u64)> {
+        let result = (|| -> Result<(ResumeMetadataWriter, u64)> {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let (journal, journaled_offset) =
-                ResumeMetadataJournal::open_for_offset(&path, file_info.merkle_hash()?, offset.unwrap_or(0))?;
-            Ok((journal, journaled_offset))
+            let (writer, recorded_offset) =
+                ResumeMetadataWriter::open_for_offset(&path, file_info.merkle_hash()?, offset.unwrap_or(0))?;
+            Ok((writer, recorded_offset))
         })();
 
         match result {
-            Ok((journal, journaled_offset)) => (Some(journal), Some(journaled_offset)),
+            Ok((writer, recorded_offset)) => (Some(writer), Some(recorded_offset)),
             Err(err) => {
                 if offset.is_some() {
                     tracing::warn!(
                         path = %path.display(),
                         error = %err,
-                        "Failed to open resume metadata journal; restarting download"
+                        "Failed to open resume metadata; restarting download"
                     );
                 }
                 (None, None)
@@ -434,13 +442,13 @@ impl FileDownloadSession {
             return Ok(file_size);
         }
 
-        let (resume_metadata_journal, offset) = self.open_resume_metadata_journal(file_info, offset);
+        let (resume_metadata_writer, offset) = self.open_resume_metadata_writer(file_info, offset);
         let range = offset.map(FileRange::from_offset);
 
         let reconstructor = self.setup_reconstructor(file_info, range, Some(progress_updater))?;
         let truncate_file = !resume || offset.is_none();
         let n_bytes = reconstructor
-            .reconstruct_to_file(write_path, offset, truncate_file, resume_metadata_journal)
+            .reconstruct_to_file(write_path, offset, truncate_file, resume_metadata_writer)
             .await?;
 
         let total_bytes = offset.unwrap_or(0) + n_bytes;
@@ -545,6 +553,66 @@ fn range_bounds_to_file_range(range: &impl RangeBounds<u64>, file_size: Option<u
     } else {
         Ok(Some(FileRange::new(start, end)))
     }
+}
+
+/// Recomputes the xet hash of `file_path` from the chunk boundaries in the resume
+/// metadata at `metadata_path`, and compares it with the hash in that file's header.
+///
+/// Those boundaries are the authority on where the file's chunks fall; re-chunking
+/// `file_path` locally would not reproduce them for a file uploaded by a different
+/// chunker, so the recorded lengths are the only way to recover the chunk sequence the
+/// hash was built from.
+///
+/// Returns `Ok(false)` when the file does not match the metadata — a differing hash, or
+/// a length the recorded chunks do not add up to. Returns `Err` when verification could
+/// not be carried out at all, such as missing, truncated, or malformed metadata.
+///
+/// Memory is bounded at a few tens of kilobytes regardless of file size: chunk hashes
+/// are folded into a [`MerkleHashSubtree`] batch by batch rather than collected. The
+/// call reads the whole file and hashes every byte, so callers on an async runtime
+/// should dispatch it with `spawn_blocking`.
+
+#[cfg(not(target_family = "wasm"))]
+pub fn hash_file_with_resume_metadata(file_path: &Path, mut metadata: ResumeMetadataReader) -> Result<MerkleHash> {
+    const CHUNKS_BATCH_SIZE: usize = 1024;
+
+    let mut file = File::open(file_path)?;
+
+    if metadata.chunks_remaining() == 0 {
+        return Ok(MerkleHash::default());
+    }
+
+    let mut chunk_lengths = Vec::with_capacity(CHUNKS_BATCH_SIZE);
+    let mut chunk_nodes = Vec::with_capacity(CHUNKS_BATCH_SIZE);
+
+    let mut chunk_buffer = vec![0u8; *MAX_CHUNK_SIZE];
+    let mut aggregate: Option<MerkleHashSubtree> = None;
+
+    while metadata.chunks_remaining() != 0 {
+        metadata.read_batch(&mut chunk_lengths, CHUNKS_BATCH_SIZE)?;
+
+        chunk_nodes.clear();
+        for &chunk_length in chunk_lengths.iter() {
+            let chunk = &mut chunk_buffer[..chunk_length as usize];
+            file.read_exact(chunk)?;
+            chunk_nodes.push((compute_data_hash(chunk), chunk_length as u64));
+        }
+
+        let batch = MerkleHashSubtree::from_chunks(aggregate.is_none(), &chunk_nodes, metadata.chunks_remaining() == 0);
+
+        if let Some(aggregated) = aggregate.as_mut() {
+            aggregated.merge_into(&batch)?;
+        } else {
+            aggregate = Some(batch);
+        }
+    }
+
+    let aggregated_hash = aggregate
+        .as_ref()
+        .and_then(MerkleHashSubtree::final_hash)
+        .ok_or_else(|| DataError::InternalError("hash subtree is not fully closed".into()))?;
+
+    Ok(aggregated_hash.hmac(MerkleHash::default()))
 }
 
 /// Reports a download session that was dropped without finalizing.

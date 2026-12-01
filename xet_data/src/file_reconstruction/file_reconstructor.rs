@@ -20,7 +20,7 @@ use xet_runtime::utils::ClosureGuard;
 use xet_runtime::utils::adjustable_semaphore::AdjustableSemaphore;
 
 #[cfg(not(target_family = "wasm"))]
-use super::data_writer::resume_metadata_journal::ResumeMetadataJournal;
+use super::data_writer::resume_metadata::ResumeMetadataWriter;
 use super::data_writer::{DataWriter, DownloadStream, SequentialWriter, UnorderedDownloadStream};
 use super::error::{FileReconstructionError, Result};
 use super::reconstruction_terms::ReconstructionTermManager;
@@ -134,7 +134,7 @@ impl FileReconstructor {
     /// When `write_offset` is `Some(offset)`, writing begins at that byte
     /// position regardless of the byte range. When `None`, writing begins at
     /// the byte range start (or 0 for a full-file reconstruction).
-    /// When `resume_metadata_journal` is provided, original chunk lengths are
+    /// When `resume_metadata_writer` is provided, original chunk lengths are
     /// recorded after each corresponding term is written.
     #[cfg(not(target_family = "wasm"))]
     pub async fn reconstruct_to_file(
@@ -142,7 +142,7 @@ impl FileReconstructor {
         path: &Path,
         write_offset: Option<u64>,
         truncate_file: bool,
-        resume_metadata_journal: Option<ResumeMetadataJournal>,
+        resume_metadata_writer: Option<ResumeMetadataWriter>,
     ) -> Result<u64> {
         info!(
             file_hash = %self.file_hash,
@@ -171,7 +171,7 @@ impl FileReconstructor {
             file,
             self.config.use_vectored_write,
             run_state.clone(),
-            resume_metadata_journal,
+            resume_metadata_writer,
         );
 
         self.run(data_writer, run_state, false).await
@@ -495,7 +495,7 @@ mod tests {
     use xet_runtime::config::XetConfig;
     use xet_runtime::core::XetContext;
 
-    use super::super::data_writer::resume_metadata_journal::{RESUME_METADATA_JOURNAL_PREFIX, RESUME_METADATA_VERSION};
+    use super::super::data_writer::resume_metadata::{RESUME_METADATA_PREFIX, RESUME_METADATA_VERSION};
     use super::*;
     use crate::progress_tracking::ItemProgressUpdater;
 
@@ -1315,29 +1315,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_reconstruct_to_file_with_resume_metadata_journal() {
+    async fn test_reconstruct_to_file_with_resume_metadata_writer() {
         let (client, file_contents) = setup_test_file(&[(1, (0, 3))]).await;
         assert_eq!(file_contents.terms.len(), 1);
         assert_eq!(file_contents.data.len(), 3 * TEST_CHUNK_SIZE);
         let temp_dir = tempfile::tempdir().unwrap();
         let file_path = temp_dir.path().join("output.bin");
-        let journal_path = temp_dir.path().join("resume.metadata");
-        let journal = ResumeMetadataJournal::open(&journal_path, file_contents.file_hash).unwrap();
+        let metadata_path = temp_dir.path().join("resume.metadata");
+        let writer = ResumeMetadataWriter::open(&metadata_path, file_contents.file_hash).unwrap();
 
         FileReconstructor::new(&XetContext::default().unwrap(), &(client as Arc<dyn Client>), file_contents.file_hash)
-            .reconstruct_to_file(&file_path, None, false, Some(journal))
+            .reconstruct_to_file(&file_path, None, false, Some(writer))
             .await
             .unwrap();
 
         assert_eq!(std::fs::read(file_path).unwrap(), file_contents.data);
 
-        let mut expected_journal = RESUME_METADATA_JOURNAL_PREFIX.to_vec();
-        expected_journal.push(RESUME_METADATA_VERSION);
-        expected_journal.extend_from_slice(file_contents.file_hash.as_bytes());
+        let mut expected_metadata = RESUME_METADATA_PREFIX.to_vec();
+        expected_metadata.push(RESUME_METADATA_VERSION);
+        expected_metadata.extend_from_slice(file_contents.file_hash.as_bytes());
         for _ in 0..3 {
-            expected_journal.extend_from_slice(&(TEST_CHUNK_SIZE as u32).to_be_bytes());
+            expected_metadata.extend_from_slice(&(TEST_CHUNK_SIZE as u32).to_be_bytes());
         }
-        assert_eq!(std::fs::read(journal_path).unwrap(), expected_journal);
+        assert_eq!(std::fs::read(metadata_path).unwrap(), expected_metadata);
     }
 
     // ==================== File Output Specific Tests ====================
