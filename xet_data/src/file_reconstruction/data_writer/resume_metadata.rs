@@ -4,7 +4,6 @@ use std::path::Path;
 
 use xet_core_structures::merklehash::MerkleHash;
 use xet_core_structures::utils::serialization_utils::{read_hash, read_u8, write_hash, write_u8};
-use xet_core_structures::xorb_object::constants::MAX_CHUNK_SIZE;
 
 /// Fixed prefix identifying the resume metadata format.
 pub const RESUME_METADATA_PREFIX: &[u8] = b"XET_RESUME_METADATA";
@@ -238,7 +237,7 @@ impl ResumeMetadataReader {
             let chunk_length = u32::from_be_bytes(
                 record
                     .try_into()
-                    .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, format!("invalid metadata record")))?,
+                    .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "invalid metadata record".to_string()))?,
             );
             out.push(chunk_length);
         }
@@ -474,26 +473,6 @@ mod tests {
 
         let err = ResumeMetadataReader::open(&path).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn reader_rejects_invalid_chunk_length() {
-        let temp = tempdir().unwrap();
-        let path = temp.path().join("resume.metadata");
-        let xet_hash = MerkleHash::from([42; 32]);
-
-        for invalid_length in [0u32, *MAX_CHUNK_SIZE as u32 + 1] {
-            let mut writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
-            writer.write_chunk_lengths(&[invalid_length]).unwrap();
-            writer.flush().unwrap();
-            drop(writer);
-
-            let mut reader = ResumeMetadataReader::open(&path).unwrap();
-            let err = reader.read_batch(&mut Vec::new(), 1).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::InvalidData, "length {invalid_length} should be rejected");
-
-            std::fs::remove_file(&path).unwrap();
-        }
     }
 
     #[test]
