@@ -91,11 +91,7 @@ impl ResumeMetadataJournal {
     ///
     /// Returns the accumulated byte length. Entries beyond that point are truncated, and the
     /// writer is positioned immediately after the last retained chunk length.
-    pub fn open_for_offset(
-        path: impl AsRef<Path>,
-        xet_hash: MerkleHash,
-        offset: usize,
-    ) -> std::io::Result<(Self, usize)> {
+    pub fn open_for_offset(path: impl AsRef<Path>, xet_hash: MerkleHash, offset: u64) -> std::io::Result<(Self, u64)> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -122,7 +118,7 @@ impl ResumeMetadataJournal {
             ));
         }
 
-        let mut accumulated = 0usize;
+        let mut accumulated = 0u64;
         let mut journal_position = RESUME_METADATA_HEADER_LEN as u64;
         loop {
             let mut length_bytes = [0u8; 4];
@@ -132,7 +128,7 @@ impl ResumeMetadataJournal {
                 Err(err) => return Err(err),
             }
 
-            let chunk_length = u32::from_be_bytes(length_bytes) as usize;
+            let chunk_length = u32::from_be_bytes(length_bytes) as u64;
             if chunk_length > offset - accumulated {
                 break;
             }

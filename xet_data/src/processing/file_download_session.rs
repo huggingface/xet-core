@@ -20,6 +20,8 @@ use super::XetFileInfo;
 use super::configurations::TranslatorConfig;
 use super::remote_client_interface::create_remote_client;
 use crate::error::{DataError, Result};
+#[cfg(not(target_family = "wasm"))]
+use crate::file_reconstruction::ResumeMetadataJournal;
 use crate::file_reconstruction::{DownloadStream, FileReconstructor, UnorderedDownloadStream};
 use crate::progress_tracking::{GroupProgress, ItemProgressUpdater};
 
@@ -31,6 +33,8 @@ pub struct FileDownloadSession {
     ctx: XetContext,
     client: Arc<dyn Client>,
     chunk_cache: Option<Arc<dyn ChunkCache>>,
+    #[cfg(not(target_family = "wasm"))]
+    resume_metadata_directory: Option<PathBuf>,
     progress: Arc<GroupProgress>,
     active_stream_abort_callbacks: Mutex<HashMap<UniqueId, Box<dyn Fn() + Send + Sync>>>,
     finalized: AtomicBool,
@@ -47,6 +51,15 @@ impl FileDownloadSession {
 
         let ctx = config.ctx.clone();
         let client = create_remote_client(&config, &session_id, false).await?;
+        #[cfg(not(target_family = "wasm"))]
+        let resume_metadata_directory = Some(
+            config
+                .shard_cache_directory
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(std::env::temp_dir)
+                .join("resume_metadata"),
+        );
         let progress = Arc::new(GroupProgress::with_speed_config(
             ctx.config.data.progress_update_speed_sampling_window,
             ctx.config.data.progress_update_speed_min_observations,
@@ -56,6 +69,8 @@ impl FileDownloadSession {
             ctx,
             client,
             chunk_cache,
+            #[cfg(not(target_family = "wasm"))]
+            resume_metadata_directory,
             progress,
             active_stream_abort_callbacks: Mutex::new(HashMap::new()),
             finalized: AtomicBool::new(false),
@@ -83,6 +98,8 @@ impl FileDownloadSession {
             ctx: ctx.clone(),
             client,
             chunk_cache,
+            #[cfg(not(target_family = "wasm"))]
+            resume_metadata_directory: None,
             progress,
             active_stream_abort_callbacks: Mutex::new(HashMap::new()),
             finalized: AtomicBool::new(false),
@@ -356,6 +373,45 @@ impl FileDownloadSession {
         Ok((id, n_bytes))
     }
 
+    fn resume_metadata_path(&self, file_info: &XetFileInfo) -> Option<PathBuf> {
+        self.resume_metadata_directory
+            .as_ref()
+            .map(|directory| directory.join(file_info.hash()))
+    }
+
+    fn open_resume_metadata_journal(
+        &self,
+        file_info: &XetFileInfo,
+        offset: Option<u64>,
+    ) -> (Option<ResumeMetadataJournal>, Option<u64>) {
+        let Some(path) = self.resume_metadata_path(file_info) else {
+            return (None, None);
+        };
+
+        let result = (|| -> Result<(ResumeMetadataJournal, u64)> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let (journal, journaled_offset) =
+                ResumeMetadataJournal::open_for_offset(&path, file_info.merkle_hash()?, offset.unwrap_or(0))?;
+            Ok((journal, journaled_offset))
+        })();
+
+        match result {
+            Ok((journal, journaled_offset)) => (Some(journal), Some(journaled_offset)),
+            Err(err) => {
+                if offset.is_some() {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "Failed to open resume metadata journal; restarting download"
+                    );
+                }
+                (None, None)
+            },
+        }
+    }
+
     async fn download_file_with_id(
         &self,
         file_info: &XetFileInfo,
@@ -371,7 +427,6 @@ impl FileDownloadSession {
         } else {
             None
         };
-        let range = offset.map(FileRange::from_offset);
 
         if let (Some(offset), Some(file_size)) = (offset, file_info.file_size())
             && offset >= file_size
@@ -379,8 +434,15 @@ impl FileDownloadSession {
             return Ok(file_size);
         }
 
+        let (resume_metadata_journal, offset) = self.open_resume_metadata_journal(file_info, offset);
+        let range = offset.map(FileRange::from_offset);
+
         let reconstructor = self.setup_reconstructor(file_info, range, Some(progress_updater))?;
-        let n_bytes = reconstructor.reconstruct_to_file(write_path, offset, !resume, None).await?;
+        let truncate_file = !resume || offset.is_none();
+        let n_bytes = reconstructor
+            .reconstruct_to_file(write_path, offset, truncate_file, resume_metadata_journal)
+            .await?;
+
         let total_bytes = offset.unwrap_or(0) + n_bytes;
         // Caller is responsible for cleaning up the file on error (consistent
         // with other error paths); see download_group.rs error handling.
@@ -392,6 +454,7 @@ impl FileDownloadSession {
                 actual: total_bytes,
             });
         }
+
         Ok(total_bytes)
     }
 }
