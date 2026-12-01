@@ -2,7 +2,7 @@
 mod data_writer;
 pub mod download_stream;
 #[cfg(not(target_family = "wasm"))]
-pub mod resume_metadata_journal;
+pub mod resume_metadata;
 mod sequential_writer;
 pub mod unordered_download_stream;
 mod unordered_writer;

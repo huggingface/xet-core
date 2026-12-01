@@ -17,7 +17,7 @@ use super::super::data_writer::{DataFuture, DataWriter};
 use super::super::run_state::RunState;
 use super::super::{FileReconstructionError, Result};
 #[cfg(not(target_family = "wasm"))]
-use super::resume_metadata_journal::ResumeMetadataJournal;
+use super::resume_metadata::ResumeMetadataWriter;
 use crate::progress_tracking::ItemProgressUpdater;
 
 // On macOS and Linux, writev(int fildes, const struct iovec *iov, int iovcnt) may return EINVAL if
@@ -60,7 +60,7 @@ struct SyncWriterThread {
     progress_updater: Option<Arc<ItemProgressUpdater>>,
     run_state: Arc<RunState>,
     pending: Option<SequentialRetrievalItem>,
-    resume_metadata_journal: Option<ResumeMetadataJournal>,
+    resume_metadata_writer: Option<ResumeMetadataWriter>,
     finished: bool,
 }
 
@@ -72,7 +72,7 @@ impl SyncWriterThread {
         bytes_written: Arc<AtomicU64>,
         progress_updater: Option<Arc<ItemProgressUpdater>>,
         run_state: Arc<RunState>,
-        resume_metadata_journal: Option<ResumeMetadataJournal>,
+        resume_metadata_writer: Option<ResumeMetadataWriter>,
     ) -> Self {
         Self {
             ctx,
@@ -81,7 +81,7 @@ impl SyncWriterThread {
             progress_updater,
             run_state,
             pending: None,
-            resume_metadata_journal,
+            resume_metadata_writer,
             finished: false,
         }
     }
@@ -153,8 +153,8 @@ impl SyncWriterThread {
     }
 
     fn write_chunk_lengths(&mut self, chunk_lengths: &[u32]) -> Result<()> {
-        if let Some(journal) = self.resume_metadata_journal.as_mut() {
-            journal.write_chunk_lengths(chunk_lengths)?;
+        if let Some(writer) = self.resume_metadata_writer.as_mut() {
+            writer.write_chunk_lengths(chunk_lengths)?;
         }
         Ok(())
     }
@@ -181,8 +181,8 @@ impl SyncWriterThread {
         debug_assert!(self.finished);
 
         writer.flush()?;
-        if let Some(journal) = self.resume_metadata_journal.as_mut() {
-            journal.flush()?;
+        if let Some(writer) = self.resume_metadata_writer.as_mut() {
+            writer.flush()?;
         }
         Ok(())
     }
@@ -233,7 +233,7 @@ impl SyncWriterThread {
                 updater.report_bytes_completed(written as u64);
             }
 
-            // Pop completed writes, journaling their chunks and releasing permits.
+            // Pop completed writes, recording their chunks and releasing permits.
             // For partial writes, slice the Bytes and retain the lengths until the term completes.
             let mut remaining = written;
             while remaining > 0 && !pending_writes.is_empty() {
@@ -252,8 +252,8 @@ impl SyncWriterThread {
         }
 
         writer.flush()?;
-        if let Some(journal) = self.resume_metadata_journal.as_mut() {
-            journal.flush()?;
+        if let Some(writer) = self.resume_metadata_writer.as_mut() {
+            writer.flush()?;
         }
         Ok(())
     }
@@ -441,7 +441,7 @@ impl SequentialWriter {
         writer: W,
         use_vectorized: bool,
         run_state: Arc<RunState>,
-        resume_metadata_journal: Option<ResumeMetadataJournal>,
+        resume_metadata_writer: Option<ResumeMetadataWriter>,
     ) -> Box<dyn DataWriter> {
         let (tx, rx) = unbounded_channel::<SequentialRetrievalItem>();
         let bytes_written = Arc::new(AtomicU64::new(0));
@@ -459,7 +459,7 @@ impl SequentialWriter {
                 bytes_written_clone,
                 progress_updater,
                 run_state_thread,
-                resume_metadata_journal,
+                resume_metadata_writer,
             );
             let result = if use_vectorized {
                 writer_thread.run_vectorized(writer)
@@ -493,7 +493,7 @@ mod tests {
     use xet_runtime::core::XetContext;
     use xet_runtime::utils::adjustable_semaphore::AdjustableSemaphore;
 
-    use super::super::resume_metadata_journal::{RESUME_METADATA_JOURNAL_PREFIX, RESUME_METADATA_VERSION};
+    use super::super::resume_metadata::{RESUME_METADATA_PREFIX, RESUME_METADATA_VERSION};
     use super::*;
 
     fn test_context() -> XetContext {
@@ -688,12 +688,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_resume_metadata_journal() {
+    async fn test_resume_metadata_writer() {
         for use_vectorized in [false, true] {
             let temp = tempdir().unwrap();
-            let journal_path = temp.path().join("resume.metadata");
+            let metadata_path = temp.path().join("resume.metadata");
             let xet_hash = MerkleHash::from([42; 32]);
-            let journal = ResumeMetadataJournal::open(&journal_path, xet_hash).unwrap();
+            let writer = ResumeMetadataWriter::open(&metadata_path, xet_hash).unwrap();
             let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
 
             let mut writer = if use_vectorized {
@@ -706,7 +706,7 @@ mod tests {
                     Box::new(test_writer),
                     true,
                     RunState::new_for_test(),
-                    Some(journal),
+                    Some(writer),
                 )
             } else {
                 SequentialWriter::new(
@@ -714,7 +714,7 @@ mod tests {
                     Box::new(SharedBuffer(buffer.clone())),
                     false,
                     RunState::new_for_test(),
-                    Some(journal),
+                    Some(writer),
                 )
             };
 
@@ -734,13 +734,13 @@ mod tests {
 
             assert_eq!(&*buffer.lock().unwrap(), b"Hello World");
 
-            let mut expected = RESUME_METADATA_JOURNAL_PREFIX.to_vec();
+            let mut expected = RESUME_METADATA_PREFIX.to_vec();
             expected.push(RESUME_METADATA_VERSION);
             expected.extend_from_slice(xet_hash.as_bytes());
             for length in [5u32, 1, 5] {
                 expected.extend_from_slice(&length.to_be_bytes());
             }
-            assert_eq!(std::fs::read(journal_path).unwrap(), expected);
+            assert_eq!(std::fs::read(metadata_path).unwrap(), expected);
         }
     }
 
