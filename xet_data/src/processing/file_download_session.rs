@@ -380,7 +380,7 @@ impl FileDownloadSession {
         }
 
         let reconstructor = self.setup_reconstructor(file_info, range, Some(progress_updater))?;
-        let n_bytes = reconstructor.reconstruct_to_file(write_path, offset, !resume).await?;
+        let n_bytes = reconstructor.reconstruct_to_file(write_path, offset, !resume, None).await?;
         let total_bytes = offset.unwrap_or(0) + n_bytes;
         // Caller is responsible for cleaning up the file on error (consistent
         // with other error paths); see download_group.rs error handling.

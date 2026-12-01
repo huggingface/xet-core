@@ -1,6 +1,8 @@
 #[allow(clippy::module_inception)]
 mod data_writer;
 pub mod download_stream;
+#[cfg(not(target_family = "wasm"))]
+pub mod resume_metadata_journal;
 mod sequential_writer;
 pub mod unordered_download_stream;
 mod unordered_writer;
