@@ -362,7 +362,7 @@ impl FileDownloadSession {
         let semaphore = self.ctx.common.file_download_semaphore.clone();
         let handle = runtime.spawn(async move {
             let _permit = semaphore.acquire().await?;
-            session.download_file_with_id(&file_info, &write_path, resume, id).await
+            session.download_file_verify_resumed(&file_info, &write_path, resume, id).await
         });
         Ok((id, handle))
     }
@@ -377,7 +377,7 @@ impl FileDownloadSession {
     ) -> Result<(UniqueId, u64)> {
         self.check_not_finalized()?;
         let id = UniqueId::new();
-        let n_bytes = self.download_file_with_id(file_info, write_path, resume, id).await?;
+        let n_bytes = self.download_file_verify_resumed(file_info, write_path, resume, id).await?;
         Ok((id, n_bytes))
     }
 
@@ -417,6 +417,66 @@ impl FileDownloadSession {
                 }
                 (None, None)
             },
+        }
+    }
+
+    async fn download_file_verify_resumed(
+        &self,
+        file_info: &XetFileInfo,
+        write_path: &Path,
+        resume: bool,
+        id: UniqueId,
+    ) -> Result<u64> {
+        let resume = resume && std::fs::metadata(write_path).is_ok_and(|m| m.len() > 0);
+        let mut total_bytes = self.download_file_with_id(file_info, write_path, resume, id).await?;
+        if !resume {
+            self.cleanup_metadata(file_info);
+            return Ok(total_bytes);
+        }
+
+        let metadata = match self.open_resume_metadata_reader(file_info) {
+            Ok(metadata) => metadata,
+            Err(e) => {
+                tracing::warn!(
+                    error = ?e,
+                    "Failed to load metadata, skip verification of resumed file"
+                );
+                self.cleanup_metadata(file_info);
+                return Ok(total_bytes);
+            }
+        };
+
+        let output_path = write_path.to_path_buf();
+        let actual_hash = self
+            .ctx
+            .runtime
+            .spawn_blocking(move || hash_file_with_resume_metadata(&output_path, metadata))
+            .await??;
+
+        if actual_hash.hex() != file_info.hash() {
+            tracing::warn!(
+                file_hash = %file_info.hash(),
+                actual_hash = %actual_hash,
+                "Resumed file hash mismatch; restarting download"
+            );
+            total_bytes = self.download_file_with_id(file_info, write_path, false, id).await?;
+        }
+
+        self.cleanup_metadata(file_info);
+        Ok(total_bytes)
+    }
+
+    fn open_resume_metadata_reader(&self, file_info: &XetFileInfo) -> Result<ResumeMetadataReader> {
+        let Some(metadata_path) = self.resume_metadata_path(file_info) else {
+            return Err(DataError::InternalError("no resume metadata path configured".to_string().to_string()));
+        };
+
+        Ok(ResumeMetadataReader::open(&metadata_path)?)
+    }
+
+    fn cleanup_metadata(&self, file_info: &XetFileInfo) {
+        if let Some(path) = self.resume_metadata_path(file_info) {
+            let _ = std::fs::remove_file(&path);
         }
     }
 
@@ -571,7 +631,6 @@ fn range_bounds_to_file_range(range: &impl RangeBounds<u64>, file_size: Option<u
 /// are folded into a [`MerkleHashSubtree`] batch by batch rather than collected. The
 /// call reads the whole file and hashes every byte, so callers on an async runtime
 /// should dispatch it with `spawn_blocking`.
-
 #[cfg(not(target_family = "wasm"))]
 pub fn hash_file_with_resume_metadata(file_path: &Path, mut metadata: ResumeMetadataReader) -> Result<MerkleHash> {
     const CHUNKS_BATCH_SIZE: usize = 1024;
@@ -774,10 +833,50 @@ mod tests {
                 let out_path = temp.path().join("resume_complete.txt");
                 write(&out_path, original_data).unwrap();
 
+                let journal_path = session.resume_metadata_path(&xfi).unwrap();
+                std::fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
+                let mut journal = ResumeMetadataWriter::open(&journal_path, xfi.merkle_hash().unwrap()).unwrap();
+                journal.write_chunk_lengths(&[original_data.len() as u32]).unwrap();
+                journal.flush().unwrap();
+                drop(journal);
+
                 let (_id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
 
                 assert_eq!(n_bytes, original_data.len() as u64);
                 assert_eq!(read(&out_path).unwrap(), original_data);
+                assert!(!std::fs::exists(journal_path).unwrap());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn test_download_file_with_hash_mismatch_redownloads() {
+        let runtime = get_runtime();
+        runtime
+            .bridge_sync(async {
+                let temp = tempdir().unwrap();
+                let cas_path = temp.path().join("cas");
+                let original_data = b"Corrupted resume data must be downloaded again";
+
+                let xfi = upload_data(&cas_path, original_data).await;
+                let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
+                let session = FileDownloadSession::new(config.into(), None).await.unwrap();
+
+                let out_path = temp.path().join("resume_complete.txt");
+                write(&out_path, vec![0u8; original_data.len()]).unwrap();
+
+                let journal_path = session.resume_metadata_path(&xfi).unwrap();
+                std::fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
+                let mut journal = ResumeMetadataWriter::open(&journal_path, xfi.merkle_hash().unwrap()).unwrap();
+                journal.write_chunk_lengths(&[original_data.len() as u32]).unwrap();
+                journal.flush().unwrap();
+                drop(journal);
+
+                let (_id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
+
+                assert_eq!(n_bytes, original_data.len() as u64);
+                assert_eq!(read(&out_path).unwrap(), original_data);
+                assert!(!std::fs::exists(journal_path).unwrap());
             })
             .unwrap();
     }
