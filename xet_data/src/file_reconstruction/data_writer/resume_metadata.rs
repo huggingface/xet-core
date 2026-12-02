@@ -216,16 +216,16 @@ impl ResumeMetadataReader {
         self.chunks_remaining
     }
 
-    /// Reads the next `nchunks` chunk lengths into `out`, replacing its contents.
+    /// Reads the next `n_chunks` chunk lengths into `out`, replacing its contents.
     ///
     /// Reads fewer only when fewer remain; `out` comes back empty once
-    /// [`Self::chunks_remaining`] reaches zero. Fails with [`ErrorKind::InvalidData`] on a
-    /// length no chunker could have produced, matching the bound `XorbChunkHeader` enforces
-    /// when the chunk was originally read off the wire.
-    pub fn read_batch(&mut self, out: &mut Vec<u32>, nchunks: usize) -> std::io::Result<()> {
+    /// [`Self::chunks_remaining`] reaches zero. Lengths come back exactly as recorded and
+    /// are not range-checked, so a caller sizing a read from one must first reject anything
+    /// above `MAX_CHUNK_SIZE`.
+    pub fn read_batch(&mut self, out: &mut Vec<u32>, n_chunks: usize) -> std::io::Result<()> {
         out.clear();
 
-        let count = (nchunks as u64).min(self.chunks_remaining) as usize;
+        let count = (n_chunks as u64).min(self.chunks_remaining) as usize;
         if count == 0 {
             return Ok(());
         }

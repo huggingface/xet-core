@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 #[cfg(not(target_family = "wasm"))]
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 #[cfg(not(target_family = "wasm"))]
 use std::io::Read;
 use std::io::Write;
@@ -428,47 +428,54 @@ impl FileDownloadSession {
         id: UniqueId,
     ) -> Result<u64> {
         let resume = resume && std::fs::metadata(write_path).is_ok_and(|m| m.len() > 0);
-        let mut total_bytes = self.download_file_with_id(file_info, write_path, resume, id).await?;
-        if !resume {
+        let (mut total_bytes, n_bytes) = self.download_file_with_id(file_info, write_path, resume, id).await?;
+
+        // A download that started from scratch truncated the file and rewrote every byte,
+        // so there is nothing left for a hash check to catch.
+        if !resume || n_bytes == total_bytes {
             self.cleanup_metadata(file_info);
             return Ok(total_bytes);
         }
 
-        let metadata = match self.open_resume_metadata_reader(file_info) {
-            Ok(metadata) => metadata,
-            Err(e) => {
-                tracing::warn!(
-                    error = ?e,
-                    "Failed to load metadata, skip verification of resumed file"
-                );
-                self.cleanup_metadata(file_info);
-                return Ok(total_bytes);
-            }
-        };
-
-        let output_path = write_path.to_path_buf();
-        let actual_hash = self
-            .ctx
-            .runtime
-            .spawn_blocking(move || hash_file_with_resume_metadata(&output_path, metadata))
-            .await??;
-
-        if actual_hash.hex() != file_info.hash() {
+        if !self.verify_local_file(write_path, file_info).await? {
             tracing::warn!(
                 file_hash = %file_info.hash(),
-                actual_hash = %actual_hash,
-                "Resumed file hash mismatch; restarting download"
+                path = %write_path.display(),
+                "Resumed file does not match its resume metadata; restarting download"
             );
-            total_bytes = self.download_file_with_id(file_info, write_path, false, id).await?;
+            (total_bytes, _) = self.download_file_with_id(file_info, write_path, false, id).await?;
         }
 
         self.cleanup_metadata(file_info);
         Ok(total_bytes)
     }
 
+    async fn verify_local_file(&self, path: &Path, file_info: &XetFileInfo) -> Result<bool> {
+        let actual_size = std::fs::metadata(path)?.len();
+        let Ok(metadata) = self.open_resume_metadata_reader(file_info) else {
+            return Ok(false);
+        };
+
+        if let Some(expected_size) = file_info.file_size()
+            && actual_size != expected_size
+        {
+            return Ok(false);
+        }
+
+        let check_path = path.to_owned();
+        let ctx = self.ctx.clone();
+        let (actual_hash, hashed_size) = self
+            .ctx
+            .runtime
+            .spawn_blocking(move || hash_file_with_resume_metadata(ctx, &check_path, metadata))
+            .await??;
+
+        Ok(actual_size == hashed_size && actual_hash.hex() == file_info.hash())
+    }
+
     fn open_resume_metadata_reader(&self, file_info: &XetFileInfo) -> Result<ResumeMetadataReader> {
         let Some(metadata_path) = self.resume_metadata_path(file_info) else {
-            return Err(DataError::InternalError("no resume metadata path configured".to_string().to_string()));
+            return Err(DataError::InternalError("no resume metadata path configured".to_string()));
         };
 
         Ok(ResumeMetadataReader::open(&metadata_path)?)
@@ -486,7 +493,7 @@ impl FileDownloadSession {
         write_path: &Path,
         resume: bool,
         id: UniqueId,
-    ) -> Result<u64> {
+    ) -> Result<(u64, u64)> {
         let name = Arc::from(write_path.to_string_lossy().as_ref());
         let progress_updater = self.progress.new_item(id, name);
 
@@ -496,19 +503,19 @@ impl FileDownloadSession {
             None
         };
 
+        let (resume_metadata_writer, offset) = self.open_resume_metadata_writer(file_info, offset);
         if let (Some(offset), Some(file_size)) = (offset, file_info.file_size())
             && offset >= file_size
         {
-            return Ok(file_size);
+            OpenOptions::new().write(true).open(write_path)?.set_len(file_size)?;
+            return Ok((file_size, 0));
         }
 
-        let (resume_metadata_writer, offset) = self.open_resume_metadata_writer(file_info, offset);
         let range = offset.map(FileRange::from_offset);
-
         let reconstructor = self.setup_reconstructor(file_info, range, Some(progress_updater))?;
-        let truncate_file = !resume || offset.is_none();
+        let set_file_length = Some(offset.unwrap_or(0));
         let n_bytes = reconstructor
-            .reconstruct_to_file(write_path, offset, truncate_file, resume_metadata_writer)
+            .reconstruct_to_file(write_path, offset, set_file_length, resume_metadata_writer)
             .await?;
 
         let total_bytes = offset.unwrap_or(0) + n_bytes;
@@ -523,7 +530,7 @@ impl FileDownloadSession {
             });
         }
 
-        Ok(total_bytes)
+        Ok((total_bytes, n_bytes))
     }
 }
 
@@ -615,30 +622,37 @@ fn range_bounds_to_file_range(range: &impl RangeBounds<u64>, file_size: Option<u
     }
 }
 
-/// Recomputes the xet hash of `file_path` from the chunk boundaries in the resume
-/// metadata at `metadata_path`, and compares it with the hash in that file's header.
+/// Recomputes the xet hash of `file_path` from the chunk boundaries in `metadata`.
 ///
 /// Those boundaries are the authority on where the file's chunks fall; re-chunking
 /// `file_path` locally would not reproduce them for a file uploaded by a different
 /// chunker, so the recorded lengths are the only way to recover the chunk sequence the
 /// hash was built from.
 ///
-/// Returns `Ok(false)` when the file does not match the metadata — a differing hash, or
-/// a length the recorded chunks do not add up to. Returns `Err` when verification could
-/// not be carried out at all, such as missing, truncated, or malformed metadata.
+/// Returns the computed hash together with the number of bytes read to produce it.
+/// Comparing that count against the file's length tells a caller whether the recorded
+/// chunks cover the whole file or only a prefix of it.
+///
+/// Returns `Err` when the hash could not be computed at all, such as an unreadable file
+/// or a recorded length no chunker could have produced.
 ///
 /// Memory is bounded at a few tens of kilobytes regardless of file size: chunk hashes
 /// are folded into a [`MerkleHashSubtree`] batch by batch rather than collected. The
 /// call reads the whole file and hashes every byte, so callers on an async runtime
 /// should dispatch it with `spawn_blocking`.
 #[cfg(not(target_family = "wasm"))]
-pub fn hash_file_with_resume_metadata(file_path: &Path, mut metadata: ResumeMetadataReader) -> Result<MerkleHash> {
+fn hash_file_with_resume_metadata(
+    ctx: XetContext,
+    file_path: &Path,
+    mut metadata: ResumeMetadataReader,
+) -> Result<(MerkleHash, u64)> {
     const CHUNKS_BATCH_SIZE: usize = 1024;
 
     let mut file = File::open(file_path)?;
+    let mut bytes_read = 0u64;
 
     if metadata.chunks_remaining() == 0 {
-        return Ok(MerkleHash::default());
+        return Ok((MerkleHash::default(), 0));
     }
 
     let mut chunk_lengths = Vec::with_capacity(CHUNKS_BATCH_SIZE);
@@ -652,9 +666,15 @@ pub fn hash_file_with_resume_metadata(file_path: &Path, mut metadata: ResumeMeta
 
         chunk_nodes.clear();
         for &chunk_length in chunk_lengths.iter() {
+            ctx.check_sigint_shutdown()?;
+            if chunk_length > *MAX_CHUNK_SIZE as u32 {
+                return Err(DataError::InternalError("invalid metadata provided".to_string()));
+            }
+
             let chunk = &mut chunk_buffer[..chunk_length as usize];
             file.read_exact(chunk)?;
             chunk_nodes.push((compute_data_hash(chunk), chunk_length as u64));
+            bytes_read += chunk_length as u64;
         }
 
         let batch = MerkleHashSubtree::from_chunks(aggregate.is_none(), &chunk_nodes, metadata.chunks_remaining() == 0);
@@ -671,7 +691,7 @@ pub fn hash_file_with_resume_metadata(file_path: &Path, mut metadata: ResumeMeta
         .and_then(MerkleHashSubtree::final_hash)
         .ok_or_else(|| DataError::InternalError("hash subtree is not fully closed".into()))?;
 
-    Ok(aggregated_hash.hmac(MerkleHash::default()))
+    Ok((aggregated_hash.hmac(MerkleHash::default()), bytes_read))
 }
 
 /// Reports a download session that was dropped without finalizing.

@@ -126,10 +126,10 @@ impl FileReconstructor {
 
     /// Reconstructs the file and writes it to the given path.
     ///
-    /// The file is opened with read/write access. When `truncate_file` is `true`
-    /// the file is truncated to the reconstructed length; when `false` the file
-    /// is left at its existing size, allowing multiple concurrent reconstructions
-    /// to write to different regions of the same file.
+    /// The file is opened with read/write access. When `set_file_length` is `Some(len)`,
+    /// the file is set to that length before reconstruction: `Some(0)` truncates the file,
+    /// while other values truncate or extend it with zero bytes as needed. When `None`, the
+    /// existing length is left unchanged, allowing concurrent writes to different regions.
     ///
     /// When `write_offset` is `Some(offset)`, writing begins at that byte
     /// position regardless of the byte range. When `None`, writing begins at
@@ -141,7 +141,7 @@ impl FileReconstructor {
         self,
         path: &Path,
         write_offset: Option<u64>,
-        truncate_file: bool,
+        set_file_length: Option<u64>,
         resume_metadata_writer: Option<ResumeMetadataWriter>,
     ) -> Result<u64> {
         info!(
@@ -156,7 +156,10 @@ impl FileReconstructor {
             std::fs::create_dir_all(parent)?;
         }
 
-        let mut file = OpenOptions::new().write(true).create(true).truncate(truncate_file).open(path)?;
+        let mut file = OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+        if let Some(length) = set_file_length {
+            file.set_len(length)?;
+        }
 
         let default_write_position = self.byte_range.map_or(0, |r| r.start);
         let seek_position = write_offset.unwrap_or(default_write_position);
@@ -565,7 +568,7 @@ mod tests {
             reconstructor = reconstructor.with_byte_range(range);
         }
 
-        reconstructor.reconstruct_to_file(&file_path, None, false, None).await?;
+        reconstructor.reconstruct_to_file(&file_path, None, None, None).await?;
 
         // Read back the data from the file at the expected location.
         let file_data = std::fs::read(&file_path)?;
@@ -593,7 +596,7 @@ mod tests {
             reconstructor = reconstructor.with_byte_range(range);
         }
 
-        reconstructor.reconstruct_to_file(&file_path, Some(offset), false, None).await?;
+        reconstructor.reconstruct_to_file(&file_path, Some(offset), None, None).await?;
 
         // Read back all file data.
         let file_data = std::fs::read(&file_path)?;
@@ -619,7 +622,7 @@ mod tests {
             reconstructor = reconstructor.with_byte_range(range);
         }
 
-        reconstructor.reconstruct_to_file(&file_path, Some(0), false, None).await?;
+        reconstructor.reconstruct_to_file(&file_path, Some(0), None, None).await?;
 
         // Read back all file data (it starts at offset 0).
         let file_data = std::fs::read(&file_path)?;
@@ -1323,9 +1326,10 @@ mod tests {
         let file_path = temp_dir.path().join("output.bin");
         let metadata_path = temp_dir.path().join("resume.metadata");
         let writer = ResumeMetadataWriter::open(&metadata_path, file_contents.file_hash).unwrap();
+        std::fs::write(&file_path, b"stale trailing bytes").unwrap();
 
         FileReconstructor::new(&XetContext::default().unwrap(), &(client as Arc<dyn Client>), file_contents.file_hash)
-            .reconstruct_to_file(&file_path, None, false, Some(writer))
+            .reconstruct_to_file(&file_path, None, Some(0), Some(writer))
             .await
             .unwrap();
 
@@ -1355,7 +1359,7 @@ mod tests {
         FileReconstructor::new(&XetContext::default().unwrap(), &(client.clone() as Arc<dyn Client>), file_hash)
             .with_byte_range(range)
             .with_config(config)
-            .reconstruct_to_file(file_path, None, false, None)
+            .reconstruct_to_file(file_path, None, None, None)
             .await
     }
 
@@ -1411,7 +1415,7 @@ mod tests {
                 FileReconstructor::new(&XetContext::default().unwrap(), &(client as Arc<dyn Client>), file_hash)
                     .with_byte_range(range)
                     .with_config(config)
-                    .reconstruct_to_file(&file_path, None, false, None)
+                    .reconstruct_to_file(&file_path, None, None, None)
                     .await
             });
         }
