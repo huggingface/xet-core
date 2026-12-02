@@ -6,6 +6,7 @@ use xet_data::processing::Sha256Policy;
 use crate::clean_session::CleanSession;
 use crate::filter_protocol::{Content, READ_CHUNK_SIZE};
 use crate::selection::{BINARY_LIMIT, BINARY_SAMPLE_SIZE, FILE_LIMIT, TEXT_LIMIT, is_binary};
+use crate::utils::crlf_to_lf;
 use crate::{GitHfError, HexHash, MAX_POINTER_SIZE, PointerError, Result, XetPointer};
 
 pub(crate) struct SelectingFileCleaner<'a> {
@@ -72,26 +73,5 @@ impl<'a> SelectingFileCleaner<'a> {
             .ok_or_else(|| GitHfError::Internal(format!("file hash {} isn't a pointer hash", info.hash)))?;
         state.record_file(self.pathname)?;
         Ok(XetPointer::new(pointer_hash, size).to_string().into_bytes())
-    }
-}
-
-/// Replaces each CRLF pair with LF, keeping lone CRs, like Git's `crlf_to_git`.
-fn crlf_to_lf(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    for (i, &byte) in data.iter().enumerate() {
-        if byte != b'\r' || data.get(i + 1) != Some(&b'\n') {
-            out.push(byte);
-        }
-    }
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crlf_to_lf_keeps_lone_carriage_returns() {
-        assert_eq!(crlf_to_lf(b"a\r\nb\rc\r\r\n\r"), b"a\nb\rc\r\n\r");
     }
 }

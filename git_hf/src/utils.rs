@@ -40,6 +40,17 @@ pub(crate) fn is_inside_repository(wd: &Path) -> Result<bool> {
     Ok(output.status.success())
 }
 
+/// Replaces each CRLF pair with LF, keeping lone CRs, like Git's `crlf_to_git`.
+pub(crate) fn crlf_to_lf(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for (i, &byte) in data.iter().enumerate() {
+        if byte != b'\r' || data.get(i + 1) != Some(&b'\n') {
+            out.push(byte);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
@@ -48,7 +59,7 @@ mod tests {
     use serial_test::serial;
     use xet_runtime::utils::EnvVarGuard;
 
-    use super::git_get_all_config_values;
+    use super::{crlf_to_lf, git_get_all_config_values};
     use crate::GitHfError;
 
     #[test]
@@ -86,5 +97,10 @@ mod tests {
         let _trace = EnvVarGuard::set("GIT_TRACE", "1");
         assert!(git_get_all_config_values(test_repo.path(), "--local", "test.missing")?.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn crlf_to_lf_keeps_lone_carriage_returns() {
+        assert_eq!(crlf_to_lf(b"a\r\nb\rc\r\r\n\r"), b"a\nb\rc\r\n\r");
     }
 }

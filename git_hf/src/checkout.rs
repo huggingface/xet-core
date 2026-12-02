@@ -3,8 +3,9 @@
 //!
 //! Candidates are stage-zero index entries for regular files whose blob is a pointer. Unmerged,
 //! submodule, symlink, and sparse-excluded (skip-worktree) entries are skipped. A worktree file is
-//! replaced only while it still holds exactly its pointer, unless forced; any other content is left
-//! untouched. Every file to replace must be available locally before any is replaced.
+//! replaced only while it still holds its pointer, with LF or CRLF line endings, unless forced. Any
+//! other content, such as a file an earlier checkout replaced or one edited since, is silently left
+//! untouched, as Git LFS does. Every file to replace must be available locally before any is replaced.
 //!
 //! Checkout changes worktree content outside Git, so it records each replaced file's stat data in
 //! the index. Otherwise Git would see the files as modified and rerun the clean filter over each.
@@ -16,6 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use xet_runtime::utils::UniqueId;
 
 use crate::file_cache::FileCache;
+use crate::utils::crlf_to_lf;
 use crate::{GitHfError, MAX_POINTER_SIZE, Result, XetPointer};
 
 /// `GIT_INDEX_ENTRY_SKIP_WORKTREE`, in an index entry's extended flags.
@@ -32,8 +34,6 @@ pub(crate) struct CheckoutSummary {
     pub(crate) bytes: u64,
     /// Replaced files that were copied because the filesystem cannot clone them.
     pub(crate) copied: usize,
-    /// Paths left unchanged because they no longer hold their pointer.
-    pub(crate) modified: Vec<String>,
 }
 
 struct Target {
@@ -69,8 +69,6 @@ pub(crate) fn checkout(wd: &Path, cache: &FileCache, pathspecs: &[Vec<u8>], forc
         let dest = workdir.join(path);
         if force || holds(&dest, &target.blob_data)? {
             selected.push((target, dest));
-        } else {
-            summary.modified.push(target.display());
         }
     }
 
@@ -90,14 +88,12 @@ pub(crate) fn checkout(wd: &Path, cache: &FileCache, pathspecs: &[Vec<u8>], forc
     let mut written = Vec::new();
     for (target, dest) in selected {
         let expected = (!force).then_some(target.blob_data.as_slice());
-        match materialize(&cache.path(&target.pointer.hash), &dest, expected)? {
-            Some(cloned) => {
-                summary.files += 1;
-                summary.bytes += target.pointer.size;
-                summary.copied += usize::from(!cloned);
-                written.push((target, dest));
-            },
-            None => summary.modified.push(target.display()),
+        // A file that changed since it was selected is left untouched.
+        if let Some(cloned) = materialize(&cache.path(&target.pointer.hash), &dest, expected)? {
+            summary.files += 1;
+            summary.bytes += target.pointer.size;
+            summary.copied += usize::from(!cloned);
+            written.push((target, dest));
         }
     }
     refresh_index(&repo, &written)?;
@@ -105,7 +101,7 @@ pub(crate) fn checkout(wd: &Path, cache: &FileCache, pathspecs: &[Vec<u8>], forc
 }
 
 /// Formats paths one per line, listing at most [`LISTED_PATHS`].
-pub(crate) fn list_paths(paths: &[String]) -> String {
+fn list_paths(paths: &[String]) -> String {
     let mut lines: Vec<_> = paths.iter().take(LISTED_PATHS).map(|path| format!("  {path}")).collect();
     if paths.len() > LISTED_PATHS {
         lines.push(format!("  ... and {} more", paths.len() - LISTED_PATHS));
@@ -206,10 +202,15 @@ fn is_regular_file_in(workdir: &Path, path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// Whether `path` holds exactly `data`. Reads the file only when the sizes match.
+/// Whether `path` holds the pointer `data`, exactly or with CRLF line endings: Git's EOL conversion
+/// can check a pointer out with CRLF, as the clean filter also accepts. Reads the file only when its
+/// size allows either form.
 fn holds(path: &Path, data: &[u8]) -> Result<bool> {
     match fs::metadata(path) {
-        Ok(metadata) if metadata.len() == data.len() as u64 => Ok(fs::read(path)? == data),
+        Ok(metadata) if (data.len() as u64..=2 * data.len() as u64).contains(&metadata.len()) => {
+            let content = fs::read(path)?;
+            Ok(content == data || crlf_to_lf(&content) == data)
+        },
         Ok(_) => Ok(false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
@@ -396,7 +397,6 @@ mod tests {
 
         let summary = checkout(f.repo.path(), &f.cache, &[], false)?;
         assert_eq!((summary.files, summary.bytes), (2, 19));
-        assert_eq!(summary.modified, ["c"]);
         assert_eq!(fs::read(f.repo.path().join("a"))?, b"alpha data");
         assert_eq!(fs::read(f.repo.path().join("dir/b"))?, b"beta data");
         assert_eq!(fs::read(f.repo.path().join("c"))?, b"edited");
@@ -409,17 +409,38 @@ mod tests {
         // were recorded.
         assert_eq!(status(&f.repo)?, " M c\n");
 
+        // A second run leaves the replaced files alone.
+        assert_eq!(checkout(f.repo.path(), &f.cache, &[], false)?.files, 0);
+
         // A materialized file is independent of its cache entry.
         fs::write(f.repo.path().join("a"), b"changed")?;
         assert_eq!(fs::read(f.cache.path(&f.files[0].2.hash))?, b"alpha data");
 
-        // Nothing holds a pointer now; force replaces modified and materialized files alike.
+        // Nothing holds a pointer now, so nothing is replaced; force replaces edited and materialized
+        // files alike.
         assert_eq!(checkout(f.repo.path(), &f.cache, &[], false)?.files, 0);
-        let forced = checkout(f.repo.path(), &f.cache, &[], true)?;
-        assert_eq!((forced.files, forced.modified.len()), (3, 0));
+        assert_eq!(fs::read(f.repo.path().join("a"))?, b"changed");
+        assert_eq!(checkout(f.repo.path(), &f.cache, &[], true)?.files, 3);
         assert_eq!(fs::read(f.repo.path().join("a"))?, b"alpha data");
         assert_eq!(fs::read(f.repo.path().join("c"))?, b"gamma");
         assert_eq!(status(&f.repo)?, "");
+        Ok(())
+    }
+
+    // Git's EOL conversion can check a pointer out with CRLF endings; it still counts as the pointer.
+    #[test]
+    #[serial(env_var_write_read)]
+    fn replaces_pointers_checked_out_with_crlf() -> anyhow::Result<()> {
+        let f = fixture(&[("a", b"alpha data", true)])?;
+        run_git_captured(f.repo.path(), "config", ["core.autocrlf", "true"])?;
+        fs::remove_file(f.repo.path().join("a"))?;
+        run_git_captured(f.repo.path(), "checkout", ["--", "a"])?;
+        let pointer = f.files[0].2.to_string();
+        assert_eq!(fs::read(f.repo.path().join("a"))?, pointer.replace('\n', "\r\n").as_bytes());
+
+        let summary = checkout(f.repo.path(), &f.cache, &[], false)?;
+        assert_eq!(summary.files, 1);
+        assert_eq!(fs::read(f.repo.path().join("a"))?, b"alpha data");
         Ok(())
     }
 
