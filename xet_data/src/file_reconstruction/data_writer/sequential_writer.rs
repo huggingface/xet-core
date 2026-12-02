@@ -155,6 +155,7 @@ impl SyncWriterThread {
     fn write_chunk_lengths(&mut self, chunk_lengths: &[u32]) -> Result<()> {
         if let Some(writer) = self.resume_metadata_writer.as_mut() {
             writer.write_chunk_lengths(chunk_lengths)?;
+            writer.flush()?;
         }
         Ok(())
     }
@@ -181,9 +182,6 @@ impl SyncWriterThread {
         debug_assert!(self.finished);
 
         writer.flush()?;
-        if let Some(writer) = self.resume_metadata_writer.as_mut() {
-            writer.flush()?;
-        }
         Ok(())
     }
 
@@ -252,9 +250,6 @@ impl SyncWriterThread {
         }
 
         writer.flush()?;
-        if let Some(writer) = self.resume_metadata_writer.as_mut() {
-            writer.flush()?;
-        }
         Ok(())
     }
 }
