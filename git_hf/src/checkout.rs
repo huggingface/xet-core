@@ -263,9 +263,13 @@ impl Drop for Partial {
 /// Replaces `dest` with a clone (copy-on-write) or copy of `source`, keeping `dest`'s permissions.
 /// Unlike a hardlink, the result is independent of `source`: writing one never changes the other.
 /// With `expected`, replaces `dest` only if it still holds exactly those bytes. Returns whether
-/// `source` was cloned, or `None` if `dest` changed.
+/// `source` was cloned, or `None` if `dest` changed or was deleted since it was selected.
 fn materialize(source: &Path, dest: &Path, expected: Option<&[u8]>) -> Result<Option<bool>> {
-    let permissions = fs::metadata(dest)?.permissions();
+    let permissions = match fs::metadata(dest) {
+        Ok(metadata) => metadata.permissions(),
+        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
     let name = dest.file_name().unwrap().to_string_lossy();
     // Cloning requires a destination that does not exist yet.
     let temp = Partial(dest.with_file_name(format!(".{name}.git-hf-{}.tmp", UniqueId::new())));
@@ -445,18 +449,20 @@ mod tests {
 
         // A second run leaves the replaced files alone.
         assert_eq!(checkout(f.repo.path(), &f.cache, &[], false)?.files, 0);
+        Ok(())
+    }
 
-        // A materialized file is independent of its cache entry.
-        fs::write(f.repo.path().join("a"), b"changed")?;
-        assert_eq!(fs::read(f.cache.path(&f.files[0].2.hash))?, b"alpha data");
+    #[test]
+    #[serial(env_var_write_read)]
+    fn force_replaces_edited_and_materialized_files() -> anyhow::Result<()> {
+        let f = fixture(&[("a", b"alpha", true), ("b", b"beta", true)])?;
+        fs::write(f.repo.path().join("b"), b"edited")?;
+        assert_eq!(checkout(f.repo.path(), &f.cache, &[], false)?.files, 1);
 
-        // Nothing holds a pointer now, so nothing is replaced; force replaces edited and materialized
-        // files alike.
-        assert_eq!(checkout(f.repo.path(), &f.cache, &[], false)?.files, 0);
-        assert_eq!(fs::read(f.repo.path().join("a"))?, b"changed");
-        assert_eq!(checkout(f.repo.path(), &f.cache, &[], true)?.files, 3);
-        assert_eq!(fs::read(f.repo.path().join("a"))?, b"alpha data");
-        assert_eq!(fs::read(f.repo.path().join("c"))?, b"gamma");
+        // Neither file holds its pointer now: a was materialized and b was edited.
+        assert_eq!(checkout(f.repo.path(), &f.cache, &[], true)?.files, 2);
+        assert_eq!(fs::read(f.repo.path().join("a"))?, b"alpha");
+        assert_eq!(fs::read(f.repo.path().join("b"))?, b"beta");
         assert_eq!(status(&f.repo)?, "");
         Ok(())
     }
@@ -494,72 +500,92 @@ mod tests {
 
     #[test]
     #[serial(env_var_write_read)]
-    fn selects_paths_and_skips_excluded_entries() -> anyhow::Result<()> {
+    fn selects_paths_like_git() -> anyhow::Result<()> {
         let f = fixture(&[
             ("dir/a", b"alpha", true),
             ("dir2/b", b"beta", true),
-            ("dir/skipped", b"gamma", true),
+            ("dir/c", b"gamma", true),
         ])?;
-        run_git_captured(f.repo.path(), "update-index", ["--skip-worktree", "dir/skipped"])?;
-        // `dir` selects dir/a but not dir2/b; skip-worktree entries are never replaced.
+        // `dir` selects dir/a and dir/c but not dir2/b.
         let summary = checkout(f.repo.path(), &f.cache, &[b"dir".to_vec()], false)?;
-        assert_eq!(summary.files, 1);
+        assert_eq!(summary.files, 2);
         assert_eq!(fs::read(f.repo.path().join("dir/a"))?, b"alpha");
+        assert_eq!(fs::read(f.repo.path().join("dir/c"))?, b"gamma");
         assert_eq!(fs::read(f.repo.path().join("dir2/b"))?, f.files[1].2.to_string().as_bytes());
-        assert_eq!(fs::read(f.repo.path().join("dir/skipped"))?, f.files[2].2.to_string().as_bytes());
 
-        // Like Git, a pathspec naming no index entry fails, including one differing only in case.
+        // A pathspec naming no index entry fails, including one differing only in case.
         for spec in [&b"DIR"[..], b"dir/missing", b"di"] {
             let error = checkout(f.repo.path(), &f.cache, &[b"dir".to_vec(), spec.to_vec()], false).unwrap_err();
             assert!(matches!(&error, GitHfError::UnmatchedPathspec(s) if s.as_bytes() == spec), "{error}");
         }
         // A skip-worktree entry still counts as a match, though it is never replaced.
-        assert_eq!(checkout(f.repo.path(), &f.cache, &[b"dir/skipped".to_vec()], false)?.files, 0);
+        run_git_captured(f.repo.path(), "update-index", ["--skip-worktree", "dir2/b"])?;
+        assert_eq!(checkout(f.repo.path(), &f.cache, &[b"dir2/b".to_vec()], false)?.files, 0);
+        Ok(())
+    }
 
-        // A deleted file stays deleted.
-        fs::remove_file(f.repo.path().join("dir2/b"))?;
-        assert_eq!(checkout(f.repo.path(), &f.cache, &[], false)?.files, 0);
-        assert!(!f.repo.path().join("dir2/b").exists());
+    #[test]
+    #[serial(env_var_write_read)]
+    fn skips_files_git_would_not_write() -> anyhow::Result<()> {
+        let f = fixture(&[
+            ("dir/a", b"alpha", true),
+            ("skipped", b"beta", true),
+            ("deleted", b"gamma", true),
+        ])?;
+        run_git_captured(f.repo.path(), "update-index", ["--skip-worktree", "skipped"])?;
+        fs::remove_file(f.repo.path().join("deleted"))?;
+        // A skip-worktree file is never replaced, and a deleted file stays deleted.
+        assert_eq!(checkout(f.repo.path(), &f.cache, &[], false)?.files, 1);
+        assert_eq!(fs::read(f.repo.path().join("skipped"))?, f.files[1].2.to_string().as_bytes());
+        assert!(!f.repo.path().join("deleted").exists());
 
-        // Like Git, never writes through a symlinked directory, even one inside the worktree.
+        // Never writes through a symlinked directory, even one inside the worktree.
         #[cfg(unix)]
         {
-            fs::rename(f.repo.path().join("dir2"), f.repo.path().join("real"))?;
-            fs::write(f.repo.path().join("real/b"), f.files[1].2.to_string())?;
-            std::os::unix::fs::symlink("real", f.repo.path().join("dir2"))?;
+            fs::rename(f.repo.path().join("dir"), f.repo.path().join("real"))?;
+            fs::write(f.repo.path().join("real/a"), f.files[0].2.to_string())?;
+            std::os::unix::fs::symlink("real", f.repo.path().join("dir"))?;
             assert_eq!(checkout(f.repo.path(), &f.cache, &[], false)?.files, 0);
-            assert_eq!(fs::read(f.repo.path().join("real/b"))?, f.files[1].2.to_string().as_bytes());
+            assert_eq!(fs::read(f.repo.path().join("real/a"))?, f.files[0].2.to_string().as_bytes());
         }
         Ok(())
     }
 
-    // Pull fetches what a plan reports missing, then applies the same plan.
     #[test]
     #[serial(env_var_write_read)]
-    fn plans_report_missing_files_and_keep_later_changes() -> anyhow::Result<()> {
+    fn plans_report_each_missing_file_once() -> anyhow::Result<()> {
         let f = fixture(&[("a", b"alpha", false), ("b", b"beta", true), ("c", b"gamma", false)])?;
         let (a, c) = (&f.files[0].2, &f.files[2].2);
         fs::write(f.repo.path().join("copy-of-a"), a.to_string())?;
-        fs::write(f.repo.path().join("d"), a.to_string())?;
         run_git_captured(f.repo.path(), "add", ["-A"])?;
-        run_git_captured(f.repo.path(), "commit", ["-m", "copies"])?;
+        run_git_captured(f.repo.path(), "commit", ["-m", "copy"])?;
         fs::write(f.repo.path().join("c"), b"edited")?;
 
-        // Each missing file is listed once; modified files are not needed unless forced.
+        // a and copy-of-a share one entry; b is cached; the edited c is needed only when forced.
         assert_eq!(CheckoutPlan::new(f.repo.path(), &[], false)?.missing(&f.cache), std::slice::from_ref(a));
         assert_eq!(CheckoutPlan::new(f.repo.path(), &[], true)?.missing(&f.cache), [a.clone(), c.clone()]);
+        Ok(())
+    }
 
+    // Pull plans, downloads what is missing, then applies the same plan; the worktree may change while
+    // it downloads.
+    #[test]
+    #[serial(env_var_write_read)]
+    fn applying_a_plan_keeps_changes_made_after_planning() -> anyhow::Result<()> {
+        let f = fixture(&[("a", b"alpha", false), ("b", b"beta", true), ("c", b"gamma", true)])?;
         let plan = CheckoutPlan::new(f.repo.path(), &[], false)?;
         let temp = f.cache.temp_path()?;
         fs::write(&temp, b"alpha")?;
-        f.cache.publish(temp, &a.hash)?;
-        // A file changed after planning is left as it is.
-        fs::write(f.repo.path().join("d"), b"changed meanwhile")?;
-        let summary = plan.apply(&f.cache)?;
-        assert_eq!(summary.files, 3);
-        assert_eq!(fs::read(f.repo.path().join("copy-of-a"))?, b"alpha");
-        assert_eq!(fs::read(f.repo.path().join("d"))?, b"changed meanwhile");
-        assert_eq!(status(&f.repo)?, " M c\n M d\n");
+        f.cache.publish(temp, &f.files[0].2.hash)?;
+        fs::write(f.repo.path().join("b"), b"edited meanwhile")?;
+        fs::remove_file(f.repo.path().join("c"))?;
+
+        // a is replaced and recorded in the index; the edited b and deleted c are left as they are.
+        assert_eq!(plan.apply(&f.cache)?.files, 1);
+        assert_eq!(fs::read(f.repo.path().join("a"))?, b"alpha");
+        assert_eq!(fs::read(f.repo.path().join("b"))?, b"edited meanwhile");
+        assert!(!f.repo.path().join("c").exists());
+        assert_eq!(status(&f.repo)?, " M b\n D c\n");
         Ok(())
     }
 
@@ -569,12 +595,30 @@ mod tests {
         let (source, dest) = (dir.path().join("source"), dir.path().join("dest"));
         fs::write(&source, b"content")?;
         fs::write(&dest, b"pointer")?;
-        // The destination changed after it was selected: nothing is replaced.
-        assert_eq!(materialize(&source, &dest, Some(b"other"))?, None);
-        assert_eq!(fs::read(&dest)?, b"pointer");
         assert!(materialize(&source, &dest, Some(b"pointer"))?.is_some());
+        assert_eq!(fs::read(&dest)?, b"content");
         fs::write(&dest, b"modified")?;
         assert_eq!(fs::read(&source)?, b"content");
+        let mut names: Vec<_> = fs::read_dir(dir.path())?.map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["dest", "source"]);
+        Ok(())
+    }
+
+    // A destination edited or deleted after selection is not replaced, and a deleted one is not
+    // recreated even when forced. Skipping leaves no temporary behind.
+    #[test]
+    fn materialize_skips_changed_or_deleted_destinations() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (source, dest) = (dir.path().join("source"), dir.path().join("dest"));
+        fs::write(&source, b"content")?;
+        fs::write(&dest, b"edited")?;
+        assert_eq!(materialize(&source, &dest, Some(b"pointer"))?, None);
+        assert_eq!(fs::read(&dest)?, b"edited");
+
+        let deleted = dir.path().join("deleted");
+        assert_eq!(materialize(&source, &deleted, Some(b"pointer"))?, None);
+        assert_eq!(materialize(&source, &deleted, None)?, None);
         let mut names: Vec<_> = fs::read_dir(dir.path())?.map(|e| e.unwrap().file_name()).collect();
         names.sort();
         assert_eq!(names, ["dest", "source"]);
