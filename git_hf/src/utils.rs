@@ -21,8 +21,24 @@ pub(crate) fn git_get_all_config_values(wd: &Path, loc_profile: &str, key: &str)
         .collect())
 }
 
-/// Converts a path Git sent as bytes, such as a filter pathname. Git uses UTF-8 paths on non-Unix platforms;
-/// invalid sequences there become U+FFFD.
+/// A path as bytes: its native bytes on Unix, UTF-8 elsewhere.
+pub(crate) fn path_to_bytes(path: &Path) -> Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        Ok(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(path
+            .to_str()
+            .ok_or_else(|| crate::GitHfError::NotSupported(format!("non-UTF-8 path {}", path.display())))?
+            .as_bytes()
+            .to_vec())
+    }
+}
+
+/// Converts a path Git sent as bytes, such as a filter pathname, or one from [`path_to_bytes`]. Git uses
+/// UTF-8 paths on non-Unix platforms; invalid sequences there become U+FFFD.
 pub(crate) fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {
