@@ -37,17 +37,16 @@ pub(crate) fn path_to_bytes(path: &Path) -> Result<Vec<u8>> {
     }
 }
 
-/// The inverse of [`path_to_bytes`].
-pub(crate) fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
+/// Converts a path Git sent as bytes, such as a filter pathname, or one from [`path_to_bytes`]. Git uses
+/// UTF-8 paths on non-Unix platforms; invalid sequences there become U+FFFD.
+pub(crate) fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     #[cfg(unix)]
     {
-        Ok(PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes)))
+        PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes))
     }
     #[cfg(not(unix))]
     {
-        Ok(PathBuf::from(
-            std::str::from_utf8(bytes).map_err(|_| crate::GitHfError::Internal("Non-UTF-8 path".into()))?,
-        ))
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
     }
 }
 
@@ -55,6 +54,17 @@ pub(crate) fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf> {
 pub(crate) fn is_inside_repository(wd: &Path) -> Result<bool> {
     let output = run_git_captured_with_input_and_output(wd, "rev-parse", ["--git-dir"])?.wait_with_status()?;
     Ok(output.status.success())
+}
+
+/// Replaces each CRLF pair with LF, keeping lone CRs, like Git's `crlf_to_git`.
+pub(crate) fn crlf_to_lf(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for (i, &byte) in data.iter().enumerate() {
+        if byte != b'\r' || data.get(i + 1) != Some(&b'\n') {
+            out.push(byte);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -65,7 +75,7 @@ mod tests {
     use serial_test::serial;
     use xet_runtime::utils::EnvVarGuard;
 
-    use super::git_get_all_config_values;
+    use super::{crlf_to_lf, git_get_all_config_values};
     use crate::GitHfError;
 
     #[test]
@@ -103,5 +113,10 @@ mod tests {
         let _trace = EnvVarGuard::set("GIT_TRACE", "1");
         assert!(git_get_all_config_values(test_repo.path(), "--local", "test.missing")?.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn crlf_to_lf_keeps_lone_carriage_returns() {
+        assert_eq!(crlf_to_lf(b"a\r\nb\rc\r\r\n\r"), b"a\nb\rc\r\n\r");
     }
 }

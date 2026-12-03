@@ -2,7 +2,7 @@ use std::path::{Component, Path, PathBuf};
 
 use git_extension_common::GitRepo;
 
-use crate::checkout::{CheckoutSummary, checkout, list_paths};
+use crate::checkout::{CheckoutSummary, checkout};
 use crate::constants::GIT_HF_PROGRAM;
 use crate::file_cache::FileCache;
 use crate::{GitHfError, Result};
@@ -24,20 +24,13 @@ pub(super) fn run(paths: &[PathBuf], force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Prints what a checkout replaced and what it left unchanged.
+/// Prints what a checkout replaced.
 pub(super) fn report(summary: &CheckoutSummary) {
     let copied = match summary.copied {
         0 => String::new(),
         n => format!("; {n} copied because the filesystem cannot clone them"),
     };
     eprintln!("{GIT_HF_PROGRAM}: checked out {} Xet files ({} bytes){copied}", summary.files, summary.bytes);
-    if !summary.modified.is_empty() {
-        eprintln!(
-            "{GIT_HF_PROGRAM}: left {} modified files unchanged; use --force to replace them:\n{}",
-            summary.modified.len(),
-            list_paths(&summary.modified)
-        );
-    }
 }
 
 /// `path` relative to the worktree root, as Git spells paths. Like Git, resolves `.` and `..`

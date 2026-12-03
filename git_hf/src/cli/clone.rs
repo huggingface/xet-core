@@ -42,7 +42,7 @@ pub(super) fn run(git_args: &[OsString]) -> Result<()> {
         .split(|&b| b == 0)
         .filter(|entry| !entry.is_empty())
     {
-        let worktree = path_from_bytes(entry)?;
+        let worktree = path_from_bytes(entry);
         if !worktrees.contains(&worktree) {
             worktrees.push(worktree);
         }
