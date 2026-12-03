@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 #[cfg(not(target_family = "wasm"))]
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 #[cfg(not(target_family = "wasm"))]
 use std::io::Read;
 use std::io::Write;
@@ -381,18 +381,25 @@ impl FileDownloadSession {
         Ok((id, n_bytes))
     }
 
-    fn resume_metadata_path(&self, file_info: &XetFileInfo) -> Option<PathBuf> {
-        self.resume_metadata_directory
-            .as_ref()
-            .map(|directory| directory.join(file_info.hash()))
+    /// Path of the resume metadata journal for `file_info` downloaded to `write_path`.
+    ///
+    /// Mixes file hash and destination into a produced name to exclude conflict of two simultanious
+    /// downloads of the same file in two different locations
+    fn resume_metadata_path(&self, file_info: &XetFileInfo, write_path: &Path) -> Option<PathBuf> {
+        let directory = self.resume_metadata_directory.as_ref()?;
+        let destination = std::path::absolute(write_path).ok()?;
+        let destination_key = compute_data_hash(destination.as_os_str().as_encoded_bytes());
+
+        Some(directory.join(format!("{}-{}", file_info.hash(), destination_key.hex())))
     }
 
     fn open_resume_metadata_writer(
         &self,
         file_info: &XetFileInfo,
+        write_path: &Path,
         offset: Option<u64>,
     ) -> (Option<ResumeMetadataWriter>, Option<u64>) {
-        let Some(path) = self.resume_metadata_path(file_info) else {
+        let Some(path) = self.resume_metadata_path(file_info, write_path) else {
             return (None, None);
         };
 
@@ -433,7 +440,7 @@ impl FileDownloadSession {
         // A download that started from scratch truncated the file and rewrote every byte,
         // so there is nothing left for a hash check to catch.
         if !resume || n_bytes == total_bytes {
-            self.cleanup_metadata(file_info);
+            self.cleanup_metadata(file_info, write_path);
             return Ok(total_bytes);
         }
 
@@ -446,13 +453,13 @@ impl FileDownloadSession {
             (total_bytes, _) = self.download_file_with_id(file_info, write_path, false, id).await?;
         }
 
-        self.cleanup_metadata(file_info);
+        self.cleanup_metadata(file_info, write_path);
         Ok(total_bytes)
     }
 
     async fn verify_local_file(&self, path: &Path, file_info: &XetFileInfo) -> Result<bool> {
         let actual_size = std::fs::metadata(path)?.len();
-        let Ok(metadata) = self.open_resume_metadata_reader(file_info) else {
+        let Ok(metadata) = self.open_resume_metadata_reader(file_info, path) else {
             return Ok(false);
         };
 
@@ -473,16 +480,16 @@ impl FileDownloadSession {
         Ok(actual_size == hashed_size && actual_hash.hex() == file_info.hash())
     }
 
-    fn open_resume_metadata_reader(&self, file_info: &XetFileInfo) -> Result<ResumeMetadataReader> {
-        let Some(metadata_path) = self.resume_metadata_path(file_info) else {
+    fn open_resume_metadata_reader(&self, file_info: &XetFileInfo, write_path: &Path) -> Result<ResumeMetadataReader> {
+        let Some(metadata_path) = self.resume_metadata_path(file_info, write_path) else {
             return Err(DataError::InternalError("no resume metadata path configured".to_string()));
         };
 
         Ok(ResumeMetadataReader::open(&metadata_path)?)
     }
 
-    fn cleanup_metadata(&self, file_info: &XetFileInfo) {
-        if let Some(path) = self.resume_metadata_path(file_info) {
+    fn cleanup_metadata(&self, file_info: &XetFileInfo, write_path: &Path) {
+        if let Some(path) = self.resume_metadata_path(file_info, write_path) {
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -503,14 +510,7 @@ impl FileDownloadSession {
             None
         };
 
-        let (resume_metadata_writer, offset) = self.open_resume_metadata_writer(file_info, offset);
-        if let (Some(offset), Some(file_size)) = (offset, file_info.file_size())
-            && offset >= file_size
-        {
-            OpenOptions::new().write(true).open(write_path)?.set_len(file_size)?;
-            return Ok((file_size, 0));
-        }
-
+        let (resume_metadata_writer, offset) = self.open_resume_metadata_writer(file_info, write_path, offset);
         let range = offset.map(FileRange::from_offset);
         let reconstructor = self.setup_reconstructor(file_info, range, Some(progress_updater))?;
         let set_file_length = Some(offset.unwrap_or(0));
@@ -853,18 +853,18 @@ mod tests {
                 let out_path = temp.path().join("resume_complete.txt");
                 write(&out_path, original_data).unwrap();
 
-                let journal_path = session.resume_metadata_path(&xfi).unwrap();
-                std::fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
-                let mut journal = ResumeMetadataWriter::open(&journal_path, xfi.merkle_hash().unwrap()).unwrap();
-                journal.write_chunk_lengths(&[original_data.len() as u32]).unwrap();
-                journal.flush().unwrap();
-                drop(journal);
+                let metadata_path = session.resume_metadata_path(&xfi, &out_path).unwrap();
+                std::fs::create_dir_all(metadata_path.parent().unwrap()).unwrap();
+                let mut metadata = ResumeMetadataWriter::open(&metadata_path, xfi.merkle_hash().unwrap()).unwrap();
+                metadata.write_chunk_lengths(&[original_data.len() as u32]).unwrap();
+                metadata.flush().unwrap();
+                drop(metadata);
 
                 let (_id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
 
                 assert_eq!(n_bytes, original_data.len() as u64);
                 assert_eq!(read(&out_path).unwrap(), original_data);
-                assert!(!std::fs::exists(journal_path).unwrap());
+                assert!(!std::fs::exists(metadata_path).unwrap());
             })
             .unwrap();
     }
@@ -885,18 +885,18 @@ mod tests {
                 let out_path = temp.path().join("resume_complete.txt");
                 write(&out_path, vec![0u8; original_data.len()]).unwrap();
 
-                let journal_path = session.resume_metadata_path(&xfi).unwrap();
-                std::fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
-                let mut journal = ResumeMetadataWriter::open(&journal_path, xfi.merkle_hash().unwrap()).unwrap();
-                journal.write_chunk_lengths(&[original_data.len() as u32]).unwrap();
-                journal.flush().unwrap();
-                drop(journal);
+                let metadata_path = session.resume_metadata_path(&xfi, &out_path).unwrap();
+                std::fs::create_dir_all(metadata_path.parent().unwrap()).unwrap();
+                let mut metadata = ResumeMetadataWriter::open(&metadata_path, xfi.merkle_hash().unwrap()).unwrap();
+                metadata.write_chunk_lengths(&[original_data.len() as u32]).unwrap();
+                metadata.flush().unwrap();
+                drop(metadata);
 
                 let (_id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
 
                 assert_eq!(n_bytes, original_data.len() as u64);
                 assert_eq!(read(&out_path).unwrap(), original_data);
-                assert!(!std::fs::exists(journal_path).unwrap());
+                assert!(!std::fs::exists(metadata_path).unwrap());
             })
             .unwrap();
     }
