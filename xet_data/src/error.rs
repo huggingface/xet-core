@@ -89,6 +89,9 @@ pub enum DataError {
     #[error("File reconstruction error: {0}")]
     FileReconstructionError(#[from] FileReconstructionError),
 
+    #[error("Resume metadata error: {0}")]
+    ResumeMetadata(#[from] crate::file_reconstruction::ResumeMetadataError),
+
     #[error("Runtime error: {0}")]
     RuntimeError(#[from] RuntimeError),
 

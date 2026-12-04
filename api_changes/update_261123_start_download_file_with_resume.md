@@ -1,13 +1,19 @@
 # Resumable downloads: `XetFileDownloadGroup::start_download_file`; `download_file_to_path` deprecated
 
 **Date**: 2026-11-23
-**Crates**: `hf-xet` (`xet_session::XetFileDownloadGroup`), `xet-data` (`FileDownloadSession`, `DataError`),
-`hf_xet` (Python)
+**Crates**: `hf-xet` (`xet_session::XetFileDownloadGroup`), `xet-data` (`FileDownloadSession`,
+`FileReconstructor`, `file_reconstruction` exports), `xet-client` (`FileRange`), `hf_xet` (Python)
 
 ## What changed
 
 File downloads can resume from a partial local file. The `hf-xet` API gains new methods that take a
 `resume` flag, and the old methods are deprecated without changing their signatures.
+
+Resume is driven by a **resume metadata file**: a small file, written alongside the download,
+that records the length of every chunk already written to disk. The metadata file is what makes a resumed
+file verifiable — a file uploaded by a different chunker cannot be re-chunked locally to reproduce
+its xet hash, so the recorded lengths are the only way to recover the chunk sequence the hash was
+built from. See "On-disk artifacts" below.
 
 ### New: `XetFileDownloadGroup::start_download_file` / `start_download_file_blocking`
 
@@ -22,22 +28,25 @@ The same as `download_file_to_path` / `download_file_to_path_blocking` plus `res
 return a `XetFileDownload` handle immediately; the download runs in the background and `finish`
 waits for it. The name matches the Python method, `XetFileDownloadGroup.start_download_file`.
 
-With `resume = false`, `dest_path` is overwritten, exactly as before.
+With `resume = false`, `dest_path` is truncated to zero and rewritten, exactly as before.
 
 With `resume = true`:
 
-- A missing or empty `dest_path` is a fresh download.
-- A non-empty `dest_path` is treated as a partial download: only the bytes after its current length
-  are downloaded and appended.
-- After the append, the file's xet hash is computed and compared with `file_info`. On a mismatch,
-  meaning the local prefix did not belong to this file, a warning is logged and the file is
-  downloaded again from scratch. This hashes the whole file, so a resume costs a full local read.
-- A file that is already complete reconstructs zero bytes, then is verified like any other resume.
-
-Progress for a resumed file covers only the downloaded part: its `total_bytes` is the file size
-minus the local prefix. When verification fails and the file is downloaded again, the abandoned
-attempt's logical bytes are removed from the group totals, so the file is counted once at its full
-size; the bytes already fetched for it stay in the transfer totals.
+- A missing or empty `dest_path` is a fresh download; the flag is dropped.
+- Otherwise the session looks for the metadata belonging to this `(file hash, destination path)`
+  pair. The resume point is the end of the last complete chunk recorded there that still fits
+  within the file's current length. `dest_path` is truncated to that point and the download
+  continues from it, so a partial trailing chunk is always refetched.
+- **No usable metadata file means no resume.** A missing file, or one written for a different file
+  hash or format version, resets the resume point to zero: `dest_path` is truncated and downloaded
+  in full. This is not an error and is not logged as one. A file copied from elsewhere, or one
+  whose metadata was deleted, therefore downloads from scratch even with `resume = true`.
+- After a resume that actually appended bytes, the file's xet hash is recomputed from the
+  metadata's chunk lengths and compared with `file_info`. On a mismatch, on a `ResumeMetadataError`
+  raised while hashing, or if `file_info` carries a size and the file's size differs from it, a
+  warning is logged and the file is downloaded again from scratch. The check reads and hashes every byte of the file, so a resume costs a full local
+  read. Its memory use is bounded at a few tens of kilobytes regardless of file size.
+- A file that is already complete appends zero bytes and is still verified.
 
 ### Deprecated: `download_file_to_path` / `download_file_to_path_blocking`
 
@@ -70,11 +79,125 @@ group.start_download_file(file_info, dest_path, resume=False)
 
 Defaults to `False`, so existing calls are unaffected. `resume=True` behaves as described above.
 
-### `xet-data`: changed in place, no deprecation period
+## Progress accounting
 
-`xet-data` is meant to be used through `hf-xet`, so its changes are not staged:
+For a resumed file, the item's `total_bytes` is the number of bytes still to download — the file
+size minus the resume offset — not the full file size. The bytes already on disk are never counted
+as completed.
 
-- `FileDownloadSession::download_file` and `download_file_background` take a third argument,
-  `resume: bool`. Pass `false` for the previous behavior.
-- `GroupProgress::remove_item(id)` is new. It unregisters an item and subtracts its logical bytes
-  from the group totals.
+When verification fails and the file is downloaded again, the second attempt registers a **new**
+progress item under the same id. The per-item report is replaced by the second attempt, so
+item-level progress is correct, but the group-level `total_bytes` and `total_bytes_completed`
+retain the abandoned attempt's contribution as well. Group totals for such a file are therefore
+inflated by roughly the size of the first attempt; the completed/total ratio still reaches 1.
+Downstream code that compares a group's `total_bytes` against the sum of the file sizes it queued
+will see a discrepancy whenever a resume failed verification.
+
+## `xet-data`: changed in place, no deprecation period
+
+`xet-data` is meant to be used through `hf-xet`, so its changes are not staged.
+
+### `FileDownloadSession`
+
+`download_file` and `download_file_background` take a third argument, `resume: bool`. Pass `false`
+for the previous behavior; the return value is unchanged.
+
+```rust
+// Before
+let (id, n_bytes) = session.download_file(&file_info, &path).await?;
+// After
+let (id, n_bytes) = session.download_file(&file_info, &path, false).await?;
+```
+
+### `FileReconstructor::reconstruct_to_file`
+
+```rust
+// Before
+pub async fn reconstruct_to_file(self, path: &Path, write_offset: Option<u64>, truncate_file: bool)
+    -> Result<u64>;
+// After
+pub async fn reconstruct_to_file(
+    self,
+    path: &Path,
+    write_offset: Option<u64>,
+    set_file_length: Option<u64>,
+    resume_metadata_writer: Option<ResumeMetadataWriter>,
+) -> Result<u64>;
+```
+
+`truncate_file: bool` became `set_file_length: Option<u64>`, which is applied with `set_len` before
+reconstruction starts and can extend a file with zero bytes as well as shorten it:
+
+| Before | After |
+| --- | --- |
+| `truncate_file: true` | `set_file_length: Some(0)` |
+| `truncate_file: false` | `set_file_length: None` |
+| — | `set_file_length: Some(n)` — new: start from an existing `n`-byte prefix |
+
+The file is now always opened with `truncate(false)`; the length is set explicitly. The return
+value is unchanged.
+
+`resume_metadata_writer` is the new last argument. Pass `None` to keep the previous behavior; pass
+`Some(writer)` to have each term's original chunk lengths appended to the metadata as that term is
+written. Records are written only after the bytes they describe have been written, so the metadata
+file can lag the data file but never lead it.
+
+This parameter and the type are `#[cfg(not(target_family = "wasm"))]`; the wasm build has no
+metadata files.
+
+### New public exports from `xet_data::file_reconstruction`
+
+- `ResumeMetadataWriter`, `ResumeMetadataReader`, `ResumeMetadataError` — non-wasm only.
+- `ChunkData` (`{ offset: usize, size: usize }`), previously reachable only through
+  `XorbBlockData::chunks`.
+
+### Other internal signature changes that will conflict on merge
+
+- `DataFuture` resolves to `(Bytes, Vec<u32>)` instead of `Bytes`; the second element is the
+  original lengths of the chunks the data came from. These lengths can cover more bytes than the
+  data itself when a range starts or ends mid-chunk. The type is not re-exported from
+  `file_reconstruction`, but `DataWriter::set_next_term_data_source` takes it, and
+  `FileTerm::extract_bytes` and `XorbBlock` now produce it.
+- `SequentialWriter::new` (crate-private) takes a fifth argument, `Option<ResumeMetadataWriter>`.
+- `XorbBlockData::chunks` is `Vec<(usize, ChunkData)>`, replacing a flat byte-offset vector, so
+  each chunk now carries its own size rather than being derived from the next offset.
+- `ResumeMetadataWriter` and `ResumeMetadataReader` return `ResumeMetadataError` instead of
+  `std::io::Error` for metadata operations. `ResumeMetadataReader::read_batch` also returns
+  `Result<(), ResumeMetadataError>` instead of `std::io::Result<()>`. It rejects zero and oversized
+  chunk lengths with
+  `ResumeMetadataError::InvalidChunkLength`; file I/O failures use `ResumeMetadataError::Io`,
+  which converts into `DataError::ResumeMetadata`.
+
+## `xet-client`: `FileRange::from_offset`
+
+```rust
+pub fn from_offset(offset: u64) -> Self // == FileRange::new(offset, u64::MAX)
+```
+
+An open-ended range starting at `offset`. `FileRange::from_offset(0)` is equivalent to
+`FileRange::full()`.
+
+## On-disk artifacts
+
+Resume metadata lives in a `resume_metadata` directory inside the parent of
+`shard_cache_directory`, which makes it a sibling of the `shard-cache` directory in every session
+layout. One file per download:
+
+```
+<parent of shard_cache_directory>/resume_metadata/<file hash hex>-<hash of absolute dest path hex>
+```
+
+For a default endpoint-backed session that is
+`<xet cache root>/<endpoint tag>/resume_metadata/`, next to `<endpoint tag>/shard-cache/`.
+
+The destination is mixed into the name so that two concurrent downloads of the same file to
+different paths do not share metadata.
+
+Format: `b"XET_RESUME_METADATA"` + a version byte (`1`) + the raw 32-byte xet hash, followed by
+big-endian `u32` chunk lengths. The header is validated on open; a mismatch truncates the file and
+starts over.
+
+A metadata file is deleted once its download completes — including the case where verification failed and
+the file was refetched. It is intentionally left behind when a download fails or is interrupted,
+which is what makes the next attempt resumable. Deleting these files by hand is safe: it only
+forces the next `resume = true` download of that file to start from zero.

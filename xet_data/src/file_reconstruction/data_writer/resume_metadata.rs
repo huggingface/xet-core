@@ -4,6 +4,17 @@ use std::path::Path;
 
 use xet_core_structures::merklehash::MerkleHash;
 use xet_core_structures::utils::serialization_utils::{read_hash, read_u8, write_hash, write_u8};
+use xet_core_structures::xorb_object::constants::MAX_CHUNK_SIZE;
+
+#[derive(thiserror::Error, Debug)]
+pub enum ResumeMetadataError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid resume metadata: {0}")]
+    InvalidData(String),
+    #[error("invalid chunk length {0}, expected a value between 1 and MAX_CHUNK_SIZE")]
+    InvalidChunkLength(u32),
+}
 
 /// Fixed prefix identifying the resume metadata format.
 pub const RESUME_METADATA_PREFIX: &[u8] = b"XET_RESUME_METADATA";
@@ -36,11 +47,11 @@ impl ResumeMetadataHeader {
         }
     }
 
-    fn read_from(reader: &mut impl Read) -> std::io::Result<Self> {
+    fn read_from(reader: &mut impl Read) -> Result<Self, ResumeMetadataError> {
         let mut prefix = vec![0u8; RESUME_METADATA_PREFIX.len()];
         reader.read_exact(&mut prefix)?;
         if prefix != RESUME_METADATA_PREFIX {
-            return Err(std::io::Error::new(ErrorKind::InvalidData, "invalid resume metadata prefix"));
+            return Err(ResumeMetadataError::InvalidData("invalid resume metadata prefix".to_string()));
         }
 
         Ok(Self {
@@ -49,10 +60,10 @@ impl ResumeMetadataHeader {
         })
     }
 
-    fn write_to(&self, writer: &mut impl Write) -> std::io::Result<()> {
+    fn write_to(&self, writer: &mut impl Write) -> Result<(), ResumeMetadataError> {
         writer.write_all(RESUME_METADATA_PREFIX)?;
         write_u8(writer, self.version)?;
-        write_hash(writer, &self.hash)
+        Ok(write_hash(writer, &self.hash)?)
     }
 
     fn matches(&self, xet_hash: MerkleHash) -> bool {
@@ -65,7 +76,7 @@ impl ResumeMetadataWriter {
     ///
     /// A missing, malformed, or mismatched header causes the file to be truncated
     /// and a new header to be written. The file is positioned at its end either way.
-    pub fn open(path: impl AsRef<Path>, xet_hash: MerkleHash) -> std::io::Result<Self> {
+    pub fn open(path: impl AsRef<Path>, xet_hash: MerkleHash) -> Result<Self, ResumeMetadataError> {
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -94,7 +105,11 @@ impl ResumeMetadataWriter {
     ///
     /// Returns the accumulated byte length. Entries beyond that point are truncated, and the
     /// writer is positioned immediately after the last retained chunk length.
-    pub fn open_for_offset(path: impl AsRef<Path>, xet_hash: MerkleHash, offset: u64) -> std::io::Result<(Self, u64)> {
+    pub fn open_for_offset(
+        path: impl AsRef<Path>,
+        xet_hash: MerkleHash,
+        offset: u64,
+    ) -> Result<(Self, u64), ResumeMetadataError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -128,7 +143,7 @@ impl ResumeMetadataWriter {
             match reader.read_exact(&mut length_bytes) {
                 Ok(()) => {},
                 Err(err) if err.kind() == ErrorKind::UnexpectedEof => break,
-                Err(err) => return Err(err),
+                Err(err) => return Err(ResumeMetadataError::Io(err)),
             }
 
             let chunk_length = u32::from_be_bytes(length_bytes) as u64;
@@ -151,7 +166,7 @@ impl ResumeMetadataWriter {
         ))
     }
 
-    pub fn write_chunk_lengths(&mut self, chunk_lengths: &[u32]) -> std::io::Result<()> {
+    pub fn write_chunk_lengths(&mut self, chunk_lengths: &[u32]) -> Result<(), ResumeMetadataError> {
         for chunk_length in chunk_lengths {
             self.writer.write_all(&chunk_length.to_be_bytes())?;
         }
@@ -159,8 +174,8 @@ impl ResumeMetadataWriter {
     }
 
     /// Flushes buffered records to the underlying file.
-    pub fn flush(&mut self) -> std::io::Result<()> {
-        self.writer.flush()
+    pub fn flush(&mut self) -> Result<(), ResumeMetadataError> {
+        Ok(self.writer.flush()?)
     }
 }
 
@@ -179,23 +194,22 @@ impl ResumeMetadataReader {
     /// Fails with [`ErrorKind::InvalidData`] when the prefix or version does not match, or
     /// when the body does not divide evenly into chunk-length records, which indicates the
     /// file was torn by an interrupted write.
-    pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, ResumeMetadataError> {
         let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
 
         let header = ResumeMetadataHeader::read_from(&mut file)?;
         if header.version != RESUME_METADATA_VERSION {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidData,
-                format!("unsupported resume metadata version {}", header.version),
-            ));
+            return Err(ResumeMetadataError::InvalidData(format!(
+                "unsupported resume metadata version {}",
+                header.version
+            )));
         }
 
         let body_len = file_len - RESUME_METADATA_HEADER_LEN as u64;
         if !body_len.is_multiple_of(RESUME_METADATA_RECORD_LEN as u64) {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidData,
-                "resume metadata ends with a partial chunk length record",
+            return Err(ResumeMetadataError::InvalidData(
+                "resume metadata ends with a partial chunk length record".to_string(),
             ));
         }
 
@@ -219,10 +233,8 @@ impl ResumeMetadataReader {
     /// Reads the next `n_chunks` chunk lengths into `out`, replacing its contents.
     ///
     /// Reads fewer only when fewer remain; `out` comes back empty once
-    /// [`Self::chunks_remaining`] reaches zero. Lengths come back exactly as recorded and
-    /// are not range-checked, so a caller sizing a read from one must first reject anything
-    /// above `MAX_CHUNK_SIZE`.
-    pub fn read_batch(&mut self, out: &mut Vec<u32>, n_chunks: usize) -> std::io::Result<()> {
+    /// [`Self::chunks_remaining`] reaches zero. Lengths must be between 1 and `MAX_CHUNK_SIZE`.
+    pub fn read_batch(&mut self, out: &mut Vec<u32>, n_chunks: usize) -> Result<(), ResumeMetadataError> {
         out.clear();
 
         let count = (n_chunks as u64).min(self.chunks_remaining) as usize;
@@ -237,8 +249,11 @@ impl ResumeMetadataReader {
             let chunk_length = u32::from_be_bytes(
                 record
                     .try_into()
-                    .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "invalid metadata record".to_string()))?,
+                    .map_err(|_| ResumeMetadataError::InvalidData("invalid metadata record".to_string()))?,
             );
+            if chunk_length == 0 || chunk_length as usize > *MAX_CHUNK_SIZE {
+                return Err(ResumeMetadataError::InvalidChunkLength(chunk_length));
+            }
             out.push(chunk_length);
         }
         self.chunks_remaining -= count as u64;
@@ -472,7 +487,28 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
 
         let err = ResumeMetadataReader::open(&path).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert!(matches!(err, ResumeMetadataError::InvalidData(_)));
+    }
+
+    #[test]
+    fn reader_rejects_invalid_chunk_length() {
+        for invalid_length in [0, *MAX_CHUNK_SIZE as u32 + 1] {
+            let temp = tempdir().unwrap();
+            let path = temp.path().join("resume.metadata");
+            let xet_hash = MerkleHash::from([42; 32]);
+
+            let mut writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
+            writer.write_chunk_lengths(&[invalid_length]).unwrap();
+            writer.flush().unwrap();
+            drop(writer);
+
+            let mut reader = ResumeMetadataReader::open(&path).unwrap();
+            let mut batch = Vec::new();
+            assert!(matches!(
+                reader.read_batch(&mut batch, 1),
+                Err(ResumeMetadataError::InvalidChunkLength(length)) if length == invalid_length
+            ));
+        }
     }
 
     #[test]

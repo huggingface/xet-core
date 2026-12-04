@@ -444,7 +444,22 @@ impl FileDownloadSession {
             return Ok(total_bytes);
         }
 
-        if !self.verify_local_file(write_path, file_info).await? {
+        let file_matches = match self.verify_local_file(write_path, file_info).await {
+            Ok(file_matches) => file_matches,
+            Err(DataError::ResumeMetadata(err)) => {
+                tracing::warn!(
+                    error = %err,
+                    path = %write_path.display(),
+                    "Failed to verify resumed file; restarting download"
+                );
+                let (total_bytes, _) = self.download_file_with_id(file_info, write_path, false, id).await?;
+                self.cleanup_metadata(file_info, write_path);
+                return Ok(total_bytes);
+            },
+            Err(err) => return Err(err),
+        };
+
+        if !file_matches {
             tracing::warn!(
                 file_hash = %file_info.hash(),
                 path = %write_path.display(),
@@ -667,10 +682,6 @@ fn hash_file_with_resume_metadata(
         chunk_nodes.clear();
         for &chunk_length in chunk_lengths.iter() {
             ctx.check_sigint_shutdown()?;
-            if chunk_length > *MAX_CHUNK_SIZE as u32 {
-                return Err(DataError::InternalError("invalid metadata provided".to_string()));
-            }
-
             let chunk = &mut chunk_buffer[..chunk_length as usize];
             file.read_exact(chunk)?;
             chunk_nodes.push((compute_data_hash(chunk), chunk_length as u64));
@@ -745,6 +756,45 @@ mod tests {
             .clone()
     }
 
+    /// Deterministic data that the content-defined chunker splits into several chunks.
+    fn multi_chunk_data(len: usize) -> Vec<u8> {
+        let mut state = 0x5eed_1234_abcd_0001u64;
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (state >> 33) as u8
+            })
+            .collect()
+    }
+
+    /// Reproduces what an interrupted download leaves on disk: the first `n_chunks` chunks of
+    /// `data` in `out_path`, and resume metadata recording exactly those chunk lengths.
+    ///
+    /// Uses the same chunker the upload path uses, so the recorded boundaries are the file's real
+    /// ones. Returns the resumable prefix length.
+    fn seed_interrupted_download(
+        session: &FileDownloadSession,
+        xfi: &XetFileInfo,
+        out_path: &Path,
+        data: &[u8],
+        n_chunks: usize,
+    ) -> u64 {
+        let chunks = crate::deduplication::Chunker::default().next_block(data, true);
+        assert!(chunks.len() > n_chunks, "test data must span more than {n_chunks} chunks");
+        let chunk_lengths: Vec<u32> = chunks[..n_chunks].iter().map(|c| c.data.len() as u32).collect();
+        let prefix_len: u64 = chunk_lengths.iter().map(|&l| l as u64).sum();
+
+        write(out_path, &data[..prefix_len as usize]).unwrap();
+
+        let metadata_path = session.resume_metadata_path(xfi, out_path).unwrap();
+        std::fs::create_dir_all(metadata_path.parent().unwrap()).unwrap();
+        let mut metadata = ResumeMetadataWriter::open(&metadata_path, xfi.merkle_hash().unwrap()).unwrap();
+        metadata.write_chunk_lengths(&chunk_lengths).unwrap();
+        metadata.flush().unwrap();
+
+        prefix_len
+    }
+
     async fn upload_data(cas_path: &Path, data: &[u8]) -> XetFileInfo {
         let ctx = XetContext::default().unwrap();
         let upload_session = FileUploadSession::new(TranslatorConfig::local_config(&ctx, cas_path).unwrap().into())
@@ -784,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn test_download_file_with_resume() {
+    fn test_download_file_with_resume_without_metadata_downloads_in_full() {
         let runtime = get_runtime();
         runtime
             .bridge_sync(async {
@@ -799,14 +849,53 @@ mod tests {
 
                 let out_path = temp.path().join("resume_output.txt");
 
-                // Seed a partial file (first 20 bytes) to simulate an interrupted download.
-                let partial_size = 20usize;
-                write(&out_path, &original_data[..partial_size]).unwrap();
+                // A partial file on its own, with no resume metadata alongside it.
+                write(&out_path, &original_data[..20]).unwrap();
 
-                let (_id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
+                let (id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
 
                 assert_eq!(n_bytes, original_data.len() as u64);
                 assert_eq!(read(&out_path).unwrap(), original_data);
+
+                // Without resume metadata the prefix is unusable, so the whole file is fetched.
+                let item = session.item_report(id).unwrap();
+                assert_eq!(item.total_bytes, original_data.len() as u64);
+            })
+            .unwrap();
+    }
+
+    /// The one case where resume actually resumes: a prefix ending on a real chunk boundary with
+    /// metadata to match. Asserting the file contents alone would pass even if resume silently
+    /// re-downloaded everything, so assert how much was scheduled.
+    #[test]
+    fn test_download_file_with_resume_fetches_only_the_tail() {
+        let runtime = get_runtime();
+        runtime
+            .bridge_sync(async {
+                let temp = tempdir().unwrap();
+                let cas_path = temp.path().join("cas");
+                let original_data = multi_chunk_data(512 * 1024);
+
+                let xfi = upload_data(&cas_path, &original_data).await;
+
+                let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
+                let session = FileDownloadSession::new(config.into(), None).await.unwrap();
+
+                let out_path = temp.path().join("resume_tail.bin");
+                let prefix_len = seed_interrupted_download(&session, &xfi, &out_path, &original_data, 2);
+
+                let (id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
+
+                assert_eq!(n_bytes, original_data.len() as u64);
+                assert_eq!(read(&out_path).unwrap(), original_data);
+
+                let item = session.item_report(id).expect("download must register progress");
+                assert_eq!(
+                    item.total_bytes,
+                    original_data.len() as u64 - prefix_len,
+                    "resume must schedule only the bytes after the recorded prefix"
+                );
+                assert_eq!(item.bytes_completed, item.total_bytes);
             })
             .unwrap();
     }
@@ -828,10 +917,13 @@ mod tests {
                 let out_path = temp.path().join("resume_empty.txt");
                 write(&out_path, b"").unwrap();
 
-                let (_id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
+                let (id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
 
                 assert_eq!(n_bytes, original_data.len() as u64);
                 assert_eq!(read(&out_path).unwrap(), original_data);
+
+                let item = session.item_report(id).unwrap();
+                assert_eq!(item.total_bytes, original_data.len() as u64);
             })
             .unwrap();
     }
@@ -860,11 +952,16 @@ mod tests {
                 metadata.flush().unwrap();
                 drop(metadata);
 
-                let (_id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
+                let (id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
 
                 assert_eq!(n_bytes, original_data.len() as u64);
                 assert_eq!(read(&out_path).unwrap(), original_data);
                 assert!(!std::fs::exists(metadata_path).unwrap());
+
+                // Progress counts bytes still to fetch, and a complete file needs none. Note this
+                // means such a file contributes nothing to the group totals.
+                let item = session.item_report(id).unwrap();
+                assert_eq!(item.total_bytes, 0);
             })
             .unwrap();
     }
@@ -897,6 +994,38 @@ mod tests {
                 assert_eq!(n_bytes, original_data.len() as u64);
                 assert_eq!(read(&out_path).unwrap(), original_data);
                 assert!(!std::fs::exists(metadata_path).unwrap());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn test_download_file_with_invalid_metadata_redownloads() {
+        let runtime = get_runtime();
+        runtime
+            .bridge_sync(async {
+                let temp = tempdir().unwrap();
+                let cas_path = temp.path().join("cas");
+                let original_data = b"Invalid resume metadata must trigger a fresh download";
+
+                let xfi = upload_data(&cas_path, original_data).await;
+                let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
+                let session = FileDownloadSession::new(config.into(), None).await.unwrap();
+
+                let out_path = temp.path().join("resume_complete.txt");
+                write(&out_path, original_data).unwrap();
+
+                let journal_path = session.resume_metadata_path(&xfi, &out_path).unwrap();
+                std::fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
+                let mut journal = ResumeMetadataWriter::open(&journal_path, xfi.merkle_hash().unwrap()).unwrap();
+                journal.write_chunk_lengths(&[0]).unwrap();
+                journal.flush().unwrap();
+                drop(journal);
+
+                let (_id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
+
+                assert_eq!(n_bytes, original_data.len() as u64);
+                assert_eq!(read(&out_path).unwrap(), original_data);
+                assert!(!journal_path.exists());
             })
             .unwrap();
     }
