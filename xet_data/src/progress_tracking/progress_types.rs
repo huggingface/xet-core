@@ -105,11 +105,7 @@ impl GroupProgress {
 
     /// Removes an item and its logical bytes from the group totals.
     ///
-    /// Transfer bytes are deliberately left in place. They measure what actually crossed the
-    /// network, and work that is abandoned still cost that traffic; the telemetry payload reports
-    /// the group's transfer counter as the session's network cost, so unwinding it would
-    /// under-report. Both transfer counters keep the removed item's share, so they stay balanced
-    /// against each other.
+    /// Transfer bytes are left in place.
     pub fn remove_item(&self, id: UniqueId) {
         let mut items = self.items.lock().unwrap();
         let Some(item) = items.remove(&id) else {

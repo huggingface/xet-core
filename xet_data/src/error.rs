@@ -89,6 +89,7 @@ pub enum DataError {
     #[error("File reconstruction error: {0}")]
     FileReconstructionError(#[from] FileReconstructionError),
 
+    #[cfg(not(target_family = "wasm"))]
     #[error("Resume metadata error: {0}")]
     ResumeMetadata(#[from] crate::file_reconstruction::ResumeMetadataError),
 
