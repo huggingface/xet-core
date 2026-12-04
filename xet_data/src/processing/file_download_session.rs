@@ -516,9 +516,6 @@ impl FileDownloadSession {
         resume: bool,
         id: UniqueId,
     ) -> Result<(u64, u64)> {
-        let name = Arc::from(write_path.to_string_lossy().as_ref());
-        let progress_updater = self.progress.new_item(id, name);
-
         let offset = if resume {
             std::fs::metadata(write_path).map(|f| f.len()).ok()
         } else {
@@ -527,6 +524,19 @@ impl FileDownloadSession {
 
         let (resume_metadata_writer, offset) = self.open_resume_metadata_writer(file_info, write_path, offset);
         let range = offset.map(FileRange::from_offset);
+
+        // Drop any superseded attempt immediately before registering the replacement.
+        //
+        // A retry reuses the id of an attempt that was abandoned, so its bytes have to come out of
+        // the group totals or the file is counted once per attempt. Between the removal and the
+        // replacement being sized by `setup_reconstructor` just below, the group total is short by
+        // that amount, and a consumer that turns snapshots into increments cannot represent a
+        // decrease (`xet_pkg::legacy::progress_tracking` clamps it to zero), so it would count the
+        // re-added bytes as new work. Keep these adjacent: opening the resume metadata above walks
+        // every recorded chunk, seconds of work on a very large file, and must not sit in between.
+        let name = Arc::from(write_path.to_string_lossy().as_ref());
+        self.progress.remove_item(id);
+        let progress_updater = self.progress.new_item(id, name);
         let reconstructor = self.setup_reconstructor(file_info, range, Some(progress_updater))?;
         let set_file_length = Some(offset.unwrap_or(0));
         let n_bytes = reconstructor
@@ -962,6 +972,63 @@ mod tests {
                 // means such a file contributes nothing to the group totals.
                 let item = session.item_report(id).unwrap();
                 assert_eq!(item.total_bytes, 0);
+            })
+            .unwrap();
+    }
+
+    /// A resumed attempt that fails verification is abandoned and retried under the same id.
+    /// The group counters are an aggregate over items, so the abandoned attempt must not leave
+    /// its bytes behind: the file is one file however many attempts it took.
+    #[test]
+    fn test_download_file_resume_verification_failure_counts_the_file_once() {
+        let runtime = get_runtime();
+        runtime
+            .bridge_sync(async {
+                let temp = tempdir().unwrap();
+                let cas_path = temp.path().join("cas");
+                let original_data = multi_chunk_data(512 * 1024);
+
+                let xfi = upload_data(&cas_path, &original_data).await;
+
+                let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
+                let session = FileDownloadSession::new(config.into(), None).await.unwrap();
+
+                let out_path = temp.path().join("resume_corrupt_prefix.bin");
+                let prefix_len = seed_interrupted_download(&session, &xfi, &out_path, &original_data, 2);
+
+                // Correct chunk lengths, wrong bytes: the resume appends the tail, then the hash
+                // check rejects the prefix and the whole file is downloaded again.
+                let mut corrupt_prefix = original_data[..prefix_len as usize].to_vec();
+                corrupt_prefix[0] ^= 0xFF;
+                write(&out_path, &corrupt_prefix).unwrap();
+
+                let (id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
+
+                assert_eq!(n_bytes, original_data.len() as u64);
+                assert_eq!(read(&out_path).unwrap(), original_data);
+
+                let item = session.item_report(id).unwrap();
+                assert_eq!(item.total_bytes, original_data.len() as u64);
+
+                let report = session.report();
+                assert_eq!(
+                    report.total_bytes,
+                    original_data.len() as u64,
+                    "the abandoned resume attempt must not stay in the group total"
+                );
+                assert_eq!(report.total_bytes_completed, original_data.len() as u64);
+
+                // Transfer bytes are not released: the abandoned attempt really did fetch them,
+                // and telemetry reports this counter as the session's network cost. The payload is
+                // incompressible, so the network bytes cannot fall below the logical bytes of both
+                // attempts put together.
+                let both_attempts = original_data.len() as u64 + (original_data.len() as u64 - prefix_len);
+                assert!(
+                    report.total_transfer_bytes >= both_attempts,
+                    "network bytes {} must still include the abandoned attempt ({both_attempts})",
+                    report.total_transfer_bytes
+                );
+                assert_eq!(report.total_transfer_bytes_completed, report.total_transfer_bytes);
             })
             .unwrap();
     }
