@@ -16,6 +16,8 @@ use xet_runtime::utils::adjustable_semaphore::AdjustableSemaphorePermit;
 use super::super::data_writer::{DataFuture, DataWriter};
 use super::super::run_state::RunState;
 use super::super::{FileReconstructionError, Result};
+#[cfg(not(target_family = "wasm"))]
+use super::resume_metadata::ResumeMetadataWriter;
 use crate::progress_tracking::ItemProgressUpdater;
 
 // On macOS and Linux, writev(int fildes, const struct iovec *iov, int iovcnt) may return EINVAL if
@@ -29,20 +31,24 @@ use crate::progress_tracking::ItemProgressUpdater;
 // 64 MiB, this effectively limits total number of bytes in iov to 64 MiB * 24 = 1.5 GiB.
 const WRITEV_MAX_SLICE: usize = 24;
 
-/// Items sent through the sequential writer queue. Each item is either a data
-/// chunk (with a oneshot receiver that resolves to the actual bytes) or a
-/// finish marker indicating no more items will follow.
+/// Items sent through the sequential writer queue. Each item is either data
+/// (with a oneshot receiver that resolves to bytes and original chunk lengths)
+/// or a finish marker indicating no more items will follow.
 pub(crate) enum SequentialRetrievalItem {
     Data {
-        receiver: oneshot::Receiver<Bytes>,
+        receiver: oneshot::Receiver<(Bytes, Vec<u32>)>,
         permit: Option<AdjustableSemaphorePermit>,
     },
     Finish,
 }
 
-/// Pending write data with its associated permit.
+/// Pending write data, its original chunk lengths, and the associated permit.
 #[cfg(not(target_family = "wasm"))]
-type PendingWrite = (Bytes, Option<AdjustableSemaphorePermit>);
+struct PendingWrite {
+    data: Bytes,
+    chunk_lengths: Vec<u32>,
+    permit: Option<AdjustableSemaphorePermit>,
+}
 
 /// Background writer thread that processes queue items and dispatches data
 /// to an output sink (a `Write` impl or a stream function).
@@ -54,6 +60,7 @@ struct SyncWriterThread {
     progress_updater: Option<Arc<ItemProgressUpdater>>,
     run_state: Arc<RunState>,
     pending: Option<SequentialRetrievalItem>,
+    resume_metadata_writer: Option<ResumeMetadataWriter>,
     finished: bool,
 }
 
@@ -65,6 +72,7 @@ impl SyncWriterThread {
         bytes_written: Arc<AtomicU64>,
         progress_updater: Option<Arc<ItemProgressUpdater>>,
         run_state: Arc<RunState>,
+        resume_metadata_writer: Option<ResumeMetadataWriter>,
     ) -> Self {
         Self {
             ctx,
@@ -73,12 +81,13 @@ impl SyncWriterThread {
             progress_updater,
             run_state,
             pending: None,
+            resume_metadata_writer,
             finished: false,
         }
     }
 
     /// Get the next write data, optionally blocking to receive it.
-    /// Returns Some((data, permit)) if data is available, None if finished or channel closed.
+    /// Returns the data, chunk lengths, and permit if available, or None if finished or the channel closed.
     /// Sets self.finished = true when Finish is received.
     ///
     /// If should_block is false and data isn't ready yet, the QueueItem is put back
@@ -99,7 +108,7 @@ impl SyncWriterThread {
         match self.pending.take() {
             Some(SequentialRetrievalItem::Data { mut receiver, permit }) => {
                 if should_block {
-                    let data = match receiver.blocking_recv() {
+                    let (data, chunk_lengths) = match receiver.blocking_recv() {
                         Ok(data) => data,
                         Err(_) => {
                             self.run_state.check_error()?;
@@ -108,11 +117,19 @@ impl SyncWriterThread {
                             ));
                         },
                     };
-                    Ok(Some((data, permit)))
+                    Ok(Some(PendingWrite {
+                        data,
+                        chunk_lengths,
+                        permit,
+                    }))
                 } else {
                     // Non-blocking: try to receive data.
                     match receiver.try_recv() {
-                        Ok(data) => Ok(Some((data, permit))),
+                        Ok((data, chunk_lengths)) => Ok(Some(PendingWrite {
+                            data,
+                            chunk_lengths,
+                            permit,
+                        })),
                         Err(oneshot::error::TryRecvError::Empty) => {
                             // Data not ready - put the item back in pending.
                             self.pending = Some(SequentialRetrievalItem::Data { receiver, permit });
@@ -135,16 +152,33 @@ impl SyncWriterThread {
         }
     }
 
+    fn write_chunk_lengths(&mut self, chunk_lengths: &[u32]) -> Result<()> {
+        if let Some(writer) = self.resume_metadata_writer.as_mut() {
+            writer.write_chunk_lengths(chunk_lengths)?;
+        }
+        Ok(())
+    }
+
+    fn flush_chunk_lengths(&mut self) -> Result<()> {
+        if let Some(writer) = self.resume_metadata_writer.as_mut() {
+            writer.flush()?;
+        }
+        Ok(())
+    }
+
     /// Run the non-vectorized writer loop.
     fn run(mut self, mut writer: impl Write) -> Result<()> {
-        while let Some((data, permit)) = self.next_write(true)? {
-            let len = data.len() as u64;
-            writer.write_all(&data)?;
+        while let Some(write) = self.next_write(true)? {
+            let len = write.data.len() as u64;
+            writer.write_all(&write.data)?;
+            self.write_chunk_lengths(&write.chunk_lengths)?;
+            self.flush_chunk_lengths()?;
+
             self.bytes_written.fetch_add(len, Ordering::Relaxed);
             if let Some(ref updater) = self.progress_updater {
                 updater.report_bytes_completed(len);
             }
-            drop(permit);
+            drop(write.permit);
 
             if self.finished {
                 break;
@@ -184,7 +218,7 @@ impl SyncWriterThread {
             let io_slices: Vec<IoSlice<'_>> = pending_writes
                 .iter()
                 .take(WRITEV_MAX_SLICE)
-                .map(|(data, _)| IoSlice::new(data))
+                .map(|write| IoSlice::new(&write.data))
                 .collect();
 
             // Call write_vectored.
@@ -205,19 +239,23 @@ impl SyncWriterThread {
                 updater.report_bytes_completed(written as u64);
             }
 
-            // Pop completed writes, releasing permits. For partial writes, slice the Bytes.
+            // Pop completed writes, recording their chunks and releasing permits.
+            // For partial writes, slice the Bytes and retain the lengths until the term completes.
             let mut remaining = written;
             while remaining > 0 && !pending_writes.is_empty() {
-                let front_len = pending_writes.front().unwrap().0.len();
+                let front_len = pending_writes.front().unwrap().data.len();
                 if remaining >= front_len {
                     remaining -= front_len;
-                    pending_writes.pop_front();
+                    let completed = pending_writes.pop_front().unwrap();
+                    self.write_chunk_lengths(&completed.chunk_lengths)?;
+                    drop(completed.permit);
                 } else {
                     let front = pending_writes.front_mut().unwrap();
-                    front.0 = front.0.slice(remaining..);
+                    front.data = front.data.slice(remaining..);
                     remaining = 0;
                 }
             }
+            self.flush_chunk_lengths()?;
         }
 
         writer.flush()?;
@@ -290,7 +328,7 @@ impl DataWriter for SequentialWriter {
             let result = async {
                 run_state.check_error()?;
 
-                let data = data_future.await?;
+                let (data, chunk_lengths) = data_future.await?;
 
                 if data.len() as u64 != expected_size {
                     return Err(FileReconstructionError::InternalWriterError(format!(
@@ -300,7 +338,7 @@ impl DataWriter for SequentialWriter {
                     )));
                 }
 
-                if sender.send(data).is_err() {
+                if sender.send((data, chunk_lengths)).is_err() {
                     run_state.check_error()?;
                     return Err(FileReconstructionError::InternalWriterError(
                         "Failed to send data: receiver dropped".to_string(),
@@ -407,6 +445,7 @@ impl SequentialWriter {
         writer: W,
         use_vectorized: bool,
         run_state: Arc<RunState>,
+        resume_metadata_writer: Option<ResumeMetadataWriter>,
     ) -> Box<dyn DataWriter> {
         let (tx, rx) = unbounded_channel::<SequentialRetrievalItem>();
         let bytes_written = Arc::new(AtomicU64::new(0));
@@ -418,8 +457,14 @@ impl SequentialWriter {
         let ctx_thread = ctx.clone();
 
         let handle = ctx.runtime.spawn_blocking(move || {
-            let writer_thread =
-                SyncWriterThread::new(ctx_thread, rx, bytes_written_clone, progress_updater, run_state_thread);
+            let writer_thread = SyncWriterThread::new(
+                ctx_thread,
+                rx,
+                bytes_written_clone,
+                progress_updater,
+                run_state_thread,
+                resume_metadata_writer,
+            );
             let result = if use_vectorized {
                 writer_thread.run_vectorized(writer)
             } else {
@@ -447,9 +492,12 @@ mod tests {
     use std::io;
     use std::time::Duration;
 
+    use tempfile::tempdir;
+    use xet_core_structures::merklehash::MerkleHash;
     use xet_runtime::core::XetContext;
     use xet_runtime::utils::adjustable_semaphore::AdjustableSemaphore;
 
+    use super::super::resume_metadata::{RESUME_METADATA_PREFIX, RESUME_METADATA_VERSION};
     use super::*;
 
     fn test_context() -> XetContext {
@@ -607,7 +655,8 @@ mod tests {
     }
 
     fn immediate_future(data: Bytes) -> DataFuture {
-        Box::pin(async move { Ok(data) })
+        let chunk_lengths = vec![data.len() as u32];
+        Box::pin(async move { Ok((data, chunk_lengths)) })
     }
 
     #[tokio::test]
@@ -620,6 +669,7 @@ mod tests {
             Box::new(SharedBuffer(buffer_clone)),
             false,
             RunState::new_for_test(),
+            None,
         );
 
         writer
@@ -642,6 +692,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_resume_metadata_writer() {
+        for use_vectorized in [false, true] {
+            let temp = tempdir().unwrap();
+            let metadata_path = temp.path().join("resume.metadata");
+            let xet_hash = MerkleHash::from([42; 32]);
+            let writer = ResumeMetadataWriter::open(&metadata_path, xet_hash).unwrap();
+            let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+            let mut writer = if use_vectorized {
+                let test_writer = TestWriter {
+                    buffer: buffer.clone(),
+                    ..TestWriter::new(TestWriterConfig::vectorized_partial(3))
+                };
+                SequentialWriter::new(
+                    &test_context(),
+                    Box::new(test_writer),
+                    true,
+                    RunState::new_for_test(),
+                    Some(writer),
+                )
+            } else {
+                SequentialWriter::new(
+                    &test_context(),
+                    Box::new(SharedBuffer(buffer.clone())),
+                    false,
+                    RunState::new_for_test(),
+                    Some(writer),
+                )
+            };
+
+            writer
+                .set_next_term_data_source(FileRange::new(0, 5), None, immediate_future(Bytes::from("Hello")))
+                .await
+                .unwrap();
+            writer
+                .set_next_term_data_source(FileRange::new(5, 6), None, immediate_future(Bytes::from(" ")))
+                .await
+                .unwrap();
+            writer
+                .set_next_term_data_source(FileRange::new(6, 11), None, immediate_future(Bytes::from("World")))
+                .await
+                .unwrap();
+            writer.finish().await.unwrap();
+
+            assert_eq!(&*buffer.lock().unwrap(), b"Hello World");
+
+            let mut expected = RESUME_METADATA_PREFIX.to_vec();
+            expected.push(RESUME_METADATA_VERSION);
+            expected.extend_from_slice(xet_hash.as_bytes());
+            for length in [5u32, 1, 5] {
+                expected.extend_from_slice(&length.to_be_bytes());
+            }
+            assert_eq!(std::fs::read(metadata_path).unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn test_delayed_future() {
         let buffer = Arc::new(std::sync::Mutex::new(Vec::new()));
         let buffer_clone = buffer.clone();
@@ -651,18 +758,19 @@ mod tests {
             Box::new(SharedBuffer(buffer_clone)),
             false,
             RunState::new_for_test(),
+            None,
         );
 
         // Create futures that resolve with delays
         let f0: DataFuture = Box::pin(async {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            Ok(Bytes::from("Hello"))
+            Ok((Bytes::from("Hello"), vec![5]))
         });
         let f1: DataFuture = Box::pin(async {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            Ok(Bytes::from(" "))
+            Ok((Bytes::from(" "), vec![1]))
         });
-        let f2: DataFuture = Box::pin(async { Ok(Bytes::from("World")) });
+        let f2: DataFuture = Box::pin(async { Ok((Bytes::from("World"), vec![5])) });
 
         writer.set_next_term_data_source(FileRange::new(0, 5), None, f0).await.unwrap();
         writer.set_next_term_data_source(FileRange::new(5, 6), None, f1).await.unwrap();
@@ -677,7 +785,8 @@ mod tests {
     #[tokio::test]
     async fn test_size_mismatch_error() {
         let buffer = std::io::Cursor::new(Vec::new());
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(buffer), false, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(buffer), false, RunState::new_for_test(), None);
 
         writer
             .set_next_term_data_source(FileRange::new(0, 10), None, immediate_future(Bytes::from("Hello")))
@@ -701,7 +810,7 @@ mod tests {
         }
 
         let mut writer =
-            SequentialWriter::new(&test_context(), Box::new(FailingWriter), false, RunState::new_for_test());
+            SequentialWriter::new(&test_context(), Box::new(FailingWriter), false, RunState::new_for_test(), None);
 
         writer
             .set_next_term_data_source(FileRange::new(0, 4), None, immediate_future(Bytes::from("Test")))
@@ -731,7 +840,7 @@ mod tests {
         }
 
         let writer =
-            SequentialWriter::new(&test_context(), Box::new(FlushFailingWriter), false, RunState::new_for_test());
+            SequentialWriter::new(&test_context(), Box::new(FlushFailingWriter), false, RunState::new_for_test(), None);
         let result = writer.finish().await;
         assert!(result.is_err());
         assert!(matches!(result, Err(FileReconstructionError::IoError(_))));
@@ -747,6 +856,7 @@ mod tests {
             Box::new(SharedBuffer(buffer_clone)),
             false,
             RunState::new_for_test(),
+            None,
         );
 
         let failing_future: DataFuture =
@@ -764,7 +874,8 @@ mod tests {
     #[tokio::test]
     async fn test_size_mismatch_too_small() {
         let buffer = std::io::Cursor::new(Vec::new());
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(buffer), false, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(buffer), false, RunState::new_for_test(), None);
 
         writer
             .set_next_term_data_source(FileRange::new(0, 10), None, immediate_future(Bytes::from("Hi")))
@@ -778,7 +889,8 @@ mod tests {
     #[tokio::test]
     async fn test_size_mismatch_too_large() {
         let buffer = std::io::Cursor::new(Vec::new());
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(buffer), false, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(buffer), false, RunState::new_for_test(), None);
 
         writer
             .set_next_term_data_source(FileRange::new(0, 2), None, immediate_future(Bytes::from("Hello World")))
@@ -799,6 +911,7 @@ mod tests {
             Box::new(SharedBuffer(buffer_clone)),
             false,
             RunState::new_for_test(),
+            None,
         );
 
         writer
@@ -824,7 +937,8 @@ mod tests {
     #[tokio::test]
     async fn test_non_sequential_range_returns_error() {
         let buffer = std::io::Cursor::new(Vec::new());
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(buffer), false, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(buffer), false, RunState::new_for_test(), None);
 
         writer
             .set_next_term_data_source(FileRange::new(0, 5), None, immediate_future(Bytes::from("Hello")))
@@ -841,7 +955,8 @@ mod tests {
     #[tokio::test]
     async fn test_first_range_must_start_at_zero() {
         let buffer = std::io::Cursor::new(Vec::new());
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(buffer), false, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(buffer), false, RunState::new_for_test(), None);
 
         let result = writer
             .set_next_term_data_source(FileRange::new(5, 10), None, immediate_future(Bytes::from("Hello")))
@@ -861,6 +976,7 @@ mod tests {
             Box::new(SharedBuffer(buffer_clone)),
             false,
             RunState::new_for_test(),
+            None,
         );
 
         let permit1 = semaphore.acquire().await.unwrap();
@@ -898,7 +1014,8 @@ mod tests {
         let buffer = test_writer.buffer.clone();
         let vectored_count = test_writer.vectored_write_count.clone();
 
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test(), None);
 
         writer
             .set_next_term_data_source(FileRange::new(0, 5), None, immediate_future(Bytes::from("Hello")))
@@ -925,7 +1042,8 @@ mod tests {
         let test_writer = TestWriter::new(TestWriterConfig::vectorized_partial(3));
         let buffer = test_writer.buffer.clone();
 
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test(), None);
 
         writer
             .set_next_term_data_source(FileRange::new(0, 5), None, immediate_future(Bytes::from("Hello")))
@@ -955,18 +1073,19 @@ mod tests {
         let test_writer = TestWriter::new(TestWriterConfig::vectorized());
         let buffer = test_writer.buffer.clone();
 
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test(), None);
 
         // Create futures that resolve with different delays
         let f0: DataFuture = Box::pin(async {
             tokio::time::sleep(Duration::from_millis(30)).await;
-            Ok(Bytes::from("A"))
+            Ok((Bytes::from("A"), vec![1]))
         });
         let f1: DataFuture = Box::pin(async {
             tokio::time::sleep(Duration::from_millis(10)).await;
-            Ok(Bytes::from("B"))
+            Ok((Bytes::from("B"), vec![1]))
         });
-        let f2: DataFuture = Box::pin(async { Ok(Bytes::from("C")) });
+        let f2: DataFuture = Box::pin(async { Ok((Bytes::from("C"), vec![1])) });
 
         writer.set_next_term_data_source(FileRange::new(0, 1), None, f0).await.unwrap();
         writer.set_next_term_data_source(FileRange::new(1, 2), None, f1).await.unwrap();
@@ -985,7 +1104,8 @@ mod tests {
         let buffer = test_writer.buffer.clone();
         let vectored_count = test_writer.vectored_write_count.clone();
 
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test(), None);
 
         // Write 100 single-byte chunks
         for i in 0..100u8 {
@@ -1014,7 +1134,8 @@ mod tests {
         let test_writer = TestWriter::new(TestWriterConfig::vectorized_with_interrupts());
         let buffer = test_writer.buffer.clone();
 
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test(), None);
 
         writer
             .set_next_term_data_source(FileRange::new(0, 5), None, immediate_future(Bytes::from("Hello")))
@@ -1041,7 +1162,8 @@ mod tests {
         let buffer = test_writer.buffer.clone();
         let semaphore = AdjustableSemaphore::new(2, (0, 2));
 
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test(), None);
 
         let permit1 = semaphore.acquire().await.unwrap();
         let permit2 = semaphore.acquire().await.unwrap();
@@ -1076,7 +1198,8 @@ mod tests {
         let buffer = test_writer.buffer.clone();
         let semaphore = AdjustableSemaphore::new(3, (0, 3));
 
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test(), None);
 
         let permit1 = semaphore.acquire().await.unwrap();
         let permit2 = semaphore.acquire().await.unwrap();
@@ -1112,7 +1235,8 @@ mod tests {
         let write_count = test_writer.write_count.clone();
         let vectored_count = test_writer.vectored_write_count.clone();
 
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(test_writer), false, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(test_writer), false, RunState::new_for_test(), None);
 
         writer
             .set_next_term_data_source(FileRange::new(0, 5), None, immediate_future(Bytes::from("Hello")))
@@ -1140,7 +1264,8 @@ mod tests {
         let test_writer = TestWriter::new(TestWriterConfig::partial(3));
         let buffer = test_writer.buffer.clone();
 
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(test_writer), false, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(test_writer), false, RunState::new_for_test(), None);
 
         writer
             .set_next_term_data_source(FileRange::new(0, 5), None, immediate_future(Bytes::from("Hello")))
@@ -1170,7 +1295,8 @@ mod tests {
         let test_writer = TestWriter::new(TestWriterConfig::vectorized_partial(1));
         let buffer = test_writer.buffer.clone();
 
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test(), None);
 
         writer
             .set_next_term_data_source(FileRange::new(0, 5), None, immediate_future(Bytes::from("ABCDE")))
@@ -1193,7 +1319,8 @@ mod tests {
         let test_writer = TestWriter::new(TestWriterConfig::vectorized());
         let buffer = test_writer.buffer.clone();
 
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test(), None);
 
         // Write in chunks of 1000 bytes
         for i in 0..10 {
@@ -1222,7 +1349,8 @@ mod tests {
         let test_writer = TestWriter::new(TestWriterConfig::vectorized_partial(100));
         let buffer = test_writer.buffer.clone();
 
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test());
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test(), None);
 
         // Write in chunks of 500 bytes
         for i in 0..10 {
@@ -1249,7 +1377,8 @@ mod tests {
     async fn test_vectorized_exceeded_max_slice() {
         let test_writer = TestWriter::new(TestWriterConfig::vectorized_hard_limit(2)); // hard limit set to 2 slices at a time
 
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test()); // controlled writev at max 24 slices at a time
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test(), None); // controlled writev at max 24 slices at a time
 
         // Write in slices of 10 bytes, creating in total 1000 slices
         for i in 0..1000 {
@@ -1282,7 +1411,8 @@ mod tests {
         let test_writer = TestWriter::new(TestWriterConfig::vectorized_hard_limit(40)); // hard limit set to 40 slices at a time
         let buffer = test_writer.buffer.clone();
 
-        let mut writer = SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test()); // controlled writev at max 24 slices at a time
+        let mut writer =
+            SequentialWriter::new(&test_context(), Box::new(test_writer), true, RunState::new_for_test(), None); // controlled writev at max 24 slices at a time
 
         // Write in slices of 10 bytes, creating in total 1000 slices
         for i in 0..1000 {
