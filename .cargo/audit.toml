@@ -22,4 +22,11 @@ ignore = [
     "RUSTSEC-2026-0195",  # quick-xml: unbounded namespace declarations in NsReader
     "RUSTSEC-2026-0492",  # russh: Client `Handler` callbacks run for channels the client never opened
     "RUSTSEC-2026-0495",  # russh: Agent server signs with confirm-constrained keys without calling `Agent::confirm
+    "RUSTSEC-2026-0620",  # curve25519-dalek 5.0.0-rc.0 (AVX-512 scalar mult) — dev-only via russh -> ed25519-dalek
+    # chrono: dev-only via russh -> russh-util, which depends on it only for wasm32 targets, where
+    # russh is never built. Cargo.lock lists every target's dependencies, so audit still sees it.
+    "RUSTSEC-2026-0543",  # chrono unmaintained
+    # humantime is reachable only through console-subscriber, behind the opt-in `tokio-console`
+    # feature of xet-runtime / hf-xet / hf_xet; no default or release build enables it.
+    "RUSTSEC-2026-0542",  # humantime unmaintained
 ]
