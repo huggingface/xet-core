@@ -158,9 +158,12 @@ impl<T: ParsableConfigValue> ParsableConfigValue for Option<T> {
 ///
 /// Uses jiff's own `Span` parser, which accepts its "friendly" format (e.g. `"1.5s"`, `"2 hours"`)
 /// and ISO 8601 durations. Days and weeks count as 24 hours and 7 days. Months, years, negative
-/// durations and unit-less numbers (including a bare `"0"`) are rejected.
+/// durations and unit-less numbers (except a bare `"0"`) are rejected.
 pub fn parse_duration(value: &str) -> Result<std::time::Duration, String> {
     let value = value.trim();
+    if value == "0" {
+        return Ok(std::time::Duration::ZERO);
+    }
     let span: jiff::Span = value.parse().map_err(|e| format!("invalid duration {value:?}: {e}"))?;
     if span.get_years() != 0 || span.get_months() != 0 {
         return Err(format!("invalid duration {value:?}: months and years are not supported; use days or weeks"));
@@ -550,6 +553,8 @@ mod tests {
     #[test]
     fn parse_duration_accepts_jiff_formats() {
         let cases = [
+            ("0", Duration::ZERO),
+            (" 0 ", Duration::ZERO),
             ("0s", Duration::ZERO),
             ("500ms", Duration::from_millis(500)),
             ("1 msec", Duration::from_millis(1)),
@@ -578,7 +583,19 @@ mod tests {
 
     #[test]
     fn parse_duration_rejects_invalid_values() {
-        for input in ["", "0", "120", "-1s", "abc", "5 parsecs", "1month", "1M", "1y"] {
+        for input in [
+            "",
+            "00",
+            "0.0",
+            "-0",
+            "120",
+            "-1s",
+            "abc",
+            "5 parsecs",
+            "1month",
+            "1M",
+            "1y",
+        ] {
             assert!(parse_duration(input).is_err(), "{input:?}");
         }
     }
