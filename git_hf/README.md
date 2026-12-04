@@ -32,8 +32,78 @@ is skipped without being written, so `--all` works for non-root users whose syst
 isn't writable; `--all` also skips the local scope outside a repository. Other failures,
 such as a locked or unwritable config file that has a registration, are reported. `--all` still attempts every scope and returns the first error.
 
-Neither command modifies attributes, hooks, `core.hooksPath`, or diff/merge
-configuration. Hook installation belongs with the pre-push implementation.
+`git hf install --local` also installs the repository's `pre-push` hook, which uploads
+staged data when you push; `git hf uninstall --local` removes it. Because hooks
+belong to a repository, git-hf also installs the hook the first time it stores a file as
+a Xet pointer, so a global installation needs no extra step. Neither command modifies
+attributes or diff/merge configuration.
+
+An existing `pre-push` hook is left unchanged, and git-hf prints its path. To upload
+staged data when you push, edit that file (usually `.git/hooks/pre-push`; run
+`git rev-parse --git-path hooks` to find the hooks directory) and add this line right
+after the `#!` line, before any other command:
+
+```sh
+git-hf pre-push "$@" || exit 1
+```
+
+git-hf reads the refs being pushed from the hook's standard input. If the rest of the
+hook also reads standard input, save it first and pass a copy to each:
+
+```sh
+input=$(cat)
+printf '%s\n' "$input" | git-hf pre-push "$@" || exit 1
+printf '%s\n' "$input" | the-rest-of-the-hook
+```
+
+## Process filter and local staging
+
+`git-hf filter-process` is the required filter that installation registers.
+
+- **Smudge** (checkout) leaves content unchanged, so Xet-stored files are checked out
+  as pointer files.
+- **Clean** (`git add`, `git commit -a`, and similar) decides per file:
+  - valid Xet pointers and small files are stored in Git unchanged;
+  - files larger than 10 MiB, or binary files larger than 100,000 bytes, are stored as
+    Xet pointers. This is the same rule the Hub uses, so a file is stored the same way
+    however it is uploaded;
+  - files larger than 500 GB, and malformed or Git LFS pointers, make the command fail.
+- The content of files stored as Xet pointers is deduplicated and saved under
+  `.git/xet/staging/`, which linked worktrees share. Nothing is uploaded until push.
+- Deduplication against data already on the Hub is optional and never prompts. It uses
+  the first credential found: a token in the remote URL, `HF_TOKEN` (or
+  `HUGGING_FACE_HUB_TOKEN`), the token saved by `hf auth login`, `.netrc`, your SSH key
+  for SSH remotes, or a credential already stored in Git's credential helper. Public
+  repositories need no credential. If the Hub cannot be reached quickly, git-hf
+  deduplicates against local data only.
+
+If git-hf cannot save the staged data when a command finishes, the command still
+succeeds, because Git has already updated the index. git-hf then prints the affected
+files; run `git add --renormalize -- <paths>` in that worktree to stage them again.
+Staging is not cleaned up automatically.
+
+## Pushing
+
+`git push` works as usual. Before Git sends commits, the `pre-push` hook uploads the
+staged data for Xet pointers in the commits being pushed, including earlier commits of
+a new branch. A push that references no staged data never contacts the Hub, so pushing
+to a mirror or another non-Hub remote is unaffected.
+
+After a successful upload, the uploaded data is removed from the repository's local
+staging area. Later `git add` runs that can reach the Hub still deduplicate against it
+through the shared Xet cache. Staged files that were not part of the push stay staged. Because the removed data
+now exists only on the Hub that received the push, push those commits to that Hub
+repository first if you also push them to another one.
+
+Uploading needs write access to the Hub repository. git-hf uses the same credentials as
+remote deduplication, and may prompt through Git's credential helper. If authentication
+fails, the push stops with a message naming the repository and how to provide
+credentials.
+
+The push also stops, before anything is uploaded, if earlier staged data is missing:
+either git-hf previously reported that it could not save files, or staged files were
+deleted. Re-stage the reported files with `git add --renormalize -- <paths>` and push
+again. If the upload fails, staged data is kept and the next push uploads it again.
 
 ## Command contracts
 
@@ -43,24 +113,31 @@ Run `git-hf --help`, or put the binary on PATH and use `git hf --help`.
 | --- | --- |
 | `add <paths...>` | Stage whole files concurrently using automatic Xet selection, leaving worktree contents unchanged. |
 | `track` | Explain automatic file selection; no manual tracking is needed. |
-| `install [--local \| --global \| --system]` | Register the required `hf` filter; default scope is global. |
-| `uninstall [--local \| --global \| --system \| --all]` | Remove the hf filter section; default scope is global. |
-| `clone <git-clone-args...>` | Accept Git clone options, repository, and destination as an opaque argument list. |
-| `fetch [remote] [revision]` | Cache reconstruction metadata and xorb ranges for a local revision (default HEAD); do not fetch Git refs or reconstruct files. |
-| `checkout [--force] [paths...]` | Reconstruct selected index entries from local data only. |
-| `pull [remote] [--force]` | Fetch content for the current checkout, then reconstruct; do not run `git pull`. |
-| `filter-process [--smudge-passthrough]` | Internal required filter; supports `--smudge-passthrough` for identity smudge. |
-| `pre-push <remote> <location>` | Internal hook receiving Git's ref updates on stdin. |
+| `install [--local \| --global \| --system]` | Register the required `hf` filter; default scope is global. `--local` also installs the pre-push hook. |
+| `uninstall [--local \| --global \| --system \| --all]` | Remove the hf filter section; default scope is global. `--local` also removes the pre-push hook. |
+| `clone <git-clone-args...>` | Run `git clone`; for a repository that uses the `hf` filter, also register the filter and pre-push hook locally and download and reconstruct its Xet files as `pull` does. |
+| `fetch [remote] [revision]` | Download the Xet files of a local revision (default HEAD) into the repository's cache, skipping files already cached; do not fetch Git refs or change the worktree. |
+| `checkout [--force] [paths...]` | Reconstruct the files of indexed Xet pointers from local Xet data, without network access; `--force` also replaces modified files. |
+| `pull [remote] [--force]` | Download the Xet files the current checkout is missing (contacting the Hub only if some are), then reconstruct them as `checkout` does; `--force` also replaces modified files. Does not run `git pull` or change Git refs. |
+| `filter-process [--smudge-passthrough]` | Internal required filter; smudge returns stored bytes unchanged. `--smudge-passthrough` is accepted and ignored. |
+| `pre-push <remote> <location>` | Internal hook receiving Git's ref updates on stdin; uploads the staged data they reference. |
 
 Internal commands are hidden from top-level help but have their own `--help`.
 Use `--` before paths beginning with `-`. Paths and clone locations retain native
 OS strings; they are not interpolated into shell commands.
 
-Clone retains its original argument list, including `--` and non-UTF-8 paths,
-for eventual forwarding to Git. `clone --help` and `clone --version` currently
-show git-hf's help/version. Git option validation, destination discovery, and
-checkout/materialization policy for options such as `--bare` and `--no-checkout`
-will be handled when clone execution is implemented.
+Clone runs `git clone` with its arguments unchanged, including non-UTF-8 paths,
+and with the `hf` filter registered for that command only, so the checkout writes
+pointer files unchanged even without a global installation. Git starts the filter
+only for a repository whose attributes use it, and the filter reports that
+worktree's location; this includes submodules checked out with
+`--recurse-submodules`. Clone then sets up each reported worktree: it registers the
+filter and the pre-push hook there, as `git hf install --local` does, and downloads
+and reconstructs its Xet files as `pull` does. If that fails, the pointer checkout
+stays in place and clone lists the worktrees to retry with `git hf install --local`
+and `git hf pull`. A repository that does not use the filter,
+or a clone that checks nothing out (such as `--no-checkout` or `--bare`), is left as
+`git clone` made it. `clone --help` and `clone --version` show git-hf's help/version.
 
 ## Pointer API
 
@@ -94,11 +171,10 @@ grow, or report no size) before calling the byte parser. It returns `PointerFile
 `PointerFileError::Pointer` for pointer validation errors, or `Ok(None)` for ordinary data.
 
 Recognition scans at most 200 bytes for a native version URL or `oid xet:` line
-(or an LFS version URL), so probing stays bounded even for large file input. A
-future streaming filter must supply the complete small blob or at least 201 bytes
-of a larger input, so the parser can recognize oversized input as ordinary data.
-The size field represents logical file size; selection/upload size limits are
-separate policy, to be implemented with clean.
+(or an LFS version URL), so probing stays bounded even for large file input. The
+streaming filter supplies the complete small blob or at least 201 bytes of a larger
+input, so the parser can recognize oversized input as ordinary data. The size field
+represents logical file size; file selection uses the actual input size.
 
 ## Development
 

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use git_extension_common::process_wrapping::{check_command_output, run_git_captured_with_input_and_output};
 
@@ -21,10 +21,50 @@ pub(crate) fn git_get_all_config_values(wd: &Path, loc_profile: &str, key: &str)
         .collect())
 }
 
+/// A path as bytes: its native bytes on Unix, UTF-8 elsewhere.
+pub(crate) fn path_to_bytes(path: &Path) -> Result<Vec<u8>> {
+    #[cfg(unix)]
+    {
+        Ok(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(path
+            .to_str()
+            .ok_or_else(|| crate::GitHfError::NotSupported(format!("non-UTF-8 path {}", path.display())))?
+            .as_bytes()
+            .to_vec())
+    }
+}
+
+/// Converts a path Git sent as bytes, such as a filter pathname, or one from [`path_to_bytes`]. Git uses
+/// UTF-8 paths on non-Unix platforms; invalid sequences there become U+FFFD.
+pub(crate) fn path_from_bytes(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
 /// Whether Git selects a repository for this directory, following the same rules as `git config --local`.
 pub(crate) fn is_inside_repository(wd: &Path) -> Result<bool> {
     let output = run_git_captured_with_input_and_output(wd, "rev-parse", ["--git-dir"])?.wait_with_status()?;
     Ok(output.status.success())
+}
+
+/// Replaces each CRLF pair with LF, keeping lone CRs, like Git's `crlf_to_git`.
+pub(crate) fn crlf_to_lf(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for (i, &byte) in data.iter().enumerate() {
+        if byte != b'\r' || data.get(i + 1) != Some(&b'\n') {
+            out.push(byte);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -35,7 +75,7 @@ mod tests {
     use serial_test::serial;
     use xet_runtime::utils::EnvVarGuard;
 
-    use super::git_get_all_config_values;
+    use super::{crlf_to_lf, git_get_all_config_values};
     use crate::GitHfError;
 
     #[test]
@@ -73,5 +113,10 @@ mod tests {
         let _trace = EnvVarGuard::set("GIT_TRACE", "1");
         assert!(git_get_all_config_values(test_repo.path(), "--local", "test.missing")?.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn crlf_to_lf_keeps_lone_carriage_returns() {
+        assert_eq!(crlf_to_lf(b"a\r\nb\rc\r\r\n\r"), b"a\nb\rc\r\n\r");
     }
 }

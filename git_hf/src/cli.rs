@@ -6,7 +6,13 @@ use clap::{Args, Parser, Subcommand};
 use crate::Result;
 use crate::constants::GIT_HF_PROGRAM;
 
+mod checkout;
+mod clone;
+mod fetch;
+mod filter_process;
 mod install;
+mod pre_push;
+mod pull;
 mod uninstall;
 
 /// Native Xet V2 Git client
@@ -24,15 +30,15 @@ enum Command {
     /// Explain automatic selection of files for Xet storage.
     #[command(hide = true)]
     Track,
-    /// Register the required hf process filter.
+    /// Register the required hf process filter; --local also installs the pre-push hook.
     Install(InstallArgs),
-    /// Remove hf filter configuration.
+    /// Remove hf filter configuration; --local also removes the pre-push hook.
     Uninstall(UninstallArgs),
     /// Clone a V2 repository and materialize its Xet files.
     Clone(CloneArgs),
-    /// Cache Xet metadata and xorb ranges for a local Git ref, without checkout.
+    /// Download the Xet files of a local Git revision into the repository's cache, without checkout.
     Fetch(FetchArgs),
-    /// Reconstruct indexed Xet files from the local cache, without network access.
+    /// Reconstruct the files of indexed Xet pointers from local Xet data, without network access.
     Checkout(CheckoutArgs),
     /// Fetch Xet content for the current checkout and materialize it; does not run git pull.
     Pull(PullArgs),
@@ -82,7 +88,7 @@ struct UninstallArgs {
 
 #[derive(Debug, Args)]
 struct CloneArgs {
-    /// Arguments for git clone; Git will validate its options when execution is implemented.
+    /// Arguments for git clone, passed to it unchanged.
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     git_args: Vec<OsString>,
 }
@@ -91,17 +97,17 @@ struct CloneArgs {
 struct FetchArgs {
     /// Git remote to use; defaults to the repository's selected remote.
     remote: Option<String>,
-    /// Local Git ref or revision whose Xet content should be cached; no Git refs are fetched.
+    /// Local Git revision whose Xet files are cached; no Git refs are fetched.
     #[arg(default_value = "HEAD")]
     revision: String,
 }
 
 #[derive(Debug, Args)]
 struct CheckoutArgs {
-    /// Permit replacement of modified tracked regular files.
+    /// Also replace files that no longer hold their pointer, discarding their changes.
     #[arg(long)]
     force: bool,
-    /// Limit materialization to these tracked paths; defaults to all eligible index entries.
+    /// Limit checkout to these tracked files or directories; defaults to all eligible index entries.
     paths: Vec<PathBuf>,
 }
 
@@ -109,16 +115,17 @@ struct CheckoutArgs {
 struct PullArgs {
     /// Git remote to use; defaults to the repository's selected remote.
     remote: Option<String>,
-    /// Permit replacement of modified tracked regular files during checkout.
+    /// Also replace files that no longer hold their pointer, discarding their changes.
     #[arg(long)]
     force: bool,
 }
 
 #[derive(Debug, Args)]
 struct FilterArgs {
-    /// Explicitly request identity smudge (the only Phase 1 smudge mode).
-    #[arg(long)]
-    smudge_passthrough: bool,
+    /// Accepted for compatibility with installed configurations and ignored: smudge always returns
+    /// the stored bytes unchanged.
+    #[arg(long = "smudge-passthrough")]
+    _smudge_passthrough: bool,
 }
 
 #[derive(Debug, Args)]
@@ -153,12 +160,12 @@ impl GitHfApp {
             Command::Track => todo!(),
             Command::Install(args) => install_command(args),
             Command::Uninstall(args) => uninstall_command(args),
-            Command::Clone(_) => todo!(),
-            Command::Fetch(_) => todo!(),
-            Command::Checkout(_) => todo!(),
-            Command::Pull(_) => todo!(),
-            Command::FilterProcess(_) => todo!(),
-            Command::PrePush(_) => todo!(),
+            Command::Clone(args) => clone::run(&args.git_args),
+            Command::Fetch(args) => fetch::run(args.remote.as_deref(), &args.revision),
+            Command::Checkout(args) => checkout::run(&args.paths, args.force),
+            Command::Pull(args) => pull::run(args.remote.as_deref(), args.force),
+            Command::FilterProcess(_) => filter_process::run(),
+            Command::PrePush(args) => pre_push::run(&args.remote, &args.location),
         }
     }
 }

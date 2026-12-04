@@ -1721,15 +1721,24 @@ name = "git_hf"
 version = "0.1.0-dev"
 dependencies = [
  "anyhow",
+ "async-trait",
+ "bytes",
  "clap",
- "git-url-parse",
+ "dirs",
  "git2",
  "git_extension_common",
+ "libc",
+ "reflink-copy",
+ "rust-netrc",
  "serial_test",
+ "shellexpand",
  "tempfile",
  "thiserror 2.0.18",
+ "tokio",
+ "url",
  "xet-client",
  "xet-core-structures",
+ "xet-data",
  "xet-runtime",
  "xet_pointer_file",
 ]
@@ -3691,6 +3700,18 @@ dependencies = [
  "getrandom 0.2.17",
  "libredox",
  "thiserror 2.0.18",
+]
+
+[[package]]
+name = "reflink-copy"
+version = "0.1.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20d23b61573e4e96a48e3196327eedc4d50e30ba1ea1eae3f08187b44542e642"
+dependencies = [
+ "cfg-if 1.0.4",
+ "libc",
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
