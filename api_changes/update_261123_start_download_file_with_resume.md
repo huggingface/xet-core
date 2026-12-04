@@ -89,18 +89,24 @@ as completed.
 A file that is already complete reports `total_bytes = 0` and so contributes nothing to the group
 totals. A group in which every file is already present reports `0 / 0`; divide with care.
 
-When verification fails, the file is downloaded again under the same item id. Re-registering an id
-releases the superseded attempt's **logical** bytes from the group counters, so a file is counted
-once however many attempts it took. Its **transfer** bytes are deliberately retained: they measure
-what actually crossed the network, and the telemetry payload reports that counter as the session's
-network cost. After a failed verification `total_transfer_bytes` therefore legitimately exceeds
-`total_bytes`.
+When verification fails, the file is downloaded again under the same item id, and the abandoned
+attempt is dropped with `GroupProgress::remove_item` before the replacement is registered, so a
+file is counted once however many attempts it took.
+
+`remove_item` changed behaviour: it no longer unwinds the item's **transfer** bytes, only its
+logical ones. Transfer bytes measure what actually crossed the network, and the telemetry payload
+reports that counter as the session's network cost, so unwinding them would under-report real
+traffic — by nearly half for a resume that failed verification. After such a retry
+`total_transfer_bytes` therefore legitimately exceeds `total_bytes`. Both transfer counters keep
+the removed item's share, so they stay balanced against each other and `assert_complete` still
+holds.
 
 ### Group totals are no longer monotonic
 
-Worth checking in any downstream progress consumer. `GroupProgress::total_bytes` and
-`total_bytes_completed` previously only ever grew; releasing a superseded attempt makes them
-decrease. Code that turns successive snapshots into increments must tolerate that — a
+Worth checking in any downstream progress consumer. `GroupProgress::remove_item` could always
+lower `total_bytes` and `total_bytes_completed`, but had no callers, so in practice those counters
+only ever grew. This branch adds the first caller, so a decrease is now reachable. Code that turns
+successive snapshots into increments must tolerate that — a
 `saturating_sub` against a decreasing value yields a zero increment and silently keeps the older,
 larger total, and then counts the recovery as new work.
 

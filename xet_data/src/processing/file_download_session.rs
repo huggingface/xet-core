@@ -516,26 +516,17 @@ impl FileDownloadSession {
         resume: bool,
         id: UniqueId,
     ) -> Result<(u64, u64)> {
+        let name = Arc::from(write_path.to_string_lossy().as_ref());
+        self.progress.remove_item(id);
+
         let offset = if resume {
             std::fs::metadata(write_path).map(|f| f.len()).ok()
         } else {
             None
         };
-
         let (resume_metadata_writer, offset) = self.open_resume_metadata_writer(file_info, write_path, offset);
         let range = offset.map(FileRange::from_offset);
 
-        // Drop any superseded attempt immediately before registering the replacement.
-        //
-        // A retry reuses the id of an attempt that was abandoned, so its bytes have to come out of
-        // the group totals or the file is counted once per attempt. Between the removal and the
-        // replacement being sized by `setup_reconstructor` just below, the group total is short by
-        // that amount, and a consumer that turns snapshots into increments cannot represent a
-        // decrease (`xet_pkg::legacy::progress_tracking` clamps it to zero), so it would count the
-        // re-added bytes as new work. Keep these adjacent: opening the resume metadata above walks
-        // every recorded chunk, seconds of work on a very large file, and must not sit in between.
-        let name = Arc::from(write_path.to_string_lossy().as_ref());
-        self.progress.remove_item(id);
         let progress_updater = self.progress.new_item(id, name);
         let reconstructor = self.setup_reconstructor(file_info, range, Some(progress_updater))?;
         let set_file_length = Some(offset.unwrap_or(0));
