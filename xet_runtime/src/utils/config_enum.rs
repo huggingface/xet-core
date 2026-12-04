@@ -162,8 +162,7 @@ impl ParsableConfigValue for ConfigEnum {
                     }
                 } else {
                     warn!(
-                        "Configuration value \"{v}\" for {variable_name} is not valid. \
-                         Valid values are: {:?}. Reverting to default \"{}\".",
+                        "Ignoring {variable_name}={v:?} (valid values are {:?}); using the default {:?}.",
                         default.valid_values, default.value
                     );
                     info!("Config: {variable_name} = {:?} (default due to invalid value)", default.value);

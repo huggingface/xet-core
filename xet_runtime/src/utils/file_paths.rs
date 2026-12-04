@@ -87,7 +87,7 @@ impl TemplatedPathBuf {
     fn default_substitutes() -> [Substitute; 2] {
         [
             ("pid", Box::new(|| std::process::id().to_string())),
-            ("timestamp", Box::new(|| jiff::Zoned::now().strftime("%Y-%m-%dT%H-%M-%S%z").to_string())),
+            ("timestamp", Box::new(|| jiff::ZonedDateTime::now().strftime("%Y-%m-%dT%H-%M-%S%z").to_string())),
         ]
     }
 
@@ -204,7 +204,7 @@ mod tests {
         let timestamp = "2009-02-13T23:31:30Z"
             .parse::<jiff::Timestamp>()
             .unwrap()
-            .to_zoned(jiff::tz::TimeZone::UTC);
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
         let substitutes: [Substitute; 1] =
             [("timestamp", Box::new(move || timestamp.strftime("%Y-%m-%dT%H-%M-%S%z").to_string()))];
         for pattern in ["log_{TIMESTAMP}.txt", "log_{timestamp}.txt", "log_{TimeStamp}.txt"] {
@@ -219,7 +219,7 @@ mod tests {
         let timestamp = "2009-02-13T23:31:30Z"
             .parse::<jiff::Timestamp>()
             .unwrap()
-            .to_zoned(jiff::tz::TimeZone::UTC);
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC);
         let substitutes: [Substitute; 2] = [
             ("pid", Box::new(|| "999".to_string())),
             ("timestamp", Box::new(move || timestamp.strftime("%Y-%m-%dT%H-%M-%S%z").to_string())),

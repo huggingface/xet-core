@@ -60,7 +60,7 @@ impl PythonConfigValue for std::time::Duration {
         if let Ok(s) = obj.extract::<String>() {
             crate::utils::configuration_utils::parse_duration(&s).map_err(|e| {
                 pyo3::exceptions::PyValueError::new_err(format!(
-                    "{e}. Expected a duration string like \"500ms\", \"1s\", or \"2m30s\"."
+                    "{e}. Expected a duration string like \"500ms\", \"1s\", \"2m30s\" or \"14d\"."
                 ))
             })
         } else {

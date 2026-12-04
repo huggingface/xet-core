@@ -76,9 +76,7 @@ human-bandwidth = "0.1"
 hyper = "1.12"
 hyper-util = "0.1"
 itertools = "0.14"
-# Time zone support (system zone, bundled tzdb on Windows) is turned on per crate, on native
-# targets only, so wasm builds do not embed a time zone database.
-jiff = { version = "0.2", default-features = false, features = ["std"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
 konst = "0.4"
 libc = "0.2"
 lz4_flex = "0.13"

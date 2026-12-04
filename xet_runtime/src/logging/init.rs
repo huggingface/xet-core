@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use jiff::{Timestamp, Zoned};
+use jiff::{Timestamp, ZonedDateTime};
 use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System};
 use tracing::{debug, error, info, warn};
 #[cfg(not(target_family = "wasm"))]
@@ -177,7 +177,7 @@ const LOG_FILE_TIMESTAMP_FORMAT: &str = "%Y%m%dT%H%M%S%3f%z";
 /// Timestamp is in *local time with numeric offset* (e.g., -0700), filename-safe.
 pub fn log_file_in_dir(cfg: &LogDirConfig, dir: impl AsRef<Path>) -> PathBuf {
     // ISO 8601 basic, filename-safe (no colons): 20250915T083210123-0700
-    let ts = Zoned::now().strftime(LOG_FILE_TIMESTAMP_FORMAT); // %z => ±HHMM
+    let ts = ZonedDateTime::now().strftime(LOG_FILE_TIMESTAMP_FORMAT); // %z => ±HHMM
 
     let pid = std::process::id();
     let prefix = &cfg.filename_prefix;
@@ -188,7 +188,7 @@ pub fn log_file_in_dir(cfg: &LogDirConfig, dir: impl AsRef<Path>) -> PathBuf {
 /// Parse `<prefix>_<YYYYMMDD>T<HHMMSS><mmm><+/-HHMM>_<pid>.log`
 /// Works with full paths or bare filenames.
 /// Returns (prefix, timestamp in the file name's fixed offset, pid).
-pub fn parse_log_file_name(path: impl AsRef<Path>) -> Option<(String, Zoned, u32)> {
+pub fn parse_log_file_name(path: impl AsRef<Path>) -> Option<(String, ZonedDateTime, u32)> {
     let path = path.as_ref();
     let file_name = path.file_name()?.to_str()?;
 
@@ -207,7 +207,7 @@ pub fn parse_log_file_name(path: impl AsRef<Path>) -> Option<(String, Zoned, u32
     // Parse ISO 8601-basic with offset, no colons
     let ts = jiff::fmt::strtime::parse(LOG_FILE_TIMESTAMP_FORMAT, ts_str)
         .ok()?
-        .to_zoned()
+        .to_zoned_datetime()
         .ok()?;
 
     Some((prefix.to_string(), ts, pid))
