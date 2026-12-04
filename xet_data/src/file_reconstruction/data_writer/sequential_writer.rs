@@ -155,6 +155,12 @@ impl SyncWriterThread {
     fn write_chunk_lengths(&mut self, chunk_lengths: &[u32]) -> Result<()> {
         if let Some(writer) = self.resume_metadata_writer.as_mut() {
             writer.write_chunk_lengths(chunk_lengths)?;
+        }
+        Ok(())
+    }
+
+    fn flush_chunk_lengths(&mut self) -> Result<()> {
+        if let Some(writer) = self.resume_metadata_writer.as_mut() {
             writer.flush()?;
         }
         Ok(())
@@ -166,6 +172,8 @@ impl SyncWriterThread {
             let len = write.data.len() as u64;
             writer.write_all(&write.data)?;
             self.write_chunk_lengths(&write.chunk_lengths)?;
+            self.flush_chunk_lengths()?;
+
             self.bytes_written.fetch_add(len, Ordering::Relaxed);
             if let Some(ref updater) = self.progress_updater {
                 updater.report_bytes_completed(len);
@@ -247,6 +255,7 @@ impl SyncWriterThread {
                     remaining = 0;
                 }
             }
+            self.flush_chunk_lengths()?;
         }
 
         writer.flush()?;

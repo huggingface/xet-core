@@ -8,7 +8,12 @@ use xet_runtime::utils::adjustable_semaphore::AdjustableSemaphorePermit;
 use super::super::Result;
 
 /// A future that produces data bytes and the original lengths of their constituent chunks.
-/// The chunk lengths may cover more bytes than the returned data when a range starts or ends mid-chunk.
+///
+/// A term that starts inside a chunk does not report that chunk; the term covering the bytes
+/// before it reports it in full. Concatenating the lengths across a file's terms therefore yields
+/// each chunk exactly once, which is what makes them usable as the file's chunk boundaries. A term
+/// that ends inside a chunk still reports it in full, so the lengths can cover more bytes than the
+/// returned data when the requested range ends mid-chunk.
 #[cfg(not(target_family = "wasm"))]
 pub type DataFuture = Pin<Box<dyn Future<Output = Result<(Bytes, Vec<u32>)>> + Send + 'static>>;
 #[cfg(target_family = "wasm")]
