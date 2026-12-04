@@ -103,7 +103,13 @@ impl GroupProgress {
         })
     }
 
-    /// Removes an item and its bytes from the group totals.
+    /// Removes an item and its logical bytes from the group totals.
+    ///
+    /// Transfer bytes are deliberately left in place. They measure what actually crossed the
+    /// network, and work that is abandoned still cost that traffic; the telemetry payload reports
+    /// the group's transfer counter as the session's network cost, so unwinding it would
+    /// under-report. Both transfer counters keep the removed item's share, so they stay balanced
+    /// against each other.
     pub fn remove_item(&self, id: UniqueId) {
         let mut items = self.items.lock().unwrap();
         let Some(item) = items.remove(&id) else {
@@ -113,10 +119,6 @@ impl GroupProgress {
             .fetch_sub(item.bytes_completed.load(Ordering::Acquire), Ordering::Release);
         self.total_bytes
             .fetch_sub(item.total_bytes.load(Ordering::Acquire), Ordering::Release);
-        self.total_transfer_bytes_completed
-            .fetch_sub(item.transfer_bytes_completed.load(Ordering::Acquire), Ordering::Release);
-        self.total_transfer_bytes
-            .fetch_sub(item.transfer_bytes.load(Ordering::Acquire), Ordering::Release);
     }
 
     /// Snapshot of aggregate progress. Reads completions first (Acquire), then totals
@@ -734,7 +736,11 @@ mod tests {
 
         let report = group.report();
         assert_eq!((report.total_bytes_completed, report.total_bytes), (26, 26));
-        assert_eq!((report.total_transfer_bytes_completed, report.total_transfer_bytes), (0, 0));
+        assert_eq!(
+            (report.total_transfer_bytes_completed, report.total_transfer_bytes),
+            (3, 8),
+            "network bytes already spent are not unwound by removing the item"
+        );
         assert!(group.item_report(id).is_none());
     }
 

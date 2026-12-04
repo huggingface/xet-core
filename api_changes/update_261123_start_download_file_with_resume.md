@@ -2,7 +2,8 @@
 
 **Date**: 2026-11-23
 **Crates**: `hf-xet` (`xet_session::XetFileDownloadGroup`), `xet-data` (`FileDownloadSession`,
-`FileReconstructor`, `file_reconstruction` exports), `xet-client` (`FileRange`), `hf_xet` (Python)
+`FileReconstructor`, `DataError`, `GroupProgress`, `file_reconstruction` exports),
+`xet-client` (`FileRange`), `hf_xet` (Python)
 
 ## What changed
 
@@ -85,13 +86,29 @@ For a resumed file, the item's `total_bytes` is the number of bytes still to dow
 size minus the resume offset — not the full file size. The bytes already on disk are never counted
 as completed.
 
-When verification fails and the file is downloaded again, the second attempt registers a **new**
-progress item under the same id. The per-item report is replaced by the second attempt, so
-item-level progress is correct, but the group-level `total_bytes` and `total_bytes_completed`
-retain the abandoned attempt's contribution as well. Group totals for such a file are therefore
-inflated by roughly the size of the first attempt; the completed/total ratio still reaches 1.
-Downstream code that compares a group's `total_bytes` against the sum of the file sizes it queued
-will see a discrepancy whenever a resume failed verification.
+A file that is already complete reports `total_bytes = 0` and so contributes nothing to the group
+totals. A group in which every file is already present reports `0 / 0`; divide with care.
+
+When verification fails, the file is downloaded again under the same item id. Re-registering an id
+releases the superseded attempt's **logical** bytes from the group counters, so a file is counted
+once however many attempts it took. Its **transfer** bytes are deliberately retained: they measure
+what actually crossed the network, and the telemetry payload reports that counter as the session's
+network cost. After a failed verification `total_transfer_bytes` therefore legitimately exceeds
+`total_bytes`.
+
+### Group totals are no longer monotonic
+
+Worth checking in any downstream progress consumer. `GroupProgress::total_bytes` and
+`total_bytes_completed` previously only ever grew; releasing a superseded attempt makes them
+decrease. Code that turns successive snapshots into increments must tolerate that — a
+`saturating_sub` against a decreasing value yields a zero increment and silently keeps the older,
+larger total, and then counts the recovery as new work.
+
+`xet_pkg::legacy::progress_tracking` does exactly this (`callback_bridge.rs` derives increments
+with `saturating_sub`; `ProgressUpdate::merge_in` keeps the `max` of absolute totals). The decrease
+is only observable in the short window between an item being re-registered and its replacement
+being sized. `download_file_with_id` keeps those two steps adjacent to keep that window small, but
+a consumer that must be exact should read absolute values rather than accumulate increments.
 
 ## `xet-data`: changed in place, no deprecation period
 
@@ -108,6 +125,15 @@ let (id, n_bytes) = session.download_file(&file_info, &path).await?;
 // After
 let (id, n_bytes) = session.download_file(&file_info, &path, false).await?;
 ```
+
+### `DataError` gained a variant
+
+```rust
+DataError::ResumeMetadata(#[from] ResumeMetadataError)
+```
+
+`DataError` is not `#[non_exhaustive]`, so a downstream `match` without a wildcard arm stops
+compiling until it handles the new variant.
 
 ### `FileReconstructor::reconstruct_to_file`
 
@@ -154,8 +180,12 @@ metadata files.
 ### Other internal signature changes that will conflict on merge
 
 - `DataFuture` resolves to `(Bytes, Vec<u32>)` instead of `Bytes`; the second element is the
-  original lengths of the chunks the data came from. These lengths can cover more bytes than the
-  data itself when a range starts or ends mid-chunk. The type is not re-exported from
+  original lengths of the chunks the data came from. A term that starts inside a chunk does **not**
+  report that chunk — the term covering the bytes before it reports it in full — so concatenating
+  the lengths across a file's terms yields each chunk exactly once, which is what makes them usable
+  as the file's chunk boundaries. A term that ends inside a chunk still reports it in full, so the
+  lengths can cover more bytes than the returned data when a range ends mid-chunk. The type is not
+  re-exported from
   `file_reconstruction`, but `DataWriter::set_next_term_data_source` takes it, and
   `FileTerm::extract_bytes` and `XorbBlock` now produce it.
 - `SequentialWriter::new` (crate-private) takes a fifth argument, `Option<ResumeMetadataWriter>`.
