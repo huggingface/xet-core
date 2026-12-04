@@ -449,6 +449,10 @@ impl FileDownloadSession {
             return Ok(total_bytes);
         }
 
+        // Only a download that kept some of the local prefix counts as resumed; one without
+        // usable metadata started from zero and is a fresh download.
+        self.progress.inc_resumed_files();
+
         let file_matches = match self.verify_local_file(write_path, file_info).await {
             Ok(file_matches) => file_matches,
             Err(DataError::ResumeMetadata(err)) => {
@@ -457,6 +461,7 @@ impl FileDownloadSession {
                     path = %write_path.display(),
                     "Failed to verify resumed file; restarting download"
                 );
+                self.progress.inc_resume_fallback();
                 let (total_bytes, _) = self.download_file_with_id(file_info, write_path, false, id).await?;
                 self.cleanup_metadata(file_info, write_path);
                 return Ok(total_bytes);
@@ -470,6 +475,7 @@ impl FileDownloadSession {
                 path = %write_path.display(),
                 "Resumed file does not match its resume metadata; restarting download"
             );
+            self.progress.inc_resume_fallback();
             (total_bytes, _) = self.download_file_with_id(file_info, write_path, false, id).await?;
         }
 
@@ -893,6 +899,10 @@ mod tests {
                 // Without resume metadata the prefix is unusable, so the whole file is fetched.
                 let item = session.item_report(id).unwrap();
                 assert_eq!(item.total_bytes, original_data.len() as u64);
+                // Nothing on disk was reused, so this is a fresh download, not a resume.
+                let report = session.report();
+                assert_eq!(report.resumed_files, 0);
+                assert_eq!(report.resume_fallback_files, 0);
             })
             .unwrap();
     }
@@ -929,6 +939,10 @@ mod tests {
                     "resume must schedule only the bytes after the recorded prefix"
                 );
                 assert_eq!(item.bytes_completed, item.total_bytes);
+
+                let report = session.report();
+                assert_eq!(report.resumed_files, 1);
+                assert_eq!(report.resume_fallback_files, 0);
             })
             .unwrap();
     }
@@ -957,6 +971,8 @@ mod tests {
 
                 let item = session.item_report(id).unwrap();
                 assert_eq!(item.total_bytes, original_data.len() as u64);
+                // An empty local file has nothing to resume from, so it is not counted as a resume.
+                assert_eq!(session.report().resumed_files, 0);
             })
             .unwrap();
     }
@@ -995,6 +1011,10 @@ mod tests {
                 // means such a file contributes nothing to the group totals.
                 let item = session.item_report(id).unwrap();
                 assert_eq!(item.total_bytes, 0);
+
+                let report = session.report();
+                assert_eq!(report.resumed_files, 1);
+                assert_eq!(report.resume_fallback_files, 0);
             })
             .unwrap();
     }
@@ -1052,6 +1072,9 @@ mod tests {
                     report.total_transfer_bytes
                 );
                 assert_eq!(report.total_transfer_bytes_completed, report.total_transfer_bytes);
+
+                assert_eq!(report.resumed_files, 1);
+                assert_eq!(report.resume_fallback_files, 1);
             })
             .unwrap();
     }
@@ -1084,6 +1107,10 @@ mod tests {
                 assert_eq!(n_bytes, original_data.len() as u64);
                 assert_eq!(read(&out_path).unwrap(), original_data);
                 assert!(!std::fs::exists(metadata_path).unwrap());
+
+                let report = session.report();
+                assert_eq!(report.resumed_files, 1);
+                assert_eq!(report.resume_fallback_files, 1);
             })
             .unwrap();
     }
@@ -1152,6 +1179,12 @@ mod tests {
                 assert_eq!(n_bytes, original_data.len() as u64);
                 assert_eq!(read(&out_path).unwrap(), original_data);
                 assert!(!journal_path.exists());
+
+                // The invalid metadata yields no resume point, so nothing on disk was reused: a
+                // fresh download, not a resume that fell back.
+                let report = session.report();
+                assert_eq!(report.resumed_files, 0);
+                assert_eq!(report.resume_fallback_files, 0);
             })
             .unwrap();
     }

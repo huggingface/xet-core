@@ -2,13 +2,15 @@
 
 **Date**: 2026-11-23
 **Crates**: `hf-xet` (`xet_session::XetFileDownloadGroup`), `xet-data` (`FileDownloadSession`,
-`FileReconstructor`, `DataError`, `GroupProgress`, `file_reconstruction` exports),
+`FileReconstructor`, `DataError`, `GroupProgress`, `GroupProgressReport`, `file_reconstruction` exports,
+`telemetry`),
 `xet-client` (`FileRange`), `hf_xet` (Python)
 
 ## What changed
 
 File downloads can resume from a partial local file. The `hf-xet` API gains new methods that take a
-`resume` flag, and the old methods are deprecated without changing their signatures.
+`resume` flag, and the old methods are deprecated without changing their signatures. Group progress
+reports and download telemetry count resumed files and files downloaded again after a failed resume.
 
 Resume is driven by a **resume metadata file**: a small file, written alongside the download,
 that records the length of every chunk already written to disk. The metadata file is what makes a resumed
@@ -101,6 +103,54 @@ traffic — by nearly half for a resume that failed verification. After such a r
 the removed item's share, so they stay balanced against each other and `assert_complete` still
 holds.
 
+### Resume counts in `GroupProgressReport`: **breaking for struct literals**
+
+```rust
+pub struct GroupProgressReport {
+    // ... existing fields ...
+    /// Downloads that reused a prefix already on disk. Always 0 for uploads.
+    pub resumed_files: u64,
+    /// Resumed downloads that failed verification and were downloaded again from scratch.
+    /// A subset of `resumed_files`. Always 0 for uploads.
+    pub resume_fallback_files: u64,
+    pub shard: Option<ShardUploadProgressReport>,
+}
+```
+
+A download counts as resumed only when it actually kept part of the local file, that is, when
+usable resume metadata gave a non-zero resume point. With `resume = true`, a missing or empty
+`dest_path`, or one without usable metadata (missing, or written for a different hash or format
+version), downloads in full and is **not** counted. An already-complete file with matching
+metadata is counted: it reuses the whole file and is verified.
+
+A resumed download that fails verification (hash or size mismatch, or a `ResumeMetadataError`
+while hashing) and is downloaded again counts in both fields. The counts are group-level, so the
+fallback's `remove_item` does not affect them.
+
+`GroupProgressReport` is not `#[non_exhaustive]`, so code that builds one with a struct literal must
+add both fields (`0` is correct when nothing was resumed), or use `..Default::default()`. In this
+repository that was only `xet_pkg/src/legacy/progress_tracking/callback_bridge.rs` (a test helper).
+
+The report is a `pyclass(get_all)`, so Python callers see `report.resumed_files` and
+`report.resume_fallback_files` on `XetFileDownloadGroup.progress()`, in progress callbacks, and in
+the group's final report. Upload reports carry the same attributes with value `0`.
+
+### Download telemetry: two new keys, schema version 3
+
+| Key | Type | Source |
+|---|---|---|
+| `resumed_file_count` | `u64` | `GroupProgressReport::resumed_files` |
+| `resume_fallback_count` | `u64` | `GroupProgressReport::resume_fallback_files` |
+
+Both appear on every download document (terminal, heartbeat, and the `Drop` path); upload
+documents are unchanged. A download document now carries 25 `metrics` keys, pinned by
+`DOWNLOAD_KEYS` in `xet_data/src/telemetry/payload.rs`. `TELEMETRY_SCHEMA_VERSION` is bumped from 2
+to 3. The `_count` suffix maps to `long` through the `ds-xet-telemetry` dynamic templates.
+
+Byte metrics on a resumed download follow the progress semantics above: `total_bytes` and
+`transfer_bytes` exclude the prefix already on disk, and after a fallback the file's logical bytes
+are counted once at full size while the abandoned attempt's transfer bytes stay counted.
+
 ### Group totals are no longer monotonic
 
 Worth checking in any downstream progress consumer. `GroupProgress::remove_item` could always
@@ -130,6 +180,20 @@ for the previous behavior; the return value is unchanged.
 let (id, n_bytes) = session.download_file(&file_info, &path).await?;
 // After
 let (id, n_bytes) = session.download_file(&file_info, &path, false).await?;
+```
+
+### `GroupProgress` resume counters
+
+`GroupProgress::inc_resumed_files()` and `inc_resume_fallback()` are new. `FileDownloadSession`
+calls them; other code should not need to.
+
+### `DownloadMetrics::new` takes the progress report
+
+```rust
+// Before
+DownloadMetrics::new(common)
+// After
+DownloadMetrics::new(common, &progress)
 ```
 
 ### `DataError` gained a variant
