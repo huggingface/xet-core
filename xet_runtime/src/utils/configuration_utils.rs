@@ -223,9 +223,10 @@ macro_rules! test_configurable_constants {
                 #[cfg(debug_assertions)]
                 {
                     let default_value = $value;
-                    let maybe_env_value = ::std::env::var(concat!("HF_XET_", stringify!($name))).ok();
+                    let env_var_name = concat!("HF_XET_", stringify!($name));
+                    let maybe_env_value = ::std::env::var(env_var_name).ok();
                     <$type as $crate::configuration_utils::ParsableConfigValue>::parse_config_value(
-                        stringify!($name),
+                        env_var_name,
                         maybe_env_value,
                         default_value,
                     )
