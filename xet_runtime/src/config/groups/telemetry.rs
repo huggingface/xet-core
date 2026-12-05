@@ -162,4 +162,17 @@ mod tests {
         assert_eq!(t.heartbeat_after.as_secs(), 90);
         assert_eq!(t.final_flush_timeout.as_secs(), 0);
     }
+
+    /// Both settings are documented as "set to zero to disable", and a bare `0` must not fall back to
+    /// the non-zero defaults.
+    #[test]
+    #[serial(env)]
+    fn test_bare_zero_disables_heartbeats_and_final_flush() {
+        let _guards = clear_all();
+        let _after = EnvVarGuard::set("HF_XET_TELEMETRY_HEARTBEAT_AFTER", "0");
+        let _flush = EnvVarGuard::set("HF_XET_TELEMETRY_FINAL_FLUSH_TIMEOUT", "0");
+        let t = XetConfig::default().with_env_overrides().telemetry;
+        assert!(t.heartbeat_after.is_zero());
+        assert!(t.final_flush_timeout.is_zero());
+    }
 }
