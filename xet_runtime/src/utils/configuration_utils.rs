@@ -18,6 +18,12 @@ pub const INFORMATION_LOG_LEVEL: Level = Level::INFO;
 pub trait ParsableConfigValue: std::fmt::Debug + Sized {
     fn parse_user_value(value: &str) -> Option<Self>;
 
+    /// Why `parse_user_value` rejects `value`, for the warning about a bad environment value.
+    /// `None` when the type has nothing more specific to say than "cannot be parsed".
+    fn parse_failure_reason(_value: &str) -> Option<String> {
+        None
+    }
+
     /// Serialize this value to a string that can be parsed back via `parse_user_value`.
     fn to_config_string(&self) -> String;
 
@@ -33,7 +39,7 @@ pub trait ParsableConfigValue: std::fmt::Debug + Sized {
         }
     }
 
-    /// Parse the value, returning the default if it can't be parsed or the string is empty.  
+    /// Parse the value, returning the default if it can't be parsed or the string is empty.
     /// Issue a warning if it can't be parsed.
     fn parse_config_value(variable_name: &str, value: Option<String>, default: Self) -> Self {
         match value {
@@ -43,9 +49,8 @@ pub trait ParsableConfigValue: std::fmt::Debug + Sized {
                     v
                 },
                 None => {
-                    warn!(
-                        "Configuration value {v} for {variable_name} cannot be parsed into correct type; reverting to default."
-                    );
+                    let reason = Self::parse_failure_reason(&v).unwrap_or_else(|| "cannot be parsed".to_owned());
+                    warn!("Ignoring {variable_name}={v:?} ({reason}); using the default {default:?}.");
                     info!("Config: {variable_name} = {default:?} (default due to parse error)");
                     default
                 },
@@ -137,6 +142,10 @@ impl<T: ParsableConfigValue> ParsableConfigValue for Option<T> {
         T::parse_user_value(value).map(Some)
     }
 
+    fn parse_failure_reason(value: &str) -> Option<String> {
+        T::parse_failure_reason(value)
+    }
+
     fn to_config_string(&self) -> String {
         match self {
             Some(v) => v.to_config_string(),
@@ -145,13 +154,36 @@ impl<T: ParsableConfigValue> ParsableConfigValue for Option<T> {
     }
 }
 
+/// Parse a duration such as `"500ms"`, `"30s"`, `"2m30s"`, `"1h 30m"`, `"14d"` or `"PT5S"`.
+///
+/// Uses jiff's own `Span` parser, which accepts its "friendly" format (e.g. `"1.5s"`, `"2 hours"`)
+/// and ISO 8601 durations. Days and weeks count as 24 hours and 7 days. Months, years, negative
+/// durations and unit-less numbers (except a bare `"0"`) are rejected.
+pub fn parse_duration(value: &str) -> Result<std::time::Duration, String> {
+    let value = value.trim();
+    if value == "0" {
+        return Ok(std::time::Duration::ZERO);
+    }
+    let span: jiff::Span = value.parse().map_err(|e| format!("invalid duration {value:?}: {e}"))?;
+    if span.get_years() != 0 || span.get_months() != 0 {
+        return Err(format!("invalid duration {value:?}: months and years are not supported; use days or weeks"));
+    }
+    let duration = span
+        .to_duration(jiff::SpanRelativeTo::days_are_24_hours())
+        .map_err(|e| format!("invalid duration {value:?}: {e}"))?;
+    std::time::Duration::try_from(duration).map_err(|e| format!("invalid duration {value:?}: {e}"))
+}
+
 /// Implement proper parsing for Duration types as well.
 ///
-/// Now the following suffixes are supported: s, ms, us, ns, m, h, d, etc.;
-/// see the humantime crate for the full list.
+/// Accepts suffixes such as ns, us, ms, s, m, h, d and w; see [`parse_duration`] for the full format.
 impl ParsableConfigValue for std::time::Duration {
     fn parse_user_value(value: &str) -> Option<Self> {
-        humantime::parse_duration(value).ok()
+        parse_duration(value).ok()
+    }
+
+    fn parse_failure_reason(value: &str) -> Option<String> {
+        parse_duration(value).err()
     }
 
     fn to_config_string(&self) -> String {
@@ -191,9 +223,10 @@ macro_rules! test_configurable_constants {
                 #[cfg(debug_assertions)]
                 {
                     let default_value = $value;
-                    let maybe_env_value = ::std::env::var(concat!("HF_XET_", stringify!($name))).ok();
+                    let env_var_name = concat!("HF_XET_", stringify!($name));
+                    let maybe_env_value = ::std::env::var(env_var_name).ok();
                     <$type as $crate::configuration_utils::ParsableConfigValue>::parse_config_value(
-                        stringify!($name),
+                        env_var_name,
                         maybe_env_value,
                         default_value,
                     )
@@ -516,5 +549,71 @@ mod tests {
         assert_eq!(s, "/some/simple/path");
         let restored = TemplatedPathBuf::parse_user_value(&s).unwrap();
         assert_eq!(path.template_string(), restored.template_string());
+    }
+
+    #[test]
+    fn parse_duration_accepts_jiff_formats() {
+        let cases = [
+            ("0", Duration::ZERO),
+            (" 0 ", Duration::ZERO),
+            ("0s", Duration::ZERO),
+            ("500ms", Duration::from_millis(500)),
+            ("1 msec", Duration::from_millis(1)),
+            ("10us", Duration::from_micros(10)),
+            ("5ns", Duration::from_nanos(5)),
+            ("3secs", Duration::from_secs(3)),
+            (" 5s ", Duration::from_secs(5)),
+            ("2m30s", Duration::from_secs(150)),
+            ("15min", Duration::from_secs(900)),
+            ("1h 30m", Duration::from_secs(5400)),
+            ("1h30m", Duration::from_secs(5400)),
+            ("2hrs", Duration::from_secs(7200)),
+            ("1d", Duration::from_secs(86_400)),
+            ("1day 2h", Duration::from_secs(93_600)),
+            ("14d", Duration::from_secs(14 * 86_400)),
+            ("2 weeks", Duration::from_secs(14 * 86_400)),
+            ("1w", Duration::from_secs(7 * 86_400)),
+            ("1.5s", Duration::from_millis(1500)),
+            ("PT5S", Duration::from_secs(5)),
+            ("P1DT2H", Duration::from_secs(93_600)),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(parse_duration(input), Ok(expected), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn parse_duration_rejects_invalid_values() {
+        for input in [
+            "",
+            "00",
+            "0.0",
+            "-0",
+            "120",
+            "-1s",
+            "abc",
+            "5 parsecs",
+            "1month",
+            "1M",
+            "1y",
+        ] {
+            assert!(parse_duration(input).is_err(), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn parse_duration_explains_rejected_months_and_years() {
+        for input in ["1month", "1y", "P1M", "1y 2d"] {
+            let err = parse_duration(input).unwrap_err();
+            assert!(err.ends_with("months and years are not supported; use days or weeks"), "{err}");
+        }
+    }
+
+    #[test]
+    fn duration_parse_failure_reason_comes_from_parse_duration() {
+        assert_eq!(Duration::parse_failure_reason("1month"), parse_duration("1month").err());
+        assert_eq!(Option::<Duration>::parse_failure_reason("-1s"), parse_duration("-1s").err());
+        assert_eq!(Duration::parse_failure_reason("5s"), None);
+        assert_eq!(usize::parse_failure_reason("abc"), None);
     }
 }

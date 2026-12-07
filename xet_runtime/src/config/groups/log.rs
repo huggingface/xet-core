@@ -52,14 +52,14 @@ crate::config::macros::xet_config_group!(log, {
 
     /// Do not delete any files younger than this.
     ///
-    /// The default value is 1day.
+    /// The default value is 1day. Use days or weeks (`2d`, `1w`); months and years are not accepted.
     ///
     /// Use the environment variable `HF_XET_LOG_DIR_MIN_DELETION_AGE` to set this value.
     ref dir_min_deletion_age: Duration = Duration::from_secs(24 * 3600); // 1 day
 
     /// Delete all files older than this.
     ///
-    /// The default value is 14day.
+    /// The default value is 14day. Use days or weeks (`30d`, `52w`); months and years are not accepted.
     ///
     /// Use the environment variable `HF_XET_LOG_DIR_MAX_RETENTION_AGE` to set this value.
     ref dir_max_retention_age: Duration = Duration::from_secs(14 * 24 * 3600); // 2 weeks

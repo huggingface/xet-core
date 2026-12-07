@@ -93,6 +93,7 @@ macro_rules! config_group {
                         const_str::convert_ascii_case!(upper, stringify!($name)));
 
                     let mut maybe_env_value = std::env::var(ENV_VAR_NAME).ok();
+                    let mut env_var_name = ENV_VAR_NAME;
 
                     if maybe_env_value.is_none() {
                             for &(primary_name, alias_name) in $crate::config::ENVIRONMENT_NAME_ALIASES {
@@ -100,6 +101,7 @@ macro_rules! config_group {
                                     let alt_env_value = std::env::var(alias_name).ok();
                                     if alt_env_value.is_some() {
                                         maybe_env_value = alt_env_value;
+                                        env_var_name = alias_name;
                                         break;
                                     }
                                 }
@@ -111,7 +113,7 @@ macro_rules! config_group {
                     // re-evaluating the default expression: env overrides always win, and
                     // values applied before this call are preserved.
                     let default_value: $type = self.$name.clone();
-                    self.$name = <$type>::parse_config_value(stringify!($name), maybe_env_value, default_value);
+                    self.$name = <$type>::parse_config_value(env_var_name, maybe_env_value, default_value);
                 }
                 )+
             }
