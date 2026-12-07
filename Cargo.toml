@@ -64,7 +64,7 @@ ctor = "1"
 dirs = "6.0"
 futures = "0.3"
 futures-util = "0.3"
-gearhash = "0.1"
+gearhash = "0.1.4"
 getrandom = { version = "0.4", features = ["wasm_js"] }
 git-url-parse = "0.4"
 git2 = "0.21"
