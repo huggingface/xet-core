@@ -89,7 +89,9 @@ impl TaskRuntime {
             children: Mutex::new(Vec::new()),
         });
 
-        self.children.lock()?.push(Arc::downgrade(&child));
+        let mut children = self.children.lock()?;
+        children.retain(|weak| weak.strong_count() > 0);
+        children.push(Arc::downgrade(&child));
         Ok(child)
     }
 
@@ -460,5 +462,26 @@ mod tests {
             assert!(task.cancellation_token().is_cancelled());
             assert!(matches!(task.transition_to_finalizing("test_finish", false), Err(XetError::UserCancelled(_))));
         }
+    }
+
+    #[test]
+    fn test_child_prunes_dropped_children() {
+        let session = XetSessionBuilder::new().build().unwrap();
+        let root = &session.inner.task_runtime;
+        let baseline = root.children.lock().unwrap().len();
+
+        for _ in 0..100 {
+            drop(root.child().unwrap());
+        }
+        assert!(root.children.lock().unwrap().len() <= baseline + 1);
+
+        let live = root.child().unwrap();
+        assert!(
+            root.children
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|weak| weak.ptr_eq(&Arc::downgrade(&live)))
+        );
     }
 }

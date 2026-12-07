@@ -135,6 +135,12 @@ impl XetDownloadStreamGroupInner {
     }
 }
 
+impl Drop for XetDownloadStreamGroupInner {
+    fn drop(&mut self) {
+        self.session.unregister_download_stream_group(self.group_id);
+    }
+}
+
 impl XetDownloadStreamGroup {
     /// Create a new download stream group. Called by [`AuthGroupBuilder::build`].
     async fn new(

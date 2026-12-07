@@ -402,6 +402,12 @@ impl XetSession {
         Ok(())
     }
 
+    pub(super) fn unregister_download_stream_group(&self, group_id: UniqueId) {
+        if let Ok(mut groups) = self.inner.active_download_stream_groups.lock() {
+            groups.remove(&group_id);
+        }
+    }
+
     pub fn id(&self) -> &Uuid {
         &self.inner.id
     }
@@ -724,6 +730,21 @@ mod tests {
         let session = XetSessionBuilder::new().build().unwrap();
         let _g1 = session.new_download_stream_group().unwrap().build_blocking().unwrap();
         session.abort().unwrap();
+        assert_eq!(session.inner.active_download_stream_groups.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    // Dropping every handle to a stream group removes it from the session.
+    fn test_drop_unregisters_download_stream_group() {
+        let session = XetSessionBuilder::new().build().unwrap();
+        let group = session.new_download_stream_group().unwrap().build_blocking().unwrap();
+        let group_clone = group.clone();
+        assert_eq!(session.inner.active_download_stream_groups.lock().unwrap().len(), 1);
+
+        drop(group);
+        assert_eq!(session.inner.active_download_stream_groups.lock().unwrap().len(), 1);
+
+        drop(group_clone);
         assert_eq!(session.inner.active_download_stream_groups.lock().unwrap().len(), 0);
     }
 
