@@ -326,7 +326,7 @@ impl FileDownloadSession {
         };
         if let (Some(download_end), Some(updater)) = (download_end, &progress_updater) {
             let start = range.map_or(0, |r| r.start);
-            updater.update_item_size(download_end - start, true);
+            updater.update_item_size(download_end.saturating_sub(start), true);
         }
 
         if let Some(updater) = progress_updater {
