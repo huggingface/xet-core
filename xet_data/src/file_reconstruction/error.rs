@@ -52,6 +52,9 @@ impl From<ResumeMetadataError> for FileReconstructionError {
             ResumeMetadataError::InvalidChunkLength(length) => {
                 FileReconstructionError::CorruptedReconstruction(format!("invalid chunk length {length}"))
             },
+            ResumeMetadataError::ChunkLengthExceedsFileSize(length) => {
+                FileReconstructionError::CorruptedReconstruction(format!("chunk length {length} exceeds file size"))
+            },
         }
     }
 }
