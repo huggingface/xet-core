@@ -14,11 +14,15 @@
 
 #![cfg(feature = "simulation")]
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use xet_client::cas_client::LocalTestServerBuilder;
+use xet_core_structures::merklehash::compute_data_hash;
+use xet_data::deduplication::Chunker;
+use xet_data::file_reconstruction::ResumeMetadataWriter;
 use xet_data::processing::configurations::TranslatorConfig;
 use xet_data::processing::test_utils::TestEnvironment;
 use xet_data::processing::{FileDownloadSession, FileUploadSession, Sha256Policy, XetFileInfo};
@@ -207,7 +211,7 @@ async fn test_download_emits_one_terminal_document() {
 
     let download = FileDownloadSession::new(env.config.clone(), None).await.unwrap();
     let out = env.base_dir.join("out.bin");
-    download.download_file(&xfi, &out).await.unwrap();
+    download.download_file(&xfi, &out, false).await.unwrap();
     download.finalize().await.unwrap();
 
     assert_eq!(std::fs::read(&out).unwrap(), data);
@@ -227,9 +231,98 @@ async fn test_download_emits_one_terminal_document() {
     assert_eq!(metrics["terminal"], true);
     assert_eq!(metrics["n_files"], 1);
     assert!(metrics.get("expansion_ratio").is_some(), "download-only key missing");
+    assert_eq!(metrics["resumed_file_count"], 0);
+    assert_eq!(metrics["resume_fallback_count"], 0);
     // Upload-only keys must not appear on a download document.
     assert!(metrics.get("dedup_ratio").is_none());
     assert!(metrics.get("ingest_ms").is_none());
+}
+
+/// Reproduces what an interrupted download leaves behind: the first `n_chunks` chunks of `data` at
+/// `path` (with `corrupt` flipping a byte), and resume metadata recording their lengths at the path
+/// `FileDownloadSession` looks for it. Returns the prefix length.
+fn seed_interrupted_download(
+    config: &TranslatorConfig,
+    xfi: &XetFileInfo,
+    path: &Path,
+    data: &[u8],
+    n_chunks: usize,
+    corrupt: bool,
+) -> usize {
+    let chunks = Chunker::default().next_block(data, true);
+    assert!(chunks.len() > n_chunks, "test data must span more than {n_chunks} chunks");
+    let chunk_lengths: Vec<u32> = chunks[..n_chunks].iter().map(|c| c.data.len() as u32).collect();
+    let prefix_len: usize = chunk_lengths.iter().map(|&l| l as usize).sum();
+
+    let mut prefix = data[..prefix_len].to_vec();
+    if corrupt {
+        prefix[0] ^= 0xFF;
+    }
+    std::fs::write(path, prefix).unwrap();
+
+    // Mirrors `FileDownloadSession::resume_metadata_path`.
+    let destination = std::path::absolute(path).unwrap();
+    let destination_key = compute_data_hash(destination.as_os_str().as_encoded_bytes());
+    let metadata_path = config
+        .shard_cache_directory
+        .parent()
+        .unwrap()
+        .join("resume_metadata")
+        .join(format!("{}-{}", xfi.hash(), destination_key.hex()));
+    std::fs::create_dir_all(metadata_path.parent().unwrap()).unwrap();
+    let mut metadata = ResumeMetadataWriter::open(&metadata_path, xfi.merkle_hash().unwrap()).unwrap();
+    metadata.write_chunk_lengths(&chunk_lengths).unwrap();
+    metadata.flush().unwrap();
+
+    prefix_len
+}
+
+/// Resumed downloads, and those re-downloaded after failing verification, are counted per transfer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_download_reports_resumed_and_fallback_files() {
+    let env = TestEnvironment::new().await;
+
+    // Pseudo-random so the chunker finds several boundaries.
+    let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+    let data: Vec<u8> = (0..512 * 1024)
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as u8
+        })
+        .collect();
+    let upload = FileUploadSession::new(env.config.clone()).await.unwrap();
+    let xfi = upload_bytes(&upload, "f.bin", &data).await;
+    upload.finalize().await.unwrap();
+
+    let fresh = env.base_dir.join("fresh.bin");
+    let no_metadata = env.base_dir.join("no_metadata.bin");
+    std::fs::write(&no_metadata, &data[..1000]).unwrap();
+    let resumed = env.base_dir.join("resumed.bin");
+    let prefix_len = seed_interrupted_download(&env.config, &xfi, &resumed, &data, 2, false);
+    let corrupt = env.base_dir.join("corrupt.bin");
+    seed_interrupted_download(&env.config, &xfi, &corrupt, &data, 2, true);
+
+    let download = FileDownloadSession::new(env.config.clone(), None).await.unwrap();
+    for path in [&fresh, &no_metadata, &resumed, &corrupt] {
+        download.download_file(&xfi, path, true).await.unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), data);
+    }
+    download.finalize().await.unwrap();
+
+    let docs = env.telemetry_docs();
+    let doc = docs
+        .iter()
+        .find(|d| d["event"] == "xet_download_summary")
+        .expect("no download document");
+    let metrics = &doc["metrics"];
+    assert_eq!(metrics["outcome"], "ok");
+    assert_eq!(metrics["n_files"], 4);
+    // `fresh.bin` did not exist and `no_metadata.bin` had no metadata, so both downloaded in full
+    // even though `resume` was set.
+    assert_eq!(metrics["resumed_file_count"], 2);
+    assert_eq!(metrics["resume_fallback_count"], 1);
+    // The fallback's abandoned attempt is withdrawn, so each file counts once.
+    assert_eq!(metrics["total_bytes"], (4 * data.len() - prefix_len) as u64);
 }
 
 /// Upload and download in the same session share a `session_id` but must be distinguishable.
@@ -243,7 +336,7 @@ async fn test_transfer_id_separates_directions() {
     upload.finalize().await.unwrap();
 
     let download = FileDownloadSession::new(env.config.clone(), None).await.unwrap();
-    download.download_file(&xfi, &env.base_dir.join("o.bin")).await.unwrap();
+    download.download_file(&xfi, &env.base_dir.join("o.bin"), false).await.unwrap();
     download.finalize().await.unwrap();
 
     let docs = env.telemetry_docs();
