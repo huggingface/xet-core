@@ -497,7 +497,7 @@ impl FileDownloadSession {
             .spawn_blocking(move || hash_file_with_resume_metadata(ctx, &check_path, metadata))
             .await??;
 
-        Ok(actual_size == hashed_size && actual_hash.hex() == file_info.hash())
+        Ok(actual_size == hashed_size && actual_hash == file_info.merkle_hash()?)
     }
 
     fn open_resume_metadata_reader(&self, file_info: &XetFileInfo, write_path: &Path) -> Result<ResumeMetadataReader> {
