@@ -2,9 +2,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 #[cfg(not(target_family = "wasm"))]
 use std::fs::File;
-#[cfg(not(target_family = "wasm"))]
-use std::io::Read;
 use std::io::Write;
+#[cfg(not(target_family = "wasm"))]
+use std::io::{ErrorKind, Read};
 use std::ops::{Bound, Range, RangeBounds};
 #[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
@@ -30,7 +30,7 @@ use super::remote_client_interface::create_remote_client;
 use crate::error::{DataError, Result};
 use crate::file_reconstruction::{DownloadStream, FileReconstructor, UnorderedDownloadStream};
 #[cfg(not(target_family = "wasm"))]
-use crate::file_reconstruction::{ResumeMetadataReader, ResumeMetadataWriter};
+use crate::file_reconstruction::{ResumeMetadataError, ResumeMetadataReader, ResumeMetadataWriter};
 use crate::progress_tracking::{GroupProgress, ItemProgressUpdater};
 
 /// Manages the downloading of files from CAS storage.
@@ -409,20 +409,16 @@ impl FileDownloadSession {
             }
             let (writer, recorded_offset) =
                 ResumeMetadataWriter::open_for_offset(&path, file_info.merkle_hash()?, offset.unwrap_or(0))?;
-            Ok((writer, recorded_offset))
+
+            if file_info.file_size().is_some_and(|size| size < recorded_offset) {
+                Err(ResumeMetadataError::ChunkLengthExceedsFileSize(recorded_offset).into())
+            } else {
+                Ok((writer, recorded_offset))
+            }
         })();
 
         match result {
-            Ok((writer, recorded_offset)) => {
-                if file_info.file_size().is_some_and(|size| recorded_offset > size) {
-                    tracing::warn!(
-                        path = %path.display(),
-                        "Resume metadata is invalid: chunk boundaries exceeds file size; restarting download"
-                    );
-                    return (None, None);
-                }
-                (Some(writer), Some(recorded_offset))
-            },
+            Ok((writer, recorded_offset)) => (Some(writer), Some(recorded_offset)),
             Err(err) => {
                 if offset.is_some() {
                     tracing::warn!(
@@ -693,7 +689,14 @@ fn hash_file_with_resume_metadata(
         for &chunk_length in chunk_lengths.iter() {
             ctx.check_sigint_shutdown()?;
             let chunk = &mut chunk_buffer[..chunk_length as usize];
-            file.read_exact(chunk)?;
+            if let Err(err) = file.read_exact(chunk) {
+                if err.kind() == ErrorKind::UnexpectedEof {
+                    return Err(
+                        ResumeMetadataError::ChunkLengthExceedsFileSize(bytes_read + chunk_length as u64).into()
+                    );
+                }
+                return Err(err.into());
+            }
             chunk_nodes.push((compute_data_hash(chunk), chunk_length as u64));
             bytes_read += chunk_length as u64;
         }
@@ -818,6 +821,26 @@ mod tests {
         let (xfi, _metrics) = cleaner.finish().await.unwrap();
         upload_session.finalize().await.unwrap();
         xfi
+    }
+
+    #[test]
+    fn hash_file_with_resume_metadata_rejects_chunk_length_beyond_file_size() {
+        let temp = tempdir().unwrap();
+        let file_path = temp.path().join("short_file.bin");
+        let file_data = b"short";
+        write(&file_path, file_data).unwrap();
+
+        let metadata_path = temp.path().join("resume_metadata");
+        let chunk_length = file_data.len() as u32 + 1;
+        let mut writer = ResumeMetadataWriter::open(&metadata_path, MerkleHash::default()).unwrap();
+        writer.write_chunk_lengths(&[chunk_length]).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let metadata = ResumeMetadataReader::open(&metadata_path).unwrap();
+        let err = hash_file_with_resume_metadata(XetContext::default().unwrap(), &file_path, metadata).unwrap_err();
+
+        assert!(matches!(err, DataError::ResumeMetadata(ResumeMetadataError::ChunkLengthExceedsFileSize(_))));
     }
 
     #[test]

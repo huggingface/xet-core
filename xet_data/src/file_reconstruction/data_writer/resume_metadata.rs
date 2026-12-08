@@ -14,6 +14,8 @@ pub enum ResumeMetadataError {
     InvalidData(String),
     #[error("invalid chunk length {0}, expected a value between 1 and MAX_CHUNK_SIZE")]
     InvalidChunkLength(u32),
+    #[error("resume metadata chunk lengths {0} exceed file size")]
+    ChunkLengthExceedsFileSize(u64),
 }
 
 /// Fixed prefix identifying the resume metadata format.
