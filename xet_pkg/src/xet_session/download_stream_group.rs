@@ -135,6 +135,12 @@ impl XetDownloadStreamGroupInner {
     }
 }
 
+impl Drop for XetDownloadStreamGroupInner {
+    fn drop(&mut self) {
+        self.session.unregister_download_stream_group(self.group_id);
+    }
+}
+
 impl XetDownloadStreamGroup {
     /// Create a new download stream group. Called by [`AuthGroupBuilder::build`].
     async fn new(
@@ -158,6 +164,15 @@ impl XetDownloadStreamGroup {
     /// Returns the unique ID for this stream group.
     pub(super) fn id(&self) -> UniqueId {
         self.inner.group_id
+    }
+
+    /// Creates the task runtime for a new stream.
+    ///
+    /// Streams are owned by the caller and dropped independently while the group lives on, so the
+    /// group's child list is pruned first to keep it bounded by the number of open streams.
+    fn new_stream_runtime(&self) -> Result<Arc<TaskRuntime>, XetError> {
+        self.task_runtime.prune_children()?;
+        self.task_runtime.child()
     }
 
     /// Marks the group as finished, releasing its session and reporting transfer telemetry.
@@ -263,7 +278,7 @@ impl XetDownloadStreamGroup {
         self.task_runtime
             .bridge_async("download_stream", async move {
                 let (id, stream) = download_session.download_stream(&file_info, range).await?;
-                let stream_runtime = group.task_runtime.child()?;
+                let stream_runtime = group.new_stream_runtime()?;
                 Ok(XetDownloadStream::new(stream, download_session, id, stream_runtime))
             })
             .await
@@ -329,7 +344,7 @@ impl XetDownloadStreamGroup {
         let download_session = self.inner.download_session.clone();
         self.task_runtime.bridge_sync("download_stream_blocking", async move {
             let (id, stream) = download_session.download_stream(&file_info, range).await?;
-            let stream_runtime = group.task_runtime.child()?;
+            let stream_runtime = group.new_stream_runtime()?;
             Ok(XetDownloadStream::new(stream, download_session, id, stream_runtime))
         })
     }
@@ -357,7 +372,7 @@ impl XetDownloadStreamGroup {
         self.task_runtime
             .bridge_async("download_unordered_stream", async move {
                 let (id, stream) = download_session.download_unordered_stream(&file_info, range).await?;
-                let stream_runtime = group.task_runtime.child()?;
+                let stream_runtime = group.new_stream_runtime()?;
                 Ok(XetUnorderedDownloadStream::new(stream, download_session, id, stream_runtime))
             })
             .await
@@ -389,7 +404,7 @@ impl XetDownloadStreamGroup {
         let download_session = self.inner.download_session.clone();
         self.task_runtime.bridge_sync("download_unordered_stream_blocking", async move {
             let (id, stream) = download_session.download_unordered_stream(&file_info, range).await?;
-            let stream_runtime = group.task_runtime.child()?;
+            let stream_runtime = group.new_stream_runtime()?;
             Ok(XetUnorderedDownloadStream::new(stream, download_session, id, stream_runtime))
         })
     }
@@ -402,6 +417,22 @@ mod tests {
 
     use super::super::session::{XetSession, XetSessionBuilder};
     use super::*;
+
+    #[test]
+    // Streams are dropped independently of their group, so creating one prunes the runtimes of
+    // dropped streams and the group's child list stays bounded by the open streams.
+    fn test_new_stream_runtime_prunes_dropped_streams() {
+        let session = XetSessionBuilder::new().build().unwrap();
+        let group = session.new_download_stream_group().unwrap().build_blocking().unwrap();
+        let runtime = &group.task_runtime;
+        for _ in 0..10 {
+            drop(runtime.child().unwrap());
+        }
+        assert_eq!(runtime.child_count().unwrap(), 10);
+
+        let _live = group.new_stream_runtime().unwrap();
+        assert_eq!(runtime.child_count().unwrap(), 1);
+    }
 
     async fn upload_bytes(
         session: &XetSession,
