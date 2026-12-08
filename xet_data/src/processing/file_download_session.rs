@@ -413,7 +413,16 @@ impl FileDownloadSession {
         })();
 
         match result {
-            Ok((writer, recorded_offset)) => (Some(writer), Some(recorded_offset)),
+            Ok((writer, recorded_offset)) => {
+                if file_info.file_size().is_some_and(|size| recorded_offset > size) {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "Resume metadata is invalid: chunk boundaries exceeds file size; restarting download"
+                    );
+                    return (None, None);
+                }
+                (Some(writer), Some(recorded_offset))
+            },
             Err(err) => {
                 if offset.is_some() {
                     tracing::warn!(
@@ -1052,6 +1061,42 @@ mod tests {
                 assert_eq!(n_bytes, original_data.len() as u64);
                 assert_eq!(read(&out_path).unwrap(), original_data);
                 assert!(!std::fs::exists(metadata_path).unwrap());
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn test_download_file_with_recorded_offset_beyond_file_size_restarts() {
+        let runtime = get_runtime();
+        runtime
+            .bridge_sync(async {
+                let temp = tempdir().unwrap();
+                let cas_path = temp.path().join("cas");
+                let original_data = b"A resume offset beyond the file size must trigger a fresh download";
+
+                let xfi = upload_data(&cas_path, original_data).await;
+                let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
+                let session = FileDownloadSession::new(config.into(), None).await.unwrap();
+
+                let out_path = temp.path().join("resume_offset_beyond_file_size.txt");
+                let oversized_data = [original_data.as_slice(), b" stale bytes"].concat();
+                write(&out_path, &oversized_data).unwrap();
+
+                let metadata_path = session.resume_metadata_path(&xfi, &out_path).unwrap();
+                std::fs::create_dir_all(metadata_path.parent().unwrap()).unwrap();
+                let mut metadata = ResumeMetadataWriter::open(&metadata_path, xfi.merkle_hash().unwrap()).unwrap();
+                metadata.write_chunk_lengths(&[oversized_data.len() as u32]).unwrap();
+                metadata.flush().unwrap();
+                drop(metadata);
+
+                let (id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
+
+                assert_eq!(n_bytes, original_data.len() as u64);
+                assert_eq!(read(&out_path).unwrap(), original_data);
+                assert!(!metadata_path.exists());
+
+                let item = session.item_report(id).unwrap();
+                assert_eq!(item.total_bytes, original_data.len() as u64);
             })
             .unwrap();
     }
