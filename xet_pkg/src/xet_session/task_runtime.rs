@@ -89,10 +89,22 @@ impl TaskRuntime {
             children: Mutex::new(Vec::new()),
         });
 
-        let mut children = self.children.lock()?;
-        children.retain(|weak| weak.strong_count() > 0);
-        children.push(Arc::downgrade(&child));
+        self.children.lock()?.push(Arc::downgrade(&child));
         Ok(child)
+    }
+
+    /// Drops references to children that no longer exist.
+    ///
+    /// [`child`](Self::child) never prunes, so a parent that outlives many short-lived children (the session
+    /// root, a stream group) calls this before adding one to keep its child list bounded.
+    pub(super) fn prune_children(&self) -> Result<(), XetError> {
+        self.children.lock()?.retain(|weak| weak.strong_count() > 0);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn child_count(&self) -> Result<usize, XetError> {
+        Ok(self.children.lock()?.len())
     }
 
     pub(super) fn status(&self) -> Result<XetTaskState, XetError> {
@@ -462,26 +474,5 @@ mod tests {
             assert!(task.cancellation_token().is_cancelled());
             assert!(matches!(task.transition_to_finalizing("test_finish", false), Err(XetError::UserCancelled(_))));
         }
-    }
-
-    #[test]
-    fn test_child_prunes_dropped_children() {
-        let session = XetSessionBuilder::new().build().unwrap();
-        let root = &session.inner.task_runtime;
-        let baseline = root.children.lock().unwrap().len();
-
-        for _ in 0..100 {
-            drop(root.child().unwrap());
-        }
-        assert!(root.children.lock().unwrap().len() <= baseline + 1);
-
-        let live = root.child().unwrap();
-        assert!(
-            root.children
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|weak| weak.ptr_eq(&Arc::downgrade(&live)))
-        );
     }
 }

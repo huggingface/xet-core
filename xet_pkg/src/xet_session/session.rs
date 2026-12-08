@@ -280,6 +280,7 @@ impl XetSession {
     /// Returns `Err(SessionError::UserCancelled)` if the session has been aborted.
     pub fn new_upload_commit(&self) -> Result<XetUploadCommitBuilder, SessionError> {
         self.inner.task_runtime.check_state("new_upload_commit")?;
+        self.inner.task_runtime.prune_children()?;
         #[cfg(feature = "fd-track")]
         report_fd_count("XetSession::new_upload_commit");
         Ok(XetUploadCommitBuilder::new(self.clone()))
@@ -304,6 +305,7 @@ impl XetSession {
     #[cfg(not(target_family = "wasm"))]
     pub fn new_file_download_group(&self) -> Result<XetFileDownloadGroupBuilder, SessionError> {
         self.inner.task_runtime.check_state("new_file_download_group")?;
+        self.inner.task_runtime.prune_children()?;
         #[cfg(feature = "fd-track")]
         report_fd_count("XetSession::new_file_download_group");
         Ok(XetFileDownloadGroupBuilder::new(self.clone()))
@@ -331,6 +333,7 @@ impl XetSession {
     /// Returns `Err(SessionError::UserCancelled)` if the session has been aborted.
     pub fn new_download_stream_group(&self) -> Result<XetDownloadStreamGroupBuilder, SessionError> {
         self.inner.task_runtime.check_state("new_download_stream_group")?;
+        self.inner.task_runtime.prune_children()?;
         #[cfg(feature = "fd-track")]
         report_fd_count("XetSession::new_download_stream_group");
         Ok(XetDownloadStreamGroupBuilder::new(self.clone()))
@@ -746,6 +749,33 @@ mod tests {
 
         drop(group_clone);
         assert_eq!(session.inner.active_download_stream_groups.lock().unwrap().len(), 0);
+    }
+
+    #[test]
+    // Each `new_*` builder prunes dropped children of the session root, so creating and
+    // dropping commits and groups does not grow the root's child list.
+    fn test_new_builders_prune_dropped_root_children() {
+        let session = XetSessionBuilder::new().build().unwrap();
+        let root = &session.inner.task_runtime;
+        let _live = root.child().unwrap();
+        let add_dropped_children = || {
+            for _ in 0..10 {
+                drop(root.child().unwrap());
+            }
+            assert_eq!(root.child_count().unwrap(), 11);
+        };
+
+        add_dropped_children();
+        session.new_upload_commit().unwrap();
+        assert_eq!(root.child_count().unwrap(), 1);
+
+        add_dropped_children();
+        session.new_file_download_group().unwrap();
+        assert_eq!(root.child_count().unwrap(), 1);
+
+        add_dropped_children();
+        session.new_download_stream_group().unwrap();
+        assert_eq!(root.child_count().unwrap(), 1);
     }
 
     // ── Streaming download round-trip tests ─────────────────────────────────
