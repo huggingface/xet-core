@@ -51,11 +51,7 @@ pub enum DataError {
     ClientError(#[from] ClientError),
 
     #[error("Subtask scheduling error: {0}")]
-    JoinError(#[from] tokio::task::JoinError),
-
-    #[cfg(target_family = "wasm")]
-    #[error("Subtask scheduling error (wasm): {0}")]
-    WasmTaskJoinError(#[from] tokio_with_wasm::task::JoinError),
+    JoinError(#[from] tokio_with_wasm::alias::task::JoinError),
 
     #[error("Non-small file not cleaned: {0}")]
     FileNotCleanedError(#[from] FromUtf8Error),
@@ -114,7 +110,7 @@ impl From<SingleflightError<DataError>> for DataError {
 impl From<ParutilsError<DataError>> for DataError {
     fn from(value: ParutilsError<DataError>) -> Self {
         match value {
-            ParutilsError::Join(e) => DataError::JoinError(e),
+            ParutilsError::Join(e) => DataError::JoinError(e.into()),
             ParutilsError::Acquire(e) => DataError::PermitAcquisitionError(e),
             ParutilsError::Task(e) => e,
             e => DataError::InternalError(e.to_string()),

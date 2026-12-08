@@ -291,8 +291,8 @@ impl From<std::io::Error> for XetError {
     }
 }
 
-impl From<tokio::task::JoinError> for XetError {
-    fn from(e: tokio::task::JoinError) -> Self {
+impl From<tokio_with_wasm::alias::task::JoinError> for XetError {
+    fn from(e: tokio_with_wasm::alias::task::JoinError) -> Self {
         if e.is_cancelled() {
             XetError::Cancelled(format!("Task cancelled: {e}"))
         } else {
@@ -301,16 +301,6 @@ impl From<tokio::task::JoinError> for XetError {
     }
 }
 
-#[cfg(target_family = "wasm")]
-impl From<tokio_with_wasm::task::JoinError> for XetError {
-    fn from(e: tokio_with_wasm::task::JoinError) -> Self {
-        if e.is_cancelled() {
-            XetError::Cancelled(format!("Task cancelled: {e}"))
-        } else {
-            XetError::Internal(format!("Task join error: {e}"))
-        }
-    }
-}
 
 impl From<tokio::sync::AcquireError> for XetError {
     fn from(e: tokio::sync::AcquireError) -> Self {
