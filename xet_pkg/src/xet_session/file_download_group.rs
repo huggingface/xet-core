@@ -192,8 +192,9 @@ impl XetFileDownloadGroup {
     ///   [`XetUploadCommit::commit`](crate::xet_session::XetUploadCommit::commit).
     /// * `dest_path` – Local path where the downloaded file will be written. Parent directories are created
     ///   automatically.
-    /// * `resume` - If `dest_path` exists appends it instead of truncating, verifies hash of produced file and
-    ///   redownloads it from scratch if it's incorrect
+    /// * `resume` – When true, keeps the prefix of dest_path that an earlier interrupted download recorded in its
+    ///   resume log and fetches the rest, then verifies the xet hash and downloads from scratch on a mismatch. Without
+    ///   a resume log the file is downloaded in full
     ///
     /// Returns a [`XetFileDownload`] that can be used to poll status and per-file
     /// progress without taking the GIL.
@@ -244,7 +245,10 @@ impl XetFileDownloadGroup {
     /// Returns [`XetError::UserCancelled`] if the session has been aborted, or
     /// [`XetError::AlreadyCompleted`] if [`finish`](Self::finish) has already
     /// been called.
-    #[deprecated(since = "1.9.0", note = "use `start_download_file` instead")]
+    #[deprecated(
+        since = "1.9.0",
+        note = "use `start_download_file` with resume=false instead for the same behaviour"
+    )]
     pub async fn download_file_to_path(
         &self,
         file_info: XetFileInfo,
@@ -363,7 +367,10 @@ impl XetFileDownloadGroup {
     /// # Panics
     ///
     /// Panics if called from within a tokio async runtime on an Owned-mode session.
-    #[deprecated(since = "1.9.0", note = "use `start_download_file_blocking` instead")]
+    #[deprecated(
+        since = "1.9.0",
+        note = "use `start_download_file_blocking` with resume=false instead for the same behaviour"
+    )]
     pub fn download_file_to_path_blocking(
         &self,
         file_info: XetFileInfo,

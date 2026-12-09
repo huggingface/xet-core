@@ -750,6 +750,7 @@ mod tests {
     use std::sync::{Arc, OnceLock};
 
     use tempfile::tempdir;
+    use xet_core_structures::merklehash::{compute_data_hash, file_hash};
     use xet_runtime::core::XetContext;
 
     use super::*;
@@ -841,6 +842,61 @@ mod tests {
         let err = hash_file_with_resume_metadata(XetContext::default().unwrap(), &file_path, metadata).unwrap_err();
 
         assert!(matches!(err, DataError::ResumeMetadata(ResumeMetadataError::ChunkLengthExceedsFileSize(_))));
+    }
+
+    /// The `merge_into` branch inside `hash_file_with_resume_metadata` only runs when the
+    /// metadata supplies more than `CHUNKS_BATCH_SIZE` (1024) chunks.  This test feeds it
+    /// ~2500 chunks with random lengths of 1–300 bytes, keeping the total file comfortably
+    /// under 400 KB, and confirms the result matches `file_hash`.
+    #[test]
+    fn hash_file_with_resume_metadata_merge_into_matches_file_hash() {
+        let temp = tempdir().unwrap();
+        let file_path = temp.path().join("many_chunks.bin");
+        let metadata_path = temp.path().join("resume_metadata");
+
+        // Generate chunk lengths deterministically so the test is reproducible.
+        let mut state = 0xabcd_1234_5678_0001u64;
+        let chunk_lengths: Vec<u32> = (0..2500)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((state >> 33) % 300 + 1) as u32
+            })
+            .collect();
+
+        // Generate file bytes from a separate deterministic stream.
+        let total_len: usize = chunk_lengths.iter().map(|&l| l as usize).sum();
+        let mut byte_state = 0x5eed_1234_abcd_0001u64;
+        let file_data: Vec<u8> = (0..total_len)
+            .map(|_| {
+                byte_state = byte_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (byte_state >> 33) as u8
+            })
+            .collect();
+        write(&file_path, &file_data).unwrap();
+
+        // Expected hash: hash each chunk's slice, then aggregate with file_hash.
+        let expected = {
+            let mut offset = 0usize;
+            let mut chunk_hashes = Vec::with_capacity(chunk_lengths.len());
+            for &cl in &chunk_lengths {
+                let end = offset + cl as usize;
+                chunk_hashes.push((compute_data_hash(&file_data[offset..end]), cl as u64));
+                offset = end;
+            }
+            file_hash(&chunk_hashes)
+        };
+
+        let mut writer = ResumeMetadataWriter::open(&metadata_path, MerkleHash::default()).unwrap();
+        writer.write_chunk_lengths(&chunk_lengths).unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+
+        let metadata = ResumeMetadataReader::open(&metadata_path).unwrap();
+        let (actual_hash, bytes_read) =
+            hash_file_with_resume_metadata(XetContext::default().unwrap(), &file_path, metadata).unwrap();
+
+        assert_eq!(bytes_read, total_len as u64);
+        assert_eq!(actual_hash, expected);
     }
 
     #[test]

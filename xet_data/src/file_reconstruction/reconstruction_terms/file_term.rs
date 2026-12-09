@@ -17,7 +17,7 @@ use super::super::FileReconstructionError;
 use super::super::data_writer::DataFuture;
 use super::super::error::Result;
 use super::retrieval_urls::TermBlockRetrievalURLs;
-use super::xorb_block::{ChunkData, XorbBlock, XorbBlockData, XorbReference};
+use super::xorb_block::{ChunkPosition, XorbBlock, XorbBlockData, XorbReference};
 use crate::progress_tracking::ItemProgressUpdater;
 /// A single term in a file reconstruction, representing a contiguous byte range
 /// in the output file that maps to a chunk range within a xorb block.
@@ -44,7 +44,7 @@ pub struct FileTerm {
 
 impl FileTerm {
     pub fn extract_bytes(&self, xorb_block_data: &XorbBlockData) -> (Bytes, Vec<u32>) {
-        let (_, ChunkData { offset, .. }) = xorb_block_data.chunks[self.xorb_block_start_index];
+        let (_, ChunkPosition { offset, .. }) = xorb_block_data.chunks[self.xorb_block_start_index];
         let start_byte_offset = offset + self.offset_into_first_range as usize;
         let expected_size = (self.byte_range.end - self.byte_range.start) as usize;
         let end_byte_offset = start_byte_offset + expected_size;

@@ -18,7 +18,7 @@ use crate::progress_tracking::ItemProgressUpdater;
 
 /// Byte position and length of a chunk within a xorb block's decompressed data.
 #[derive(Debug, PartialEq, Eq)]
-pub struct ChunkData {
+pub struct ChunkPosition {
     pub offset: usize,
     pub size: usize,
 }
@@ -32,7 +32,7 @@ pub struct XorbBlockData {
     /// Pairs of (chunk_index, chunk_data) for each chunk in `data`. Because the
     /// block can span multiple disjoint chunk ranges, storing the chunk index
     /// alongside the chunk metadata avoids ambiguity.
-    pub chunks: Vec<(usize, ChunkData)>,
+    pub chunks: Vec<(usize, ChunkPosition)>,
 
     /// The concatenated decompressed chunk data for all ranges in this block.
     pub data: Bytes,
@@ -82,7 +82,7 @@ impl PartialEq for XorbBlock {
 impl Eq for XorbBlock {}
 
 /// Builds chunk metadata from chunk ranges and a flat byte-offset slice.
-fn build_chunk_data(chunk_ranges: &[ChunkRange], byte_offsets: &[u32]) -> Vec<(usize, ChunkData)> {
+fn build_chunk_data(chunk_ranges: &[ChunkRange], byte_offsets: &[u32]) -> Vec<(usize, ChunkPosition)> {
     let chunk_count = chunk_ranges.iter().map(|range| (range.end - range.start) as usize).sum();
     let mut chunks = Vec::with_capacity(chunk_count);
     let mut offset_idx = 0;
@@ -93,7 +93,7 @@ fn build_chunk_data(chunk_ranges: &[ChunkRange], byte_offsets: &[u32]) -> Vec<(u
             let end = byte_offsets[offset_idx + 1] as usize;
             chunks.push((
                 chunk_idx,
-                ChunkData {
+                ChunkPosition {
                     offset,
                     size: end - offset,
                 },
@@ -292,11 +292,11 @@ mod tests {
         assert_eq!(
             chunks,
             vec![
-                (2, ChunkData { offset: 0, size: 3 }),
-                (3, ChunkData { offset: 3, size: 5 }),
-                (4, ChunkData { offset: 8, size: 7 }),
-                (7, ChunkData { offset: 15, size: 5 }),
-                (8, ChunkData { offset: 20, size: 4 }),
+                (2, ChunkPosition { offset: 0, size: 3 }),
+                (3, ChunkPosition { offset: 3, size: 5 }),
+                (4, ChunkPosition { offset: 8, size: 7 }),
+                (7, ChunkPosition { offset: 15, size: 5 }),
+                (8, ChunkPosition { offset: 20, size: 4 }),
             ]
         );
     }

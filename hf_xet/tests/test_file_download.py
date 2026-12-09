@@ -140,7 +140,7 @@ class TestFileDownloadHandle:
 # ── XetFileDownload resume ────────────────────────────────────────────────────
 
 class TestFileDownloadResume:
-    def test_resume_from_partial_file(self, endpoint, tmp_path):
+    def test_resume_without_log_downloads_in_full(self, endpoint, tmp_path):
         data = b"resume download: first part | second part | final"
         info = upload_bytes_get_info(endpoint, data)
         dest = tmp_path / "out.bin"
@@ -191,7 +191,7 @@ class TestFileDownloadResume:
         data = b"resume result check"
         info = upload_bytes_get_info(endpoint, data)
         dest = tmp_path / "out.bin"
-        dest.write_bytes(data[:20])
+        dest.write_bytes(data[:10])
 
         group = hf_xet.XetSession().new_file_download_group(endpoint=endpoint)
         h = group.start_download_file(info, str(dest), resume=True)

@@ -171,8 +171,8 @@ value is unchanged.
 
 `resume_metadata_writer` is the new last argument. Pass `None` to keep the previous behavior; pass
 `Some(writer)` to have each term's original chunk lengths appended to the metadata as that term is
-written. Records are written only after the bytes they describe have been written, so the metadata
-file can lag the data file but never lead it.
+written. Resume will start from the maximum length logged in metadata that fits in the file's
+current length.
 
 This parameter and the type are `#[cfg(not(target_family = "wasm"))]`; the wasm build has no
 metadata files.
