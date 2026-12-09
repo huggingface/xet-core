@@ -18,6 +18,8 @@ pub struct ItemProgress {
     pub transfer_bytes: AtomicU64,
     pub transfer_bytes_completed: AtomicU64,
     pub size_finalized: AtomicBool,
+    pub total_verification_bytes: AtomicU64,
+    pub total_verification_bytes_completed: AtomicU64,
 }
 
 impl ItemProgress {
@@ -30,6 +32,8 @@ impl ItemProgress {
             transfer_bytes: AtomicU64::new(0),
             transfer_bytes_completed: AtomicU64::new(0),
             size_finalized: AtomicBool::new(false),
+            total_verification_bytes: AtomicU64::new(0),
+            total_verification_bytes_completed: AtomicU64::new(0),
         }
     }
 
@@ -40,14 +44,19 @@ impl ItemProgress {
         let transfer_bytes_completed = self.transfer_bytes_completed.load(Ordering::Acquire);
         let total_bytes = self.total_bytes.load(Ordering::Acquire);
         let transfer_bytes = self.transfer_bytes.load(Ordering::Acquire);
+        let total_verification_bytes_completed = self.total_verification_bytes_completed.load(Ordering::Acquire);
+        let total_verification_bytes = self.total_verification_bytes.load(Ordering::Acquire);
 
         debug_assert_le!(bytes_completed, total_bytes);
         debug_assert_le!(transfer_bytes_completed, transfer_bytes);
+        debug_assert_le!(total_verification_bytes_completed, total_verification_bytes);
 
         ItemProgressReport {
             item_name: self.name.to_string(),
             total_bytes,
             bytes_completed,
+            total_verification_bytes,
+            total_verification_bytes_completed,
         }
     }
 }
@@ -70,6 +79,8 @@ pub struct GroupProgress {
     pub total_bytes_completed: AtomicU64,
     pub total_transfer_bytes: AtomicU64,
     pub total_transfer_bytes_completed: AtomicU64,
+    pub total_verification_bytes: AtomicU64,
+    pub total_verification_bytes_completed: AtomicU64,
     items: Mutex<HashMap<UniqueId, Arc<ItemProgress>>>,
     speed_tracker: Mutex<SpeedTracker>,
 }
@@ -87,6 +98,8 @@ impl GroupProgress {
             total_bytes_completed: AtomicU64::new(0),
             total_transfer_bytes: AtomicU64::new(0),
             total_transfer_bytes_completed: AtomicU64::new(0),
+            total_verification_bytes: AtomicU64::new(0),
+            total_verification_bytes_completed: AtomicU64::new(0),
             items: Mutex::new(HashMap::new()),
             speed_tracker: Mutex::new(SpeedTracker::new(half_life).with_min_observations(min_observations)),
         }
@@ -103,7 +116,17 @@ impl GroupProgress {
         })
     }
 
-    /// Removes an item and its logical bytes from the group totals.
+    /// Returns an updater for the registered item `id`, or `None` if there is none.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn get_item(self: &Arc<Self>, id: UniqueId) -> Option<Arc<ItemProgressUpdater>> {
+        let item = self.items.lock().unwrap().get(&id)?.clone();
+        Some(Arc::new(ItemProgressUpdater {
+            item,
+            group: self.clone(),
+        }))
+    }
+
+    /// Removes an item and its logical and verification bytes from the group totals.
     ///
     /// Transfer bytes are left in place.
     pub fn remove_item(&self, id: UniqueId) {
@@ -115,6 +138,10 @@ impl GroupProgress {
             .fetch_sub(item.bytes_completed.load(Ordering::Acquire), Ordering::Release);
         self.total_bytes
             .fetch_sub(item.total_bytes.load(Ordering::Acquire), Ordering::Release);
+        self.total_verification_bytes_completed
+            .fetch_sub(item.total_verification_bytes_completed.load(Ordering::Acquire), Ordering::Release);
+        self.total_verification_bytes
+            .fetch_sub(item.total_verification_bytes.load(Ordering::Acquire), Ordering::Release);
     }
 
     /// Snapshot of aggregate progress. Reads completions first (Acquire), then totals
@@ -133,6 +160,8 @@ impl GroupProgress {
         let total_transfer_bytes_completed = self.total_transfer_bytes_completed.load(Ordering::Acquire);
         let total_bytes = self.total_bytes.load(Ordering::Acquire);
         let total_transfer_bytes = self.total_transfer_bytes.load(Ordering::Acquire);
+        let total_verification_bytes_completed = self.total_verification_bytes_completed.load(Ordering::Acquire);
+        let total_verification_bytes = self.total_verification_bytes.load(Ordering::Acquire);
         drop(items);
 
         debug_assert_le!(total_bytes_completed, total_bytes);
@@ -149,6 +178,8 @@ impl GroupProgress {
             total_transfer_bytes,
             total_transfer_bytes_completed,
             total_transfer_bytes_completion_rate: transfer_rate,
+            total_verification_bytes,
+            total_verification_bytes_completed,
             shard: None,
         }
     }
@@ -217,6 +248,13 @@ impl GroupProgress {
                 "GroupProgress not complete: total_transfer_bytes_completed={total_transfer_bytes_completed} != total_transfer_bytes={total_transfer_bytes}"
             );
 
+            let total_verification_bytes_completed = self.total_verification_bytes_completed.load(Ordering::Acquire);
+            let total_verification_bytes = self.total_verification_bytes.load(Ordering::Acquire);
+            assert_eq!(
+                total_verification_bytes_completed, total_verification_bytes,
+                "GroupProgress not complete: total_verification_bytes_completed={total_verification_bytes_completed} != total_verification_bytes={total_verification_bytes}"
+            );
+
             for (id, item) in items.iter() {
                 let completed = item.bytes_completed.load(Ordering::Acquire);
                 let total = item.total_bytes.load(Ordering::Acquire);
@@ -238,6 +276,8 @@ impl Default for GroupProgress {
             total_bytes_completed: AtomicU64::new(0),
             total_transfer_bytes: AtomicU64::new(0),
             total_transfer_bytes_completed: AtomicU64::new(0),
+            total_verification_bytes: AtomicU64::new(0),
+            total_verification_bytes_completed: AtomicU64::new(0),
             items: Mutex::new(HashMap::new()),
             speed_tracker: Mutex::new(
                 SpeedTracker::new(DEFAULT_SPEED_HALF_LIFE).with_min_observations(DEFAULT_MIN_OBSERVATIONS_FOR_RATE),
@@ -606,6 +646,44 @@ impl ItemProgressUpdater {
         );
     }
 
+    // === Verification (resumed downloads; native-only, like resume itself) ===
+
+    /// Update how many bytes this item has to verify.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn update_verification_size(&self, total: u64) {
+        let result = self
+            .item
+            .total_verification_bytes
+            .fetch_update(Ordering::Release, Ordering::Acquire, |old| if total > old { Some(total) } else { None });
+        if let Ok(old) = result {
+            self.group.total_verification_bytes.fetch_add(total - old, Ordering::Release);
+        }
+    }
+
+    /// Report verification bytes completed (hashed) for this item.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn report_verification_bytes_completed(&self, increment: u64) {
+        if increment == 0 {
+            return;
+        }
+        self.group
+            .total_verification_bytes_completed
+            .fetch_add(increment, Ordering::Release);
+        let new_verified = self
+            .item
+            .total_verification_bytes_completed
+            .fetch_add(increment, Ordering::Release)
+            + increment;
+        debug_assert_le!(
+            new_verified,
+            self.item.total_verification_bytes.load(Ordering::Acquire),
+            "item '{}' total_verification_bytes_completed ({}) exceeded total_verification_bytes after +{}",
+            self.item.name,
+            new_verified,
+            increment
+        );
+    }
+
     /// Read the current bytes_completed for this item.
     pub fn total_bytes_completed(&self) -> u64 {
         self.item.bytes_completed.load(Ordering::Acquire)
@@ -660,6 +738,8 @@ pub struct GroupProgressReport {
     pub total_transfer_bytes: u64,
     pub total_transfer_bytes_completed: u64,
     pub total_transfer_bytes_completion_rate: Option<f64>,
+    pub total_verification_bytes: u64,
+    pub total_verification_bytes_completed: u64,
     /// Shard finalization progress when an upload commit is tracking shards.
     ///
     /// `None` for downloads, dry-run, or older callers that predate the shard
@@ -686,6 +766,8 @@ pub struct ItemProgressReport {
     pub item_name: String,
     pub total_bytes: u64,
     pub bytes_completed: u64,
+    pub total_verification_bytes: u64,
+    pub total_verification_bytes_completed: u64,
 }
 
 #[cfg(test)]
@@ -712,6 +794,52 @@ mod tests {
 
         assert_eq!(updater.total_bytes_completed(), 50);
         assert_eq!(group.total_bytes_completed.load(Ordering::Relaxed), 50);
+    }
+
+    #[test]
+    fn test_verification_has_its_own_counters() {
+        let group = Arc::new(GroupProgress::new());
+        let id = UniqueId::new();
+        let updater = group.new_item(id, "test.bin");
+        updater.update_item_size(40, true);
+        updater.report_bytes_completed(40);
+
+        let verifier = group.get_item(id).unwrap();
+        verifier.update_verification_size(100);
+        verifier.report_verification_bytes_completed(60);
+
+        let item = group.item_report(id).unwrap();
+        assert_eq!((item.bytes_completed, item.total_bytes), (40, 40));
+        assert_eq!((item.total_verification_bytes_completed, item.total_verification_bytes), (60, 100));
+
+        let report = group.report();
+        assert_eq!((report.total_bytes_completed, report.total_bytes), (40, 40));
+        assert_eq!((report.total_verification_bytes_completed, report.total_verification_bytes), (60, 100));
+
+        verifier.report_verification_bytes_completed(40);
+        let item = group.item_report(id).unwrap();
+        assert_eq!((item.total_verification_bytes_completed, item.total_verification_bytes), (100, 100));
+        group.assert_complete();
+    }
+
+    #[test]
+    fn test_remove_item_drops_an_interrupted_verification() {
+        let group = Arc::new(GroupProgress::new());
+        let done = group.new_item(UniqueId::new(), "done.bin");
+        done.update_verification_size(50);
+        done.report_verification_bytes_completed(50);
+
+        let id = UniqueId::new();
+        let interrupted = group.new_item(id, "interrupted.bin");
+        interrupted.update_verification_size(100);
+        interrupted.report_verification_bytes_completed(30);
+
+        let report = group.report();
+        assert_eq!((report.total_verification_bytes_completed, report.total_verification_bytes), (80, 150));
+
+        group.remove_item(id);
+        let report = group.report();
+        assert_eq!((report.total_verification_bytes_completed, report.total_verification_bytes), (50, 50));
     }
 
     #[test]

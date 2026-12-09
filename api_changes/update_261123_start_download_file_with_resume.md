@@ -101,6 +101,48 @@ traffic — by nearly half for a resume that failed verification. After such a r
 the removed item's share, so they stay balanced against each other and `assert_complete` still
 holds.
 
+### Verification progress: `total_verification_bytes` / `total_verification_bytes_completed`
+
+Hashing a resumed file reads the whole file and can take a long time, after the item already reports
+`bytes_completed == total_bytes`. It is reported on its own counters:
+
+```rust
+pub struct ItemProgressReport {
+    pub item_name: String,
+    pub total_bytes: u64,
+    pub bytes_completed: u64,
+    pub total_verification_bytes: u64, // new
+    pub total_verification_bytes_completed: u64,  // new
+}
+
+pub struct GroupProgressReport {
+    // ... existing fields ...
+    pub total_verification_bytes: u64, // new: sum over items
+    pub total_verification_bytes_completed: u64,  // new
+    pub shard: Option<ShardUploadProgressReport>,
+}
+```
+
+The same pair of atomics is added to `ItemProgress` and `GroupProgress`.
+
+- When a resumed download is verified, its item's `total_verification_bytes` is set to the file's
+  length and `total_verification_bytes_completed` advances as chunks are hashed. An item is verifying while
+  `total_verification_bytes_completed < total_verification_bytes`.
+- `bytes_completed` / `total_bytes`, the transfer counters and `total_bytes_completion_rate` do not
+  move during verification.
+- `GroupProgress::remove_item` now also removes the item's verification bytes from the group
+  (transfer bytes are still kept). When verification fails or stops early (a hash mismatch, a
+  `ResumeMetadataError`, or metadata covering only part of the file), the file is downloaded again
+  and the abandoned attempt, verification included, leaves the group totals; the replacement item
+  starts at zero.
+- Both counters are zero for uploads and for downloads that did not resume.
+- `GroupProgress::assert_complete` (debug builds) also checks the group verification counters are
+  equal.
+
+Python: the new fields are readable on the `ItemProgressReport` and `GroupProgressReport` objects
+passed to progress callbacks. Rust code building either report with a struct literal must add the
+new fields, set to zero.
+
 ### Group totals are no longer monotonic
 
 Worth checking in any downstream progress consumer. `GroupProgress::remove_item` could always

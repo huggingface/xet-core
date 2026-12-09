@@ -449,7 +449,7 @@ impl FileDownloadSession {
             return Ok(total_bytes);
         }
 
-        let file_matches = match self.verify_local_file(write_path, file_info).await {
+        let file_matches = match self.verify_local_file(write_path, file_info, id).await {
             Ok(file_matches) => file_matches,
             Err(DataError::ResumeMetadata(err)) => {
                 tracing::warn!(
@@ -477,7 +477,9 @@ impl FileDownloadSession {
         Ok(total_bytes)
     }
 
-    async fn verify_local_file(&self, path: &Path, file_info: &XetFileInfo) -> Result<bool> {
+    /// Hashes `path` using its resume metadata and compares it with `file_info`. The hashed bytes
+    /// are reported as verification progress on item `id`, if it is registered.
+    async fn verify_local_file(&self, path: &Path, file_info: &XetFileInfo, id: UniqueId) -> Result<bool> {
         let actual_size = std::fs::metadata(path)?.len();
         let Ok(metadata) = self.open_resume_metadata_reader(file_info, path) else {
             return Ok(false);
@@ -489,12 +491,17 @@ impl FileDownloadSession {
             return Ok(false);
         }
 
+        let progress = self.progress.get_item(id);
+        if let Some(progress) = &progress {
+            progress.update_verification_size(actual_size);
+        }
+
         let check_path = path.to_owned();
         let ctx = self.ctx.clone();
         let (actual_hash, hashed_size) = self
             .ctx
             .runtime
-            .spawn_blocking(move || hash_file_with_resume_metadata(ctx, &check_path, metadata))
+            .spawn_blocking(move || hash_file_with_resume_metadata(ctx, &check_path, metadata, progress.as_deref()))
             .await??;
 
         Ok(actual_size == hashed_size && actual_hash == file_info.merkle_hash()?)
@@ -650,6 +657,8 @@ fn range_bounds_to_file_range(range: &impl RangeBounds<u64>, file_size: Option<u
 /// chunker, so the recorded lengths are the only way to recover the chunk sequence the
 /// hash was built from.
 ///
+/// Each hashed chunk is reported on `progress`, when given, as completed verification bytes.
+///
 /// Returns the computed hash together with the number of bytes read to produce it.
 /// Comparing that count against the file's length tells a caller whether the recorded
 /// chunks cover the whole file or only a prefix of it.
@@ -666,6 +675,7 @@ fn hash_file_with_resume_metadata(
     ctx: XetContext,
     file_path: &Path,
     mut metadata: ResumeMetadataReader,
+    progress: Option<&ItemProgressUpdater>,
 ) -> Result<(MerkleHash, u64)> {
     const CHUNKS_BATCH_SIZE: usize = 1024;
 
@@ -699,6 +709,9 @@ fn hash_file_with_resume_metadata(
             }
             chunk_nodes.push((compute_data_hash(chunk), chunk_length as u64));
             bytes_read += chunk_length as u64;
+            if let Some(progress) = progress {
+                progress.report_verification_bytes_completed(chunk_length as u64);
+            }
         }
 
         let batch = MerkleHashSubtree::from_chunks(aggregate.is_none(), &chunk_nodes, metadata.chunks_remaining() == 0);
@@ -839,7 +852,8 @@ mod tests {
         drop(writer);
 
         let metadata = ResumeMetadataReader::open(&metadata_path).unwrap();
-        let err = hash_file_with_resume_metadata(XetContext::default().unwrap(), &file_path, metadata).unwrap_err();
+        let err =
+            hash_file_with_resume_metadata(XetContext::default().unwrap(), &file_path, metadata, None).unwrap_err();
 
         assert!(matches!(err, DataError::ResumeMetadata(ResumeMetadataError::ChunkLengthExceedsFileSize(_))));
     }
@@ -892,11 +906,15 @@ mod tests {
         drop(writer);
 
         let metadata = ResumeMetadataReader::open(&metadata_path).unwrap();
+        let progress = ItemProgressUpdater::new_standalone("test");
+        progress.update_verification_size(total_len as u64);
         let (actual_hash, bytes_read) =
-            hash_file_with_resume_metadata(XetContext::default().unwrap(), &file_path, metadata).unwrap();
+            hash_file_with_resume_metadata(XetContext::default().unwrap(), &file_path, metadata, Some(&progress))
+                .unwrap();
 
         assert_eq!(bytes_read, total_len as u64);
         assert_eq!(actual_hash, expected);
+        assert_eq!(progress.report().total_verification_bytes_completed, total_len as u64);
     }
 
     #[test]
@@ -985,6 +1003,16 @@ mod tests {
                     "resume must schedule only the bytes after the recorded prefix"
                 );
                 assert_eq!(item.bytes_completed, item.total_bytes);
+
+                // Verification hashes the whole file, prefix included, on its own counters.
+                let file_len = original_data.len() as u64;
+                assert_eq!(item.total_verification_bytes, file_len);
+                assert_eq!(item.total_verification_bytes_completed, file_len);
+
+                let report = session.report();
+                assert_eq!(report.total_bytes, item.total_bytes, "verification must not add to the byte totals");
+                assert_eq!(report.total_verification_bytes, file_len);
+                assert_eq!(report.total_verification_bytes_completed, file_len);
             })
             .unwrap();
     }
@@ -1096,6 +1124,12 @@ mod tests {
                     "the abandoned resume attempt must not stay in the group total"
                 );
                 assert_eq!(report.total_bytes_completed, original_data.len() as u64);
+
+                // The failed verification went with the abandoned attempt; the re-downloaded
+                // item was never verified.
+                assert_eq!(item.total_verification_bytes, 0);
+                assert_eq!(report.total_verification_bytes, 0);
+                assert_eq!(report.total_verification_bytes_completed, 0);
 
                 // Transfer bytes are not released: the abandoned attempt really did fetch them,
                 // and telemetry reports this counter as the session's network cost. The payload is
