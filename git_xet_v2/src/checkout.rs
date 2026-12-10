@@ -111,7 +111,7 @@ impl CheckoutPlan {
             .collect();
         if !missing.is_empty() {
             return Err(GitXetError::NotCached(format!(
-                "{} files; run `git hf fetch` first:\n{}",
+                "{} files; run `git xet fetch` first:\n{}",
                 missing.len(),
                 list_paths(&missing)
             )));
@@ -183,7 +183,7 @@ fn indexed_pointers(repo: &git2::Repository, pathspecs: &[Vec<u8>]) -> Result<Ve
     }
     if !invalid.is_empty() {
         return Err(GitXetError::NotSupported(format!(
-            "the index contains pointers git-hf cannot check out:\n{}",
+            "the index contains pointers git-xet cannot check out:\n{}",
             list_paths(&invalid)
         )));
     }
@@ -272,7 +272,7 @@ fn materialize(source: &Path, dest: &Path, expected: Option<&[u8]>) -> Result<Op
     };
     let name = dest.file_name().unwrap().to_string_lossy();
     // Cloning requires a destination that does not exist yet.
-    let temp = Partial(dest.with_file_name(format!(".{name}.git-hf-{}.tmp", UniqueId::new())));
+    let temp = Partial(dest.with_file_name(format!(".{name}.git-xet-{}.tmp", UniqueId::new())));
     let cloned = reflink_copy::reflink_or_copy(source, &temp.0)?.is_none();
     fs::set_permissions(&temp.0, permissions)?;
     if let Some(expected) = expected

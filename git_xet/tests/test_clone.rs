@@ -1,4 +1,4 @@
-//! `git hf clone` against local source repositories, run through the real binary. A local source is
+//! `git xet clone` against local source repositories, run through the real binary. A local source is
 //! not a Hub repository, so pull's download fails before any network access.
 #![cfg(unix)]
 
@@ -13,9 +13,9 @@ use git_extension_common::test_utils::TestRepo;
 use serial_test::serial;
 use xet_runtime::utils::EnvVarGuard;
 
-/// Puts the built `git-hf` first on PATH, where Git finds the filter clone registers.
-fn git_hf_on_path() -> Result<EnvVarGuard> {
-    let binary = Path::new(env!("CARGO_BIN_EXE_git-hf"));
+/// Puts the built `git-xet` first on PATH, where Git finds the filter clone registers.
+fn git_xet_on_path() -> Result<EnvVarGuard> {
+    let binary = Path::new(env!("CARGO_BIN_EXE_git-xet"));
     let path = std::env::join_paths(
         std::iter::once(binary.parent().unwrap().to_owned())
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -32,8 +32,8 @@ fn commit(repo: &TestRepo, files: &[(&str, &str)]) -> Result<()> {
     Ok(())
 }
 
-fn git_hf_clone(cwd: &Path, args: &[&Path]) -> Result<std::process::Output> {
-    Ok(Command::new(env!("CARGO_BIN_EXE_git-hf"))
+fn git_xet_clone(cwd: &Path, args: &[&Path]) -> Result<std::process::Output> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_git-xet"))
         .current_dir(cwd)
         .arg("clone")
         .args(args)
@@ -47,11 +47,11 @@ fn local_config(repo: &Path, key: &str) -> Result<String> {
 }
 
 /// A repository that uses the filter is checked out as pointers with the filter in place, even with no
-/// global installation, then set up for git-hf. Its failed download leaves that checkout for pull.
+/// global installation, then set up for git-xet. Its failed download leaves that checkout for pull.
 #[test]
 #[serial(env_var_write_read)]
 fn clone_sets_up_repositories_that_use_the_filter() -> Result<()> {
-    let _path = git_hf_on_path()?;
+    let _path = git_xet_on_path()?;
     let source = TestRepo::new("main")?;
     let pointer = git_xet_v2::XetPointer::new(git_xet_v2::HexHash::from_hex(&"1".repeat(64)).unwrap(), 5).to_string();
     // The source has no filter configured, so these commit as written.
@@ -66,24 +66,24 @@ fn clone_sets_up_repositories_that_use_the_filter() -> Result<()> {
     let parent = tempfile::tempdir()?;
 
     // Without a destination, Git chooses one; the filter reports it.
-    let output = git_hf_clone(parent.path(), &[source.path()])?;
+    let output = git_xet_clone(parent.path(), &[source.path()])?;
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     let copy = parent.path().join(source.path().file_name().unwrap()).canonicalize()?;
-    assert!(stderr.contains("run `git-hf install --local` and `git-hf pull` in each"), "{stderr}");
+    assert!(stderr.contains("run `git-xet install --local` and `git-xet pull` in each"), "{stderr}");
     assert!(stderr.contains(&format!("\n  {}", copy.display())), "{stderr}");
     assert_eq!(fs::read_to_string(copy.join("large"))?, pointer);
     assert_eq!(fs::read_to_string(copy.join("small"))?, "text\n");
-    assert_eq!(local_config(&copy, "filter.xet.process")?, "git-hf filter-process --smudge-passthrough");
+    assert_eq!(local_config(&copy, "filter.xet.process")?, "git-xet filter-process --smudge-passthrough");
     assert_eq!(local_config(&copy, "filter.xet.required")?, "true");
-    assert!(fs::read_to_string(copy.join(".git/hooks/pre-push"))?.contains("git-hf pre-push"));
+    assert!(fs::read_to_string(copy.join(".git/hooks/pre-push"))?.contains("git-xet pre-push"));
     let (status, _) = run_git_captured_with_input_and_output(&copy, "status", ["--porcelain"])?.wait_with_output()?;
     assert!(status.is_empty(), "{}", String::from_utf8_lossy(&status));
 
     // A clone that checks nothing out never starts the filter and is left as Git made it.
     let unchecked = parent.path().join("unchecked");
     assert!(
-        git_hf_clone(parent.path(), &[Path::new("--no-checkout"), source.path(), &unchecked])?
+        git_xet_clone(parent.path(), &[Path::new("--no-checkout"), source.path(), &unchecked])?
             .status
             .success()
     );
@@ -95,12 +95,12 @@ fn clone_sets_up_repositories_that_use_the_filter() -> Result<()> {
 #[test]
 #[serial(env_var_write_read)]
 fn clone_leaves_other_repositories_as_git_clones() -> Result<()> {
-    let _path = git_hf_on_path()?;
+    let _path = git_xet_on_path()?;
     let source = TestRepo::new("main")?;
     commit(&source, &[("a", "alpha\n")])?;
     let parent = tempfile::tempdir()?;
     let copy = parent.path().join("copy");
-    let output = git_hf_clone(parent.path(), &[source.path(), &copy])?;
+    let output = git_xet_clone(parent.path(), &[source.path(), &copy])?;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(fs::read_to_string(copy.join("a"))?, "alpha\n");
     assert_eq!(local_config(&copy, "filter.xet.process")?, "");
@@ -112,7 +112,7 @@ fn clone_leaves_other_repositories_as_git_clones() -> Result<()> {
 #[test]
 #[serial(env_var_write_read)]
 fn clone_sets_up_submodules_that_use_the_filter() -> Result<()> {
-    let _path = git_hf_on_path()?;
+    let _path = git_xet_on_path()?;
     let source = TestRepo::new("main")?;
     // Git refuses local submodule clones unless allowed.
     run_git_captured(source.path(), "config", ["--global", "protocol.file.allow", "always"])?;
@@ -130,14 +130,14 @@ fn clone_sets_up_submodules_that_use_the_filter() -> Result<()> {
 
     let parent = tempfile::tempdir()?;
     let copy = parent.path().join("copy");
-    let output = git_hf_clone(parent.path(), &[Path::new("--recurse-submodules"), source.path(), &copy])?;
+    let output = git_xet_clone(parent.path(), &[Path::new("--recurse-submodules"), source.path(), &copy])?;
     // The submodule's pointer cannot be downloaded from a local source.
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     let copy_sub = copy.canonicalize()?.join("sub");
     assert!(stderr.contains(&format!("\n  {}", copy_sub.display())), "{stderr}");
     assert_eq!(local_config(&copy, "filter.xet.process")?, "");
-    assert_eq!(local_config(&copy_sub, "filter.xet.process")?, "git-hf filter-process --smudge-passthrough");
+    assert_eq!(local_config(&copy_sub, "filter.xet.process")?, "git-xet filter-process --smudge-passthrough");
     assert_eq!(fs::read_to_string(copy_sub.join("large"))?, pointer);
     assert_eq!(fs::read_to_string(copy.join("a"))?, "alpha\n");
     Ok(())
@@ -149,7 +149,7 @@ fn clone_sets_up_submodules_that_use_the_filter() -> Result<()> {
 #[test]
 #[serial(env_var_write_read)]
 fn clone_ignores_the_callers_repository_environment() -> Result<()> {
-    let _path = git_hf_on_path()?;
+    let _path = git_xet_on_path()?;
     let source = TestRepo::new("main")?;
     let pointer = git_xet_v2::XetPointer::new(git_xet_v2::HexHash::from_hex(&"1".repeat(64)).unwrap(), 5).to_string();
     commit(
@@ -163,14 +163,14 @@ fn clone_ignores_the_callers_repository_environment() -> Result<()> {
     let other = parent.path().join("other");
     run_git_captured(parent.path(), "init", ["other"])?;
     let copy = parent.path().join("copy");
-    let output = Command::new(env!("CARGO_BIN_EXE_git-hf"))
+    let output = Command::new(env!("CARGO_BIN_EXE_git-xet"))
         .current_dir(parent.path())
         .args([OsStr::new("clone"), source.path().as_os_str(), copy.as_os_str()])
         .env("GIT_DIR", other.join(".git"))
         .output()?;
     // The pointer cannot be downloaded from a local source, so only the set-up up to pull succeeds.
     assert!(!output.status.success());
-    assert_eq!(local_config(&copy, "filter.xet.process")?, "git-hf filter-process --smudge-passthrough");
+    assert_eq!(local_config(&copy, "filter.xet.process")?, "git-xet filter-process --smudge-passthrough");
     assert!(copy.join(".git/hooks/pre-push").exists());
     assert_eq!(fs::read_to_string(copy.join("large"))?, pointer);
     assert_eq!(local_config(&other, "filter.xet.process")?, "");

@@ -1,7 +1,7 @@
 //! Installs and removes the repository's pre-push hook.
 //!
 //! The hook directory is resolved by Git, so `core.hooksPath` and linked worktrees are honored. A
-//! pre-existing hook that git-hf did not write is left in place, as git-lfs does: renaming it would
+//! pre-existing hook that git-xet did not write is left in place, as git-lfs does: renaming it would
 //! break hook managers that dispatch on the hook's name or directory, such as husky. Its owner adds
 //! [`HOOK_COMMAND`] to it instead. On Windows, a `pre-push.exe` counts as such a hook, since Git runs
 //! it only while `pre-push` is absent.
@@ -14,28 +14,28 @@ use std::path::{Path, PathBuf};
 
 use git_extension_common::process_wrapping::run_git_captured_with_input_and_output;
 
-use crate::constants::GIT_HF_PROGRAM;
+use crate::constants::GIT_XET_PROGRAM;
 use crate::{GitXetError, Result};
 
 const HOOK: &str = "pre-push";
-/// Identifies a hook written by git-hf, independent of the rest of its contents.
-const HOOK_MARKER: &str = "# git-hf pre-push hook";
-/// The line a hook git-hf did not write needs, before anything else reads its standard input, to upload staged data.
-pub(crate) const HOOK_COMMAND: &str = "git-hf pre-push \"$@\" || exit 1";
+/// Identifies a hook written by git-xet, independent of the rest of its contents.
+const HOOK_MARKER: &str = "# git-xet pre-push hook";
+/// The line a hook git-xet did not write needs, before anything else reads its standard input, to upload staged data.
+pub(crate) const HOOK_COMMAND: &str = "git-xet pre-push \"$@\" || exit 1";
 // Explicit `\n` escapes: a multi-line literal would take CRLF endings from a CRLF checkout of this
 // source, and `#!/bin/sh\r` names no interpreter.
 const HOOK_SCRIPT: &str = concat!(
     "#!/bin/sh\n",
-    "# git-hf pre-push hook: uploads staged Xet data. Remove with `git hf uninstall --local`.\n",
-    "exec git-hf pre-push \"$@\"\n",
+    "# git-xet pre-push hook: uploads staged Xet data. Remove with `git xet uninstall --local`.\n",
+    "exec git-xet pre-push \"$@\"\n",
 );
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum InstallOutcome {
-    /// The git-hf hook is installed, or an existing hook already calls git-hf.
+    /// The git-xet hook is installed, or an existing hook already calls git-xet.
     AlreadyInstalled,
     Installed,
-    /// A hook git-hf did not write exists at this path and was left unchanged.
+    /// A hook git-xet did not write exists at this path and was left unchanged.
     ForeignHook(PathBuf),
 }
 
@@ -45,17 +45,17 @@ impl InstallOutcome {
         let InstallOutcome::ForeignHook(path) = self else {
             return None;
         };
-        let notice = format!("{} was not written by {GIT_HF_PROGRAM} and was left unchanged.", path.display());
+        let notice = format!("{} was not written by {GIT_XET_PROGRAM} and was left unchanged.", path.display());
         // Git runs a `pre-push.exe` directly, so it has no script line to add.
         if cfg!(windows) && path.extension().is_some_and(|ext| ext == "exe") {
             return Some(format!(
-                "{notice} To upload staged files when you push, make it run `{GIT_HF_PROGRAM} pre-push` with the \
+                "{notice} To upload staged files when you push, make it run `{GIT_XET_PROGRAM} pre-push` with the \
                  hook's arguments and standard input."
             ));
         }
         Some(format!(
             "{notice} To upload staged files when you push, add `{HOOK_COMMAND}` to it right after the `#!` line, \
-             before any other command. If the rest of the hook also reads standard input, see the git-hf README."
+             before any other command. If the rest of the hook also reads standard input, see the git-xet README."
         ))
     }
 }
@@ -83,21 +83,21 @@ fn is_owned(content: &[u8]) -> bool {
         .any(|line| line.starts_with(HOOK_MARKER.as_bytes()))
 }
 
-/// Whether a line that is not a shell comment calls git-hf's pre-push. A commented-out call or a
+/// Whether a line that is not a shell comment calls git-xet's pre-push. A commented-out call or a
 /// note mentioning it runs nothing, so it does not count. The call may follow other commands on its
 /// line, such as `printf '%s\n' "$input" |`.
-fn calls_git_hf(content: &[u8]) -> bool {
+fn calls_git_xet(content: &[u8]) -> bool {
     content
         .split(|&b| b == b'\n')
         .filter(|line| !line.trim_ascii_start().starts_with(b"#"))
         .any(|line| {
-            [&b"git-hf pre-push"[..], b"git hf pre-push"]
+            [&b"git-xet pre-push"[..], b"git xet pre-push"]
                 .iter()
                 .any(|command| line.windows(command.len()).any(|w| w == *command))
         })
 }
 
-/// Ensures pushes from the repository containing `wd` run git-hf: installs the git-hf hook unless
+/// Ensures pushes from the repository containing `wd` run git-xet: installs the git-xet hook unless
 /// another hook exists, which is left unchanged.
 pub(crate) fn ensure_installed(wd: &Path) -> Result<InstallOutcome> {
     let dir = hooks_dir(wd)?;
@@ -131,14 +131,14 @@ pub(crate) fn ensure_installed(wd: &Path) -> Result<InstallOutcome> {
 }
 
 fn classify(hook: &Path, content: &[u8]) -> InstallOutcome {
-    if is_owned(content) || calls_git_hf(content) {
+    if is_owned(content) || calls_git_xet(content) {
         InstallOutcome::AlreadyInstalled
     } else {
         InstallOutcome::ForeignHook(hook.to_owned())
     }
 }
 
-/// Removes the git-hf hook. A hook git-hf did not write is kept.
+/// Removes the git-xet hook. A hook git-xet did not write is kept.
 pub(crate) fn uninstall(wd: &Path) -> Result<()> {
     let hook = hooks_dir(wd)?.join(HOOK);
     if read_hook(&hook)?.is_some_and(|content| is_owned(&content)) {
@@ -213,17 +213,17 @@ mod tests {
         uninstall(repo.path())?;
         assert_eq!(fs::read_to_string(dir.join(HOOK))?, foreign);
 
-        // A hook that already calls git-hf needs nothing more.
+        // A hook that already calls git-xet needs nothing more.
         for command in [
-            "git-hf pre-push \"$@\"",
-            "git hf pre-push \"$1\" \"$2\"",
-            "printf '%s\\n' \"$input\" | git-hf pre-push \"$@\" || exit 1",
+            "git-xet pre-push \"$@\"",
+            "git xet pre-push \"$1\" \"$2\"",
+            "printf '%s\\n' \"$input\" | git-xet pre-push \"$@\" || exit 1",
         ] {
             fs::write(dir.join(HOOK), format!("#!/bin/sh\nnpm test\n{command}\n"))?;
             assert_eq!(ensure_installed(repo.path())?, InstallOutcome::AlreadyInstalled);
         }
         // A commented-out call or a note mentioning the command runs nothing.
-        for comment in ["# git-hf pre-push \"$@\"", "  # add: git hf pre-push \"$@\""] {
+        for comment in ["# git-xet pre-push \"$@\"", "  # add: git xet pre-push \"$@\""] {
             let hook = format!("#!/bin/sh\nnpm test\n{comment}\n");
             fs::write(dir.join(HOOK), &hook)?;
             assert_eq!(ensure_installed(repo.path())?, InstallOutcome::ForeignHook(dir.join(HOOK)));

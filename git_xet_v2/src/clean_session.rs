@@ -20,7 +20,7 @@ use xet_data::processing::{FileUploadSession, UploadShardCachePolicy};
 use xet_runtime::core::XetContext;
 
 use crate::auth::resolve_credential;
-use crate::constants::GIT_HF_PROGRAM;
+use crate::constants::GIT_XET_PROGRAM;
 use crate::hook::ensure_installed;
 use crate::staging::{StagedDedupSource, StagingClient, lock_shared, staging_dir};
 use crate::utils::path_from_bytes;
@@ -104,12 +104,12 @@ impl CleanSession {
             match ensure_installed(&worktree) {
                 Ok(outcome) => {
                     if let Some(notice) = outcome.foreign_hook_notice() {
-                        eprintln!("{GIT_HF_PROGRAM}: {notice}");
+                        eprintln!("{GIT_XET_PROGRAM}: {notice}");
                     }
                 },
                 Err(error) => {
                     eprintln!(
-                        "{GIT_HF_PROGRAM}: could not install the pre-push hook; staged files will not upload: {error}"
+                        "{GIT_XET_PROGRAM}: could not install the pre-push hook; staged files will not upload: {error}"
                     )
                 },
             }
@@ -117,7 +117,7 @@ impl CleanSession {
             let staging_lock = lock_shared(&staging)?;
             if staging_lock.is_none() {
                 eprintln!(
-                    "{GIT_HF_PROGRAM}: {} does not support file locks; continuing without one, so pushes will \
+                    "{GIT_XET_PROGRAM}: {} does not support file locks; continuing without one, so pushes will \
                      leave uploaded data staged. To free space, delete that directory once every commit is \
                      pushed, no worktree has staged changes, and no `git add` is running.",
                     staging.display()

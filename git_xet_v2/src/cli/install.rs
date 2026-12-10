@@ -1,13 +1,13 @@
 use git_extension_common::process_wrapping::run_git_captured;
 
-use crate::constants::GIT_HF_PROGRAM;
+use crate::constants::GIT_XET_PROGRAM;
 use crate::hook::ensure_installed;
 use crate::utils::git_get_all_config_values;
 use crate::{GitXetError, Result};
 
 pub(super) const PROCESS_KEY: &str = "filter.xet.process";
 pub(super) const REQUIRED_KEY: &str = "filter.xet.required";
-pub(super) const PROCESS: &str = "git-hf filter-process --smudge-passthrough";
+pub(super) const PROCESS: &str = "git-xet filter-process --smudge-passthrough";
 
 #[derive(Default)]
 pub(super) enum ConfigLocation {
@@ -28,18 +28,19 @@ impl ConfigLocation {
     }
 }
 
-// Install git-hf in the system Git config.
-pub(super) fn system() -> Result<()> {
+/// Registers the required `xet` filter in the system Git config.
+pub fn system() -> Result<()> {
     install_impl(ConfigLocation::System)
 }
 
-// Install git-hf in the global Git config.
-pub(super) fn global() -> Result<()> {
+/// Registers the required `xet` filter in the global Git config.
+pub fn global() -> Result<()> {
     install_impl(ConfigLocation::Global)
 }
 
-// Install git-hf in the Git config of the repository Git selects for the current directory.
-pub(super) fn local() -> Result<()> {
+/// Registers the required `xet` filter in the Git config of the repository Git selects for the current directory. Also
+/// installs the repository's pre-push hook.
+pub fn local() -> Result<()> {
     install_impl(ConfigLocation::Local)
 }
 
@@ -52,7 +53,7 @@ fn install_impl(location: ConfigLocation) -> Result<()> {
     let process = git_get_all_config_values(&wd, loc_profile, PROCESS_KEY)?;
     if process.iter().any(|value| value != PROCESS.as_bytes()) {
         return Err(GitXetError::InvalidGitConfig(format!(
-            "{PROCESS_KEY} conflicts with git-hf in {loc_profile} config; preserve or remove that setting before installing"
+            "{PROCESS_KEY} conflicts with git-xet in {loc_profile} config; preserve or remove that setting before installing"
         )));
     }
 
@@ -66,7 +67,7 @@ fn install_impl(location: ConfigLocation) -> Result<()> {
     if matches!(location, ConfigLocation::Local)
         && let Some(notice) = ensure_installed(&wd)?.foreign_hook_notice()
     {
-        println!("{GIT_HF_PROGRAM}: {notice}");
+        println!("{GIT_XET_PROGRAM}: {notice}");
     }
 
     Ok(())
@@ -74,7 +75,6 @@ fn install_impl(location: ConfigLocation) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
     use std::fs;
 
     use anyhow::Result;
@@ -84,9 +84,8 @@ mod tests {
     use serial_test::serial;
     use xet_runtime::utils::{CwdGuard, EnvVarGuard};
 
-    use super::{PROCESS, PROCESS_KEY, REQUIRED_KEY, global, local};
+    use super::{PROCESS, PROCESS_KEY, REQUIRED_KEY, global, local, system};
     use crate::GitXetError;
-    use crate::cli::GitHfApp;
     use crate::utils::git_get_all_config_values;
 
     #[test]
@@ -94,8 +93,7 @@ mod tests {
     fn test_install_system() -> Result<()> {
         let home = TempHome::new()?;
         let _system = EnvVarGuard::set("GIT_CONFIG_SYSTEM", home.path().join("system.gitconfig"));
-        let app = GitHfApp::try_parse_args_from(["git-hf", "install", "--system"].map(OsString::from))?;
-        app.run()?;
+        system()?;
         assert_eq!(git_get_all_config_values(home.path(), "--system", PROCESS_KEY)?, vec![PROCESS.as_bytes().to_vec()]);
         assert_eq!(git_get_all_config_values(home.path(), "--system", REQUIRED_KEY)?, vec![b"true".to_vec()]);
         Ok(())
@@ -106,8 +104,7 @@ mod tests {
     fn test_install_local() -> Result<()> {
         let test_repo = TestRepo::new("main")?;
         let _cwd = CwdGuard::set(test_repo.path())?;
-        let args = ["git-hf", "install", "--local"].map(OsString::from);
-        GitHfApp::try_parse_args_from(args)?.run()?;
+        local()?;
         let repo = GitRepo::open(test_repo.path())?;
         assert_eq!(repo.config()?.get_string(PROCESS_KEY)?, PROCESS);
         assert!(repo.config()?.get_bool(REQUIRED_KEY)?);

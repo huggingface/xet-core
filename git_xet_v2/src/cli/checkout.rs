@@ -3,7 +3,7 @@ use std::path::{Component, Path, PathBuf};
 use git_extension_common::GitRepo;
 
 use crate::checkout::{CheckoutSummary, checkout};
-use crate::constants::GIT_HF_PROGRAM;
+use crate::constants::GIT_XET_PROGRAM;
 use crate::file_cache::FileCache;
 use crate::{GitXetError, Result};
 
@@ -30,7 +30,7 @@ pub(super) fn report(summary: &CheckoutSummary) {
         0 => String::new(),
         n => format!("; {n} copied because the filesystem cannot clone them"),
     };
-    eprintln!("{GIT_HF_PROGRAM}: checked out {} Xet files ({} bytes){copied}", summary.files, summary.bytes);
+    eprintln!("{GIT_XET_PROGRAM}: checked out {} Xet files ({} bytes){copied}", summary.files, summary.bytes);
 }
 
 /// `path` relative to the worktree root, as Git spells paths. Like Git, resolves `.` and `..`

@@ -1717,6 +1717,7 @@ dependencies = [
  "git-url-parse",
  "git2",
  "git_extension_common",
+ "git_xet_v2",
  "hf-xet",
  "http",
  "rust-netrc",
@@ -1727,6 +1728,7 @@ dependencies = [
  "thiserror 2.0.18",
  "tokio",
  "xet-client",
+ "xet-core-structures",
  "xet-data",
  "xet-runtime",
 ]

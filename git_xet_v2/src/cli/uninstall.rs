@@ -4,24 +4,25 @@ use super::install::{ConfigLocation, PROCESS_KEY, REQUIRED_KEY};
 use crate::Result;
 use crate::utils::{git_get_all_config_values, is_inside_repository};
 
-// Remove git-hf registration from the system Git config.
-pub(super) fn system() -> Result<()> {
+/// Removes the `xet` filter from the system Git config.
+pub fn system() -> Result<()> {
     uninstall_impl(ConfigLocation::System)
 }
 
-// Remove git-hf registration from the global Git config.
-pub(super) fn global() -> Result<()> {
+/// Removes the `xet` filter from the global Git config.
+pub fn global() -> Result<()> {
     uninstall_impl(ConfigLocation::Global)
 }
 
-// Remove git-hf registration from the Git config of the repository Git selects for the current directory.
-pub(super) fn local() -> Result<()> {
+/// Removes the `xet` filter from the Git config of the repository Git selects for the current directory. Also
+/// removes the pre-push hook git-xet wrote.
+pub fn local() -> Result<()> {
     uninstall_impl(ConfigLocation::Local)
 }
 
-// Remove git-hf registration from all Git config locations. Every scope is attempted even if an earlier one fails,
-// and the first error is returned. The local scope is skipped outside a repository.
-pub(super) fn all() -> Result<()> {
+/// Removes the `xet` filter from all Git config locations. Every scope is attempted even if an earlier one fails,
+/// and the first error is returned. The local scope is skipped outside a repository.
+pub fn all() -> Result<()> {
     let system = system();
     let global = global();
     let local = if is_inside_repository(&std::env::current_dir()?)? {
@@ -32,7 +33,7 @@ pub(super) fn all() -> Result<()> {
     system.and(global).and(local)
 }
 
-// Remove the entire filter.xet section when git-hf is registered in this scope. Git locks the config file before
+// Remove the entire filter.xet section when git-xet is registered in this scope. Git locks the config file before
 // looking for the section, so removing from a file the user can't write (such as /etc/gitconfig for non-root
 // users) fails even when there is nothing to remove. Reading takes no lock, so check for a registration first.
 fn uninstall_impl(location: ConfigLocation) -> Result<()> {

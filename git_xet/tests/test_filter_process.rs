@@ -14,7 +14,7 @@ use xet_core_structures::xorb_object::XorbObject;
 #[serial(env_var_write_read)]
 fn git_add_checkout_and_staged_reconstruction() -> Result<()> {
     let repo = TestRepo::new("main")?;
-    let binary = env!("CARGO_BIN_EXE_git-hf").replace('\'', "'\\''");
+    let binary = env!("CARGO_BIN_EXE_git-xet").replace('\'', "'\\''");
     repo.set_config("filter.xet.process", &format!("'{binary}' filter-process --smudge-passthrough"))?;
     repo.set_config("filter.xet.required", "true")?;
     fs::write(repo.path().join(".gitattributes"), "* filter=xet -text\n.gitattributes filter=\n")?;
@@ -97,7 +97,7 @@ fn finalize_failure_is_reported_and_recoverable_per_worktree() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let repo = TestRepo::new("main")?;
-    let binary = env!("CARGO_BIN_EXE_git-hf").replace('\'', "'\\''");
+    let binary = env!("CARGO_BIN_EXE_git-xet").replace('\'', "'\\''");
     repo.set_config("filter.xet.process", &format!("'{binary}' filter-process --smudge-passthrough"))?;
     repo.set_config("filter.xet.required", "true")?;
     fs::write(repo.path().join(".gitattributes"), "* filter=xet -text\n.gitattributes filter=\n")?;
@@ -149,20 +149,20 @@ fn finalize_failure_is_reported_and_recoverable_per_worktree() -> Result<()> {
     Ok(())
 }
 
-/// An existing hook is left in place, and a real `git push` reaches git-hf once that hook calls it
+/// An existing hook is left in place, and a real `git push` reaches git-xet once that hook calls it
 /// with Git's arguments and stdin: pushes without staged data succeed against any remote, and a push
 /// that references staged data is blocked when the destination is not a Hub repository. Uninstalling
 /// keeps the hook.
 #[cfg(unix)]
 #[test]
 #[serial(env_var_write_read)]
-fn git_push_runs_git_hf_from_an_existing_hook() -> Result<()> {
+fn git_push_runs_git_xet_from_an_existing_hook() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     use xet_runtime::utils::EnvVarGuard;
 
-    // The hook refers to `git-hf` on PATH, as a user installation would.
-    let binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_git-hf"));
+    // The hook refers to `git-xet` on PATH, as a user installation would.
+    let binary = std::path::PathBuf::from(env!("CARGO_BIN_EXE_git-xet"));
     let path = std::env::join_paths(
         std::iter::once(binary.parent().unwrap().to_owned())
             .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
@@ -172,12 +172,12 @@ fn git_push_runs_git_hf_from_an_existing_hook() -> Result<()> {
     let repo = TestRepo::new("main")?;
     let hooks = repo.path().join(".git/hooks");
     fs::create_dir_all(&hooks)?;
-    let hook = "#!/bin/sh\ntee \"$(git rev-parse --git-dir)/hook-input\" | git-hf pre-push \"$@\"\n";
+    let hook = "#!/bin/sh\ntee \"$(git rev-parse --git-dir)/hook-input\" | git-xet pre-push \"$@\"\n";
     fs::write(hooks.join("pre-push"), hook)?;
     fs::set_permissions(hooks.join("pre-push"), fs::Permissions::from_mode(0o755))?;
     let (out, _) =
-        run_git_captured_with_input_and_output(repo.path(), "hf", ["install", "--local"])?.wait_with_output()?;
-    // The hook already calls git-hf, so there is nothing to report.
+        run_git_captured_with_input_and_output(repo.path(), "xet", ["install", "--local"])?.wait_with_output()?;
+    // The hook already calls git-xet, so there is nothing to report.
     let out = String::from_utf8(out)?;
     assert!(!out.contains("left unchanged"), "{out}");
     assert_eq!(fs::read_to_string(hooks.join("pre-push"))?, hook);
@@ -209,7 +209,7 @@ fn git_push_runs_git_hf_from_an_existing_hook() -> Result<()> {
         run_git_captured_with_input_and_output(repo.path(), "rev-parse", ["HEAD~1"])?.wait_with_output()?;
     assert_eq!(remote_main, local_parent);
 
-    run_git_captured(repo.path(), "hf", ["uninstall", "--local"])?;
+    run_git_captured(repo.path(), "xet", ["uninstall", "--local"])?;
     assert_eq!(fs::read_to_string(hooks.join("pre-push"))?, hook);
     Ok(())
 }

@@ -8,7 +8,7 @@ use xet_runtime::core::XetContext;
 use xet_runtime::utils::UniqueId;
 
 use crate::auth::resolve_credential;
-use crate::constants::GIT_HF_PROGRAM;
+use crate::constants::GIT_XET_PROGRAM;
 use crate::push::{parse_updates, plan_push, release_uploaded, token_reference, upload};
 use crate::staging::staging_dir;
 use crate::{GitXetError, Result, cas_token};
@@ -71,14 +71,14 @@ pub(super) fn run(_remote: &str, location: &OsStr) -> Result<()> {
         Ok::<_, GitXetError>((summary, plan, staging))
     })??;
     eprintln!(
-        "{GIT_HF_PROGRAM}: uploaded {} xorbs ({} bytes) and registered {} files",
+        "{GIT_XET_PROGRAM}: uploaded {} xorbs ({} bytes) and registered {} files",
         summary.xorbs, summary.xorb_bytes, summary.files
     );
     // The upload succeeded, so the push proceeds even if staging keeps the uploaded data.
     match release_uploaded(&staging, &plan) {
         Ok(true) => {},
-        Ok(false) => eprintln!("{GIT_HF_PROGRAM}: a `git add` is running, so the uploaded data stays staged"),
-        Err(error) => eprintln!("{GIT_HF_PROGRAM}: could not remove the uploaded data from staging: {error}"),
+        Ok(false) => eprintln!("{GIT_XET_PROGRAM}: a `git add` is running, so the uploaded data stays staged"),
+        Err(error) => eprintln!("{GIT_XET_PROGRAM}: could not remove the uploaded data from staging: {error}"),
     }
     Ok(())
 }
