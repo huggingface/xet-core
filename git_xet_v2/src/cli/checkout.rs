@@ -5,7 +5,7 @@ use git_extension_common::GitRepo;
 use crate::checkout::{CheckoutSummary, checkout};
 use crate::constants::GIT_HF_PROGRAM;
 use crate::file_cache::FileCache;
-use crate::{GitHfError, Result};
+use crate::{GitXetError, Result};
 
 /// Reconstructs the files of indexed pointers under `paths` (all when empty) from local Xet data,
 /// without network access.
@@ -14,7 +14,7 @@ pub(super) fn run(paths: &[PathBuf], force: bool) -> Result<()> {
     let repo = GitRepo::open(&wd)?;
     let workdir = repo
         .worktree_dir()?
-        .ok_or_else(|| GitHfError::NotSupported("checkout requires a worktree".into()))?;
+        .ok_or_else(|| GitXetError::NotSupported("checkout requires a worktree".into()))?;
     let pathspecs = paths
         .iter()
         .map(|path| repo_relative(&workdir, &wd.join(path)))
@@ -49,7 +49,7 @@ fn repo_relative(workdir: &Path, path: &Path) -> Result<Vec<u8>> {
             component => resolved.push(component),
         }
     }
-    let outside = || GitHfError::NotSupported(format!("{} is outside the worktree", resolved.display()));
+    let outside = || GitXetError::NotSupported(format!("{} is outside the worktree", resolved.display()));
     let relative = match resolved.strip_prefix(workdir) {
         Ok(relative) => relative.to_path_buf(),
         Err(_) => {
@@ -81,7 +81,7 @@ fn repo_relative(workdir: &Path, path: &Path) -> Result<Vec<u8>> {
         spec.extend_from_slice(
             component
                 .to_str()
-                .ok_or_else(|| GitHfError::Internal("Non-UTF-8 path".into()))?
+                .ok_or_else(|| GitXetError::Internal("Non-UTF-8 path".into()))?
                 .as_bytes(),
         );
     }

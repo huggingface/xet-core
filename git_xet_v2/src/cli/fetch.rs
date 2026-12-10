@@ -8,7 +8,7 @@ use crate::auth::resolve_credential;
 use crate::constants::GIT_HF_PROGRAM;
 use crate::fetch::{FetchSummary, fetch_files, pointers_at};
 use crate::file_cache::FileCache;
-use crate::{GitHfError, Result, XetPointer, cas_token};
+use crate::{GitXetError, Result, XetPointer, cas_token};
 
 /// Downloads the Xet files referenced by `revision` that are not yet cached. Contacts the Hub only
 /// when some file is missing.
@@ -62,8 +62,8 @@ pub(super) fn download(
         let cas = cas_token::connect(&ctx, &url, None, Operation::Download, credential.helper(), &session_id)
             .await
             .map_err(|error| match credential.describe_failure(&error, &url, Operation::Download) {
-                Some(message) => GitHfError::Auth(message),
-                None => GitHfError::Client(error),
+                Some(message) => GitXetError::Auth(message),
+                None => GitXetError::Client(error),
             })?;
         let session = FileDownloadSession::from_client(&ctx, cas.client, None);
         fetch_files(&ctx, session, &cache, missing).await

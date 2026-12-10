@@ -13,21 +13,21 @@ configuration location rules.
 Installation sets:
 
 ```gitconfig
-[filter "hf"]
+[filter "xet"]
     process = git-hf filter-process --smudge-passthrough
     required = true
 ```
 
-Installation rejects conflicting `filter.hf.process` values before changing either
-setting. When the process is absent or matches, it sets `filter.hf.required=true`,
+Installation rejects conflicting `filter.xet.process` values before changing either
+setting. When the process is absent or matches, it sets `filter.xet.required=true`,
 replacing any existing values. Repeated installation leaves the same settings. Other scopes and included files are
 left untouched; Git's usual configuration precedence still applies.
 
-`git hf uninstall` removes the entire `filter.hf` section from global config,
+`git hf uninstall` removes the entire `filter.xet` section from global config,
 including modified values. Use `--system` or `--local` to select another scope,
 or `--all` to attempt removal from system, global, and current repository config.
 `--local` uses the repository Git selects for the current directory, as
-`git config --local` does. A scope without `filter.hf.process` or `filter.hf.required`
+`git config --local` does. A scope without `filter.xet.process` or `filter.xet.required`
 is skipped without being written, so `--all` works for non-root users whose system config
 isn't writable; `--all` also skips the local scope outside a repository. Other failures,
 such as a locked or unwritable config file that has a registration, are reported. `--all` still attempts every scope and returns the first error.
@@ -113,9 +113,9 @@ Run `git-hf --help`, or put the binary on PATH and use `git hf --help`.
 | --- | --- |
 | `add <paths...>` | Stage whole files concurrently using automatic Xet selection, leaving worktree contents unchanged. |
 | `track` | Explain automatic file selection; no manual tracking is needed. |
-| `install [--local \| --global \| --system]` | Register the required `hf` filter; default scope is global. `--local` also installs the pre-push hook. |
-| `uninstall [--local \| --global \| --system \| --all]` | Remove the hf filter section; default scope is global. `--local` also removes the pre-push hook. |
-| `clone <git-clone-args...>` | Run `git clone`; for a repository that uses the `hf` filter, also register the filter and pre-push hook locally and download and reconstruct its Xet files as `pull` does. |
+| `install [--local \| --global \| --system]` | Register the required `xet` filter; default scope is global. `--local` also installs the pre-push hook. |
+| `uninstall [--local \| --global \| --system \| --all]` | Remove the xet filter section; default scope is global. `--local` also removes the pre-push hook. |
+| `clone <git-clone-args...>` | Run `git clone`; for a repository that uses the `xet` filter, also register the filter and pre-push hook locally and download and reconstruct its Xet files as `pull` does. |
 | `fetch [remote] [revision]` | Download the Xet files of a local revision (default HEAD) into the repository's cache, skipping files already cached; do not fetch Git refs or change the worktree. |
 | `checkout [--force] [paths...]` | Reconstruct the files of indexed Xet pointers from local Xet data, without network access; `--force` also replaces modified files. |
 | `pull [remote] [--force]` | Download the Xet files the current checkout is missing (contacting the Hub only if some are), then reconstruct them as `checkout` does; `--force` also replaces modified files. Does not run `git pull` or change Git refs. |
@@ -127,7 +127,7 @@ Use `--` before paths beginning with `-`. Paths and clone locations retain nativ
 OS strings; they are not interpolated into shell commands.
 
 Clone runs `git clone` with its arguments unchanged, including non-UTF-8 paths,
-and with the `hf` filter registered for that command only, so the checkout writes
+and with the `xet` filter registered for that command only, so the checkout writes
 pointer files unchanged even without a global installation. Git starts the filter
 only for a repository whose attributes use it, and the filter reports that
 worktree's location; this includes submodules checked out with
@@ -179,9 +179,9 @@ represents logical file size; file selection uses the actual input size.
 ## Development
 
 ```sh
-cargo run -p git_hf -- --help
-cargo test -p git_hf
-cargo +nightly fmt -p git_hf -- --check
+cargo run -p git_xet_v2 -- --help
+cargo test -p git_xet_v2
+cargo +nightly fmt -p git_xet_v2 -- --check
 ```
 
 Unit tests cover pointer boundaries, malformed inputs, and canonical serialization.

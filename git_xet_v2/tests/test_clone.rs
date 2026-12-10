@@ -53,12 +53,12 @@ fn local_config(repo: &Path, key: &str) -> Result<String> {
 fn clone_sets_up_repositories_that_use_the_filter() -> Result<()> {
     let _path = git_hf_on_path()?;
     let source = TestRepo::new("main")?;
-    let pointer = git_hf::XetPointer::new(git_hf::HexHash::from_hex(&"1".repeat(64)).unwrap(), 5).to_string();
+    let pointer = git_xet_v2::XetPointer::new(git_xet_v2::HexHash::from_hex(&"1".repeat(64)).unwrap(), 5).to_string();
     // The source has no filter configured, so these commit as written.
     commit(
         &source,
         &[
-            (".gitattributes", "* filter=hf -text\n.gitattributes filter=\n"),
+            (".gitattributes", "* filter=xet -text\n.gitattributes filter=\n"),
             ("small", "text\n"),
             ("large", &pointer),
         ],
@@ -74,8 +74,8 @@ fn clone_sets_up_repositories_that_use_the_filter() -> Result<()> {
     assert!(stderr.contains(&format!("\n  {}", copy.display())), "{stderr}");
     assert_eq!(fs::read_to_string(copy.join("large"))?, pointer);
     assert_eq!(fs::read_to_string(copy.join("small"))?, "text\n");
-    assert_eq!(local_config(&copy, "filter.hf.process")?, "git-hf filter-process --smudge-passthrough");
-    assert_eq!(local_config(&copy, "filter.hf.required")?, "true");
+    assert_eq!(local_config(&copy, "filter.xet.process")?, "git-hf filter-process --smudge-passthrough");
+    assert_eq!(local_config(&copy, "filter.xet.required")?, "true");
     assert!(fs::read_to_string(copy.join(".git/hooks/pre-push"))?.contains("git-hf pre-push"));
     let (status, _) = run_git_captured_with_input_and_output(&copy, "status", ["--porcelain"])?.wait_with_output()?;
     assert!(status.is_empty(), "{}", String::from_utf8_lossy(&status));
@@ -87,7 +87,7 @@ fn clone_sets_up_repositories_that_use_the_filter() -> Result<()> {
             .status
             .success()
     );
-    assert_eq!(local_config(&unchecked, "filter.hf.process")?, "");
+    assert_eq!(local_config(&unchecked, "filter.xet.process")?, "");
     Ok(())
 }
 
@@ -103,7 +103,7 @@ fn clone_leaves_other_repositories_as_git_clones() -> Result<()> {
     let output = git_hf_clone(parent.path(), &[source.path(), &copy])?;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert_eq!(fs::read_to_string(copy.join("a"))?, "alpha\n");
-    assert_eq!(local_config(&copy, "filter.hf.process")?, "");
+    assert_eq!(local_config(&copy, "filter.xet.process")?, "");
     assert!(!copy.join(".git/hooks/pre-push").exists());
     Ok(())
 }
@@ -119,8 +119,8 @@ fn clone_sets_up_submodules_that_use_the_filter() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let sub = dir.path().join("sub");
     run_git_captured(dir.path(), "init", ["-b", "main", "sub"])?;
-    let pointer = git_hf::XetPointer::new(git_hf::HexHash::from_hex(&"1".repeat(64)).unwrap(), 5).to_string();
-    fs::write(sub.join(".gitattributes"), "* filter=hf -text\n.gitattributes filter=\n")?;
+    let pointer = git_xet_v2::XetPointer::new(git_xet_v2::HexHash::from_hex(&"1".repeat(64)).unwrap(), 5).to_string();
+    fs::write(sub.join(".gitattributes"), "* filter=xet -text\n.gitattributes filter=\n")?;
     fs::write(sub.join("large"), &pointer)?;
     run_git_captured(&sub, "add", ["-A"])?;
     run_git_captured(&sub, "commit", ["-m", "pointer"])?;
@@ -136,8 +136,8 @@ fn clone_sets_up_submodules_that_use_the_filter() -> Result<()> {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let copy_sub = copy.canonicalize()?.join("sub");
     assert!(stderr.contains(&format!("\n  {}", copy_sub.display())), "{stderr}");
-    assert_eq!(local_config(&copy, "filter.hf.process")?, "");
-    assert_eq!(local_config(&copy_sub, "filter.hf.process")?, "git-hf filter-process --smudge-passthrough");
+    assert_eq!(local_config(&copy, "filter.xet.process")?, "");
+    assert_eq!(local_config(&copy_sub, "filter.xet.process")?, "git-hf filter-process --smudge-passthrough");
     assert_eq!(fs::read_to_string(copy_sub.join("large"))?, pointer);
     assert_eq!(fs::read_to_string(copy.join("a"))?, "alpha\n");
     Ok(())
@@ -151,11 +151,11 @@ fn clone_sets_up_submodules_that_use_the_filter() -> Result<()> {
 fn clone_ignores_the_callers_repository_environment() -> Result<()> {
     let _path = git_hf_on_path()?;
     let source = TestRepo::new("main")?;
-    let pointer = git_hf::XetPointer::new(git_hf::HexHash::from_hex(&"1".repeat(64)).unwrap(), 5).to_string();
+    let pointer = git_xet_v2::XetPointer::new(git_xet_v2::HexHash::from_hex(&"1".repeat(64)).unwrap(), 5).to_string();
     commit(
         &source,
         &[
-            (".gitattributes", "* filter=hf -text\n.gitattributes filter=\n"),
+            (".gitattributes", "* filter=xet -text\n.gitattributes filter=\n"),
             ("large", &pointer),
         ],
     )?;
@@ -170,10 +170,10 @@ fn clone_ignores_the_callers_repository_environment() -> Result<()> {
         .output()?;
     // The pointer cannot be downloaded from a local source, so only the set-up up to pull succeeds.
     assert!(!output.status.success());
-    assert_eq!(local_config(&copy, "filter.hf.process")?, "git-hf filter-process --smudge-passthrough");
+    assert_eq!(local_config(&copy, "filter.xet.process")?, "git-hf filter-process --smudge-passthrough");
     assert!(copy.join(".git/hooks/pre-push").exists());
     assert_eq!(fs::read_to_string(copy.join("large"))?, pointer);
-    assert_eq!(local_config(&other, "filter.hf.process")?, "");
+    assert_eq!(local_config(&other, "filter.xet.process")?, "");
     assert!(!other.join(".git/hooks/pre-push").exists());
     Ok(())
 }

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use git_extension_common::process_wrapping::run_git_captured_with_input_and_output;
 
 use crate::constants::GIT_HF_PROGRAM;
-use crate::{GitHfError, Result};
+use crate::{GitXetError, Result};
 
 const HOOK: &str = "pre-push";
 /// Identifies a hook written by git-hf, independent of the rest of its contents.
@@ -64,7 +64,7 @@ impl InstallOutcome {
 pub(crate) fn hooks_dir(wd: &Path) -> Result<PathBuf> {
     let (output, _) =
         run_git_captured_with_input_and_output(wd, "rev-parse", ["--git-path", "hooks"])?.wait_with_output()?;
-    let path = String::from_utf8(output).map_err(|_| GitHfError::Internal("Non-UTF-8 hooks path".into()))?;
+    let path = String::from_utf8(output).map_err(|_| GitXetError::Internal("Non-UTF-8 hooks path".into()))?;
     Ok(wd.join(path.trim_end_matches(['\r', '\n'])))
 }
 

@@ -18,7 +18,7 @@ use xet_runtime::utils::UniqueId;
 
 use crate::file_cache::FileCache;
 use crate::utils::crlf_to_lf;
-use crate::{GitHfError, MAX_POINTER_SIZE, Result, XetPointer};
+use crate::{GitXetError, MAX_POINTER_SIZE, Result, XetPointer};
 
 /// `GIT_INDEX_ENTRY_SKIP_WORKTREE`, in an index entry's extended flags.
 const SKIP_WORKTREE: u16 = 1 << 14;
@@ -72,7 +72,7 @@ impl CheckoutPlan {
         let repo = git2::Repository::discover(wd)?;
         let workdir = repo
             .workdir()
-            .ok_or_else(|| GitHfError::NotSupported("checkout requires a worktree".into()))?
+            .ok_or_else(|| GitXetError::NotSupported("checkout requires a worktree".into()))?
             .canonicalize()?;
         let mut selected = Vec::new();
         for target in indexed_pointers(&repo, pathspecs)? {
@@ -110,7 +110,7 @@ impl CheckoutPlan {
             .map(|(target, _)| target.display())
             .collect();
         if !missing.is_empty() {
-            return Err(GitHfError::NotCached(format!(
+            return Err(GitXetError::NotCached(format!(
                 "{} files; run `git hf fetch` first:\n{}",
                 missing.len(),
                 list_paths(&missing)
@@ -179,10 +179,10 @@ fn indexed_pointers(repo: &git2::Repository, pathspecs: &[Vec<u8>]) -> Result<Ve
     // Like Git, a pathspec must name some index entry, matched by exact bytes even when the
     // filesystem ignores case: a typo or wrong case fails instead of silently selecting nothing.
     if let Some(i) = matched.iter().position(|matched| !matched) {
-        return Err(GitHfError::UnmatchedPathspec(String::from_utf8_lossy(&pathspecs[i]).into_owned()));
+        return Err(GitXetError::UnmatchedPathspec(String::from_utf8_lossy(&pathspecs[i]).into_owned()));
     }
     if !invalid.is_empty() {
-        return Err(GitHfError::NotSupported(format!(
+        return Err(GitXetError::NotSupported(format!(
             "the index contains pointers git-hf cannot check out:\n{}",
             list_paths(&invalid)
         )));
@@ -207,7 +207,7 @@ fn path_from_git(path: &[u8]) -> Result<PathBuf> {
     }
     #[cfg(not(unix))]
     {
-        let path = std::str::from_utf8(path).map_err(|_| GitHfError::Internal("Non-UTF-8 index path".into()))?;
+        let path = std::str::from_utf8(path).map_err(|_| GitXetError::Internal("Non-UTF-8 index path".into()))?;
         Ok(PathBuf::from(path))
     }
 }
@@ -305,7 +305,7 @@ fn refresh_index(repo: &git2::Repository, written: &[(Target, PathBuf)]) -> Resu
     let index_path = index
         .path()
         .map(Path::to_path_buf)
-        .ok_or_else(|| GitHfError::Internal("The repository index has no file".into()))?;
+        .ok_or_else(|| GitXetError::Internal("The repository index has no file".into()))?;
     index.read(true)?;
     let updated: Vec<_> = index
         .iter()
@@ -489,7 +489,7 @@ mod tests {
     fn missing_cache_entries_fail_before_any_replacement() -> anyhow::Result<()> {
         let f = fixture(&[("a", b"alpha", true), ("b", b"beta", false)])?;
         let error = checkout(f.repo.path(), &f.cache, &[], false).unwrap_err();
-        assert!(matches!(&error, GitHfError::NotCached(message) if message.contains("  b")), "{error}");
+        assert!(matches!(&error, GitXetError::NotCached(message) if message.contains("  b")), "{error}");
         for (path, _, pointer) in &f.files {
             assert_eq!(fs::read(f.repo.path().join(path))?, pointer.to_string().as_bytes());
         }
@@ -516,7 +516,7 @@ mod tests {
         // A pathspec naming no index entry fails, including one differing only in case.
         for spec in [&b"DIR"[..], b"dir/missing", b"di"] {
             let error = checkout(f.repo.path(), &f.cache, &[b"dir".to_vec(), spec.to_vec()], false).unwrap_err();
-            assert!(matches!(&error, GitHfError::UnmatchedPathspec(s) if s.as_bytes() == spec), "{error}");
+            assert!(matches!(&error, GitXetError::UnmatchedPathspec(s) if s.as_bytes() == spec), "{error}");
         }
         // A skip-worktree entry still counts as a match, though it is never replaced.
         run_git_captured(f.repo.path(), "update-index", ["--skip-worktree", "dir2/b"])?;

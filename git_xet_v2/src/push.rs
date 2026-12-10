@@ -49,7 +49,7 @@ use xet_core_structures::xorb_object::{SerializedXorbObject, XorbObject};
 
 use crate::constants::GIT_HF_PROGRAM;
 use crate::staging::try_lock_exclusive;
-use crate::{GitHfError, HexHash, MAX_POINTER_SIZE, Result, XetPointer};
+use crate::{GitXetError, HexHash, MAX_POINTER_SIZE, Result, XetPointer};
 
 /// One line of pre-push input: `<local ref> <local oid> <remote ref> <remote oid>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +65,7 @@ fn is_zero_oid(oid: &str) -> bool {
 }
 
 pub(crate) fn parse_updates(input: &[u8]) -> Result<Vec<RefUpdate>> {
-    let input = std::str::from_utf8(input).map_err(|_| GitHfError::Internal("Non-UTF-8 pre-push input".into()))?;
+    let input = std::str::from_utf8(input).map_err(|_| GitXetError::Internal("Non-UTF-8 pre-push input".into()))?;
     input
         .lines()
         .filter(|line| !line.is_empty())
@@ -76,7 +76,7 @@ pub(crate) fn parse_updates(input: &[u8]) -> Result<Vec<RefUpdate>> {
                 remote_ref: remote_ref.to_owned(),
                 remote_oid: remote_oid.to_owned(),
             }),
-            _ => Err(GitHfError::Internal(format!("Malformed pre-push input line: {line}"))),
+            _ => Err(GitXetError::Internal(format!("Malformed pre-push input line: {line}"))),
         })
         .collect()
 }
@@ -265,7 +265,7 @@ impl UploadPlan {
         for hash in xorbs.keys() {
             let path = xorb_path(staging, hash);
             if !path.is_file() {
-                return Err(GitHfError::Staging(format!(
+                return Err(GitXetError::Staging(format!(
                     "{} is listed in a staged shard but missing; staging is incomplete",
                     path.display()
                 )));
@@ -319,7 +319,7 @@ pub(crate) async fn upload(
                 footer_start: None,
                 serialized_data: data,
             };
-            Ok::<_, GitHfError>(client.upload_xorb(&prefix, object, None, permit).await?)
+            Ok::<_, GitXetError>(client.upload_xorb(&prefix, object, None, permit).await?)
         });
         while let Some(result) = tasks.try_join_next() {
             record_xorb(result, &mut summary)?;
@@ -357,7 +357,7 @@ fn record_xorb(
     result: std::result::Result<Result<u64>, tokio::task::JoinError>,
     summary: &mut UploadSummary,
 ) -> Result<()> {
-    let bytes = result.map_err(|error| GitHfError::Internal(error.to_string()))??;
+    let bytes = result.map_err(|error| GitXetError::Internal(error.to_string()))??;
     summary.xorbs += 1;
     summary.xorb_bytes += bytes;
     Ok(())
@@ -380,7 +380,7 @@ async fn upload_shard(
 
 // The cache only enables local dedup; losing a shard there never affects the push.
 fn cache_shards(shards: &[MDBInMemoryShard], cache: &Path) {
-    let written = std::fs::create_dir_all(cache).map_err(GitHfError::from).and_then(|_| {
+    let written = std::fs::create_dir_all(cache).map_err(GitXetError::from).and_then(|_| {
         for shard in shards {
             shard.write_to_directory(cache, Some(*MDB_SHARD_LOCAL_CACHE_EXPIRATION))?;
         }
@@ -716,7 +716,7 @@ mod tests {
             fs::remove_file(entry?.path())?;
         }
         let result = push(&repo, &[update(&tip, ZERO)], None);
-        assert!(matches!(result.err().unwrap().downcast::<GitHfError>()?, GitHfError::Staging(_)));
+        assert!(matches!(result.err().unwrap().downcast::<GitXetError>()?, GitXetError::Staging(_)));
         Ok(())
     }
 
