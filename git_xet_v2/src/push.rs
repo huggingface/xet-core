@@ -626,6 +626,21 @@ mod tests {
         Ok(())
     }
 
+    // libgit2 resolves only the SHA-1 empty tree when it is not stored.
+    #[test]
+    #[serial(env_var_write_read)]
+    fn new_ref_over_an_unstored_sha256_empty_tree_lists_pointers() -> anyhow::Result<()> {
+        let _hash = EnvVarGuard::set("GIT_DEFAULT_HASH", "sha256");
+        let repo = TestRepo::new("main")?;
+        let _cwd = CwdGuard::set(repo.path())?;
+        crate::utils::commit_unstored_empty_tree(&repo)?;
+        let tip = commit_staged(&repo, &[("a", &binary(b'a', BINARY_LIMIT + 1))], "a")?;
+        let a_hash = file_hash(&repo.path().join("a"))?;
+        let pointers = pushed_pointers(repo.path(), &[update(&tip, ZERO_SHA256)])?;
+        assert_eq!(pointers, BTreeMap::from([(a_hash, b"a".to_vec())]));
+        Ok(())
+    }
+
     // Unpushed files keep their records after a push uploads the xorb they share with pushed files,
     // and a later push registers them without uploading it again.
     #[test]

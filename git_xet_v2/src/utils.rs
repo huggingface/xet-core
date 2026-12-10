@@ -67,6 +67,23 @@ pub(crate) fn crlf_to_lf(data: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Points HEAD at a root commit on the empty tree without storing that tree, as `git commit --allow-empty`
+/// does on an orphan branch.
+#[cfg(test)]
+pub(crate) fn commit_unstored_empty_tree(repo: &git_extension_common::test_utils::TestRepo) -> anyhow::Result<()> {
+    let format = git2::Repository::open(repo.path())?.object_format();
+    let empty_tree = git2::Oid::hash_object_ext(git2::ObjectType::Tree, &[], format)?.to_string();
+    let (commit, _) =
+        run_git_captured_with_input_and_output(repo.path(), "commit-tree", [empty_tree.as_str(), "-m", "empty"])?
+            .wait_with_output()?;
+    git_extension_common::process_wrapping::run_git_captured(
+        repo.path(),
+        "update-ref",
+        ["HEAD", String::from_utf8(commit)?.trim()],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use anyhow::Result;
