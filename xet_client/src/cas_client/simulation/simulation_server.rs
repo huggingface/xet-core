@@ -21,7 +21,7 @@ use super::super::RemoteClient;
 use super::super::interface::Client;
 use super::super::progress_tracked_streams::ProgressCallback;
 use super::local_server::{LocalServer, ServerLatencyProfile};
-use super::network_simulation::{FaultInjector, NetworkProfile, NetworkProfileOptions, NetworkSimulationProxy};
+use super::network_simulation::{FaultInjector, NetworkProfile, NetworkSimulationProxy};
 #[cfg(unix)]
 use super::socket_proxy::UnixSocketProxy;
 use super::{DeletionControlableClient, DirectAccessClient, LocalClient, MemoryClient, RemoteSimulationClient};
@@ -250,17 +250,23 @@ impl LocalTestServerBuilder {
             "with_fault_injection cannot be combined with with_network_profile"
         );
         let fault_injector = self.fault_injection.then(FaultInjector::new);
-        let dynamic_provider = self
-            .network_profile
-            .clone()
-            .or_else(|| fault_injector.as_ref().map(|_| NetworkProfileOptions::new().build()));
-        let (proxy_guard, client_endpoint): (Option<Arc<NetworkSimulationProxy>>, String) =
-            if let Some(provider) = dynamic_provider {
-                let (proxy, listen_addr) =
-                    NetworkSimulationProxy::new(server_host_port.clone(), provider, fault_injector.clone())
-                        .await
-                        .expect("Failed to create network simulation proxy");
+        let proxy_setup = match (&fault_injector, self.network_profile.clone()) {
+            (Some(injector), _) => Some(
+                NetworkSimulationProxy::with_faults(server_host_port.clone(), injector.clone())
+                    .await
+                    .expect("Failed to create network simulation proxy"),
+            ),
+            (None, Some(provider)) => {
+                let (proxy, listen_addr) = NetworkSimulationProxy::new(server_host_port.clone(), provider)
+                    .await
+                    .expect("Failed to create network simulation proxy");
                 Arc::clone(&proxy).run_refill_loop();
+                Some((proxy, listen_addr))
+            },
+            (None, None) => None,
+        };
+        let (proxy_guard, client_endpoint): (Option<Arc<NetworkSimulationProxy>>, String) = match proxy_setup {
+            Some((proxy, listen_addr)) => {
                 tokio::spawn({
                     let proxy = Arc::clone(&proxy);
                     async move {
@@ -270,9 +276,9 @@ impl LocalTestServerBuilder {
                     }
                 });
                 (Some(proxy), format!("http://{}", listen_addr))
-            } else {
-                (None, tcp_endpoint.clone())
-            };
+            },
+            None => (None, tcp_endpoint.clone()),
+        };
 
         let server = LocalServer::from_client(client.clone(), deletion_client.clone(), host, port);
         // Grabbed before the server moves into its serving task.

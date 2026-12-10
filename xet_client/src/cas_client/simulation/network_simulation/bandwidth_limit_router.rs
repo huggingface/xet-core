@@ -18,7 +18,7 @@ use tokio::time::{Instant, interval, sleep, sleep_until};
 use xet_runtime::utils::ClosureGuard;
 
 use super::fault_injection::{FaultInjector, proxy_with_faults};
-use super::network_profile::{NetworkConfig, NetworkProfile};
+use super::network_profile::{NetworkConfig, NetworkProfile, NetworkProfileOptions};
 use crate::error::{ClientError, Result};
 
 const BUF_SIZE: usize = 65536;
@@ -65,9 +65,18 @@ impl Drop for NetworkSimulationProxy {
 }
 
 impl NetworkSimulationProxy {
-    /// Build the proxy, bind the listener, and return `(Arc<Self>, listen_address)`. With a `fault_injector`, the
-    /// profile's bandwidth, latency, and jitter are not applied; its drop probability still is.
-    pub async fn new(
+    /// Build the proxy, bind the listener, and return `(Arc<Self>, listen_address)`.
+    pub async fn new(upstream_endpoint: String, network_profile: NetworkProfile) -> Result<(Arc<Self>, String)> {
+        Self::build(upstream_endpoint, network_profile, None).await
+    }
+
+    /// Build a proxy that applies `fault_injector`'s rules to each request instead of simulating bandwidth, latency,
+    /// or drops, and return `(Arc<Self>, listen_address)`. No refill loop is needed.
+    pub async fn with_faults(upstream_endpoint: String, fault_injector: FaultInjector) -> Result<(Arc<Self>, String)> {
+        Self::build(upstream_endpoint, NetworkProfileOptions::new().build(), Some(fault_injector)).await
+    }
+
+    async fn build(
         upstream_endpoint: String,
         network_profile: NetworkProfile,
         fault_injector: Option<FaultInjector>,
@@ -359,9 +368,7 @@ mod tests {
         let server_addr_str = format!("127.0.0.1:{}", server_addr.port());
 
         let provider = NetworkProfileOptions::new().with_bandwidth_bytes_per_sec(10_000).build();
-        let (proxy, listen_str) = NetworkSimulationProxy::new(server_addr_str, provider, None)
-            .await
-            .expect("new proxy");
+        let (proxy, listen_str) = NetworkSimulationProxy::new(server_addr_str, provider).await.expect("new proxy");
         Arc::clone(&proxy).run_refill_loop();
         tokio::spawn(async move {
             if let Err(e) = proxy.run_accept_loop().await {

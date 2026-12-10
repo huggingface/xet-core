@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use xet_client::cas_client::simulation::{FaultAction, FaultInjector, FaultRule};
 use xet_client::cas_client::{LocalTestServer, LocalTestServerBuilder};
+use xet_data::DataError;
+use xet_data::file_reconstruction::FileReconstructionError;
 use xet_data::processing::configurations::TranslatorConfig;
 use xet_data::processing::{FileDownloadSession, FileUploadSession, Sha256Policy, XetFileInfo};
 use xet_runtime::config::XetConfig;
@@ -36,19 +38,26 @@ struct FaultTestEnv {
 
 impl FaultTestEnv {
     async fn new(configure: impl FnOnce(&mut XetConfig)) -> Self {
-        let mut config = XetConfig::default();
-        config.client.retry_base_delay = Duration::from_millis(10);
-        configure(&mut config);
         let temp = tempfile::TempDir::new().unwrap();
-        let ctx = XetContext::with_config(config).unwrap();
         let server = LocalTestServerBuilder::new().with_fault_injection().start().await;
-        let translator =
-            Arc::new(TranslatorConfig::test_server_config(&ctx, server.http_endpoint(), temp.path()).unwrap());
+        let translator = Self::translator(&server, &temp, configure);
         Self {
             server,
             translator,
             temp,
         }
+    }
+
+    fn translator(
+        server: &LocalTestServer,
+        temp: &tempfile::TempDir,
+        configure: impl FnOnce(&mut XetConfig),
+    ) -> Arc<TranslatorConfig> {
+        let mut config = XetConfig::default();
+        config.client.retry_base_delay = Duration::from_millis(10);
+        configure(&mut config);
+        let ctx = XetContext::with_config(config).unwrap();
+        Arc::new(TranslatorConfig::test_server_config(&ctx, server.http_endpoint(), temp.path()).unwrap())
     }
 
     fn faults(&self) -> &FaultInjector {
@@ -83,14 +92,19 @@ impl FaultTestEnv {
     async fn download_session(&self) -> Arc<FileDownloadSession> {
         FileDownloadSession::new(self.translator.clone(), None).await.unwrap()
     }
+
+    /// A download session on the same server whose config differs from the one used for uploads.
+    async fn download_session_with(&self, configure: impl FnOnce(&mut XetConfig)) -> Arc<FileDownloadSession> {
+        let translator = Self::translator(&self.server, &self.temp, configure);
+        FileDownloadSession::new(translator, None).await.unwrap()
+    }
 }
 
-async fn assert_download_recovers(env: &FaultTestEnv, action: FaultAction) {
+async fn assert_download_recovers(env: &FaultTestEnv, action: FaultAction, session: Arc<FileDownloadSession>) {
     let data = test_data(1, FILE_SIZE);
     let xfis = env.upload(&[&data]).await;
     let rule = env.faults().add_rule(FaultRule::new(FETCH_TERM, action));
 
-    let session = env.download_session().await;
     assert_eq!(env.download(&session, &xfis[0], "out").await.unwrap(), data);
     assert_eq!(env.faults().fired_count(rule), 1);
 }
@@ -98,22 +112,28 @@ async fn assert_download_recovers(env: &FaultTestEnv, action: FaultAction) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_download_retries_after_mid_body_reset() {
     let env = FaultTestEnv::new(|_| {}).await;
-    assert_download_recovers(&env, FaultAction::ResetAfterResponseBytes(FAULT_AT_BYTES)).await;
+    let session = env.download_session().await;
+    assert_download_recovers(&env, FaultAction::ResetAfterResponseBytes(FAULT_AT_BYTES), session).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_download_retries_after_truncated_body() {
     let env = FaultTestEnv::new(|_| {}).await;
-    assert_download_recovers(&env, FaultAction::CloseAfterResponseBytes(FAULT_AT_BYTES)).await;
+    let session = env.download_session().await;
+    assert_download_recovers(&env, FaultAction::CloseAfterResponseBytes(FAULT_AT_BYTES), session).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_download_retries_after_stalled_body() {
-    let env = FaultTestEnv::new(|c| c.client.read_timeout = Duration::from_secs(1)).await;
-    assert_download_recovers(&env, FaultAction::StallAfterResponseBytes(FAULT_AT_BYTES)).await;
+    let env = FaultTestEnv::new(|_| {}).await;
+    let session = env
+        .download_session_with(|c| c.client.read_timeout = Duration::from_secs(1))
+        .await;
+    assert_download_recovers(&env, FaultAction::StallAfterResponseBytes(FAULT_AT_BYTES), session).await;
 }
 
-/// The second download's request goes out on a connection pooled by the first, so the reset hits a reused connection.
+/// The rule matches only requests that are not the first on their connection, so `fired_count == 1` shows the reset
+/// hit a connection pooled by the first download.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_download_retries_after_reset_on_pooled_connection() {
     let env = FaultTestEnv::new(|_| {}).await;
@@ -124,7 +144,9 @@ async fn test_download_retries_after_reset_on_pooled_connection() {
     let session = env.download_session().await;
     assert_eq!(env.download(&session, &xfis[0], "first").await.unwrap(), first);
 
-    let rule = env.faults().add_rule(FaultRule::new(FETCH_TERM, FaultAction::ResetOnRequest));
+    let rule = env
+        .faults()
+        .add_rule(FaultRule::new(FETCH_TERM, FaultAction::ResetOnRequest).with_reused_connection_only());
     assert_eq!(env.download(&session, &xfis[1], "second").await.unwrap(), second);
     assert_eq!(env.faults().fired_count(rule), 1);
 }
@@ -155,10 +177,11 @@ async fn test_direct_xorb_upload_retries_after_mid_body_reset() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_download_fails_when_faults_outlast_retries() {
-    let env = FaultTestEnv::new(|c| c.client.retry_max_attempts = 2).await;
+    const RETRY_MAX_ATTEMPTS: usize = 2;
+    let env = FaultTestEnv::new(|c| c.client.retry_max_attempts = RETRY_MAX_ATTEMPTS).await;
     let data = test_data(1, FILE_SIZE);
     let xfis = env.upload(&[&data]).await;
-    env.faults().add_rule(
+    let rule = env.faults().add_rule(
         FaultRule::new(FETCH_TERM, FaultAction::ResetAfterResponseBytes(FAULT_AT_BYTES)).with_times(usize::MAX),
     );
 
@@ -166,5 +189,13 @@ async fn test_download_fails_when_faults_outlast_retries() {
     let result = tokio::time::timeout(Duration::from_secs(60), env.download(&session, &xfis[0], "out"))
         .await
         .expect("download hung instead of failing");
-    assert!(result.is_err());
+    let err = result.unwrap_err();
+    // The inner `ClientError` variant is not stable (the body failure surfaces as a wrapped I/O error), so only the
+    // reconstruction-over-client layering is asserted.
+    assert!(
+        matches!(err, DataError::FileReconstructionError(FileReconstructionError::ClientError(_))),
+        "unexpected error: {err:?}"
+    );
+    // The initial attempt plus `RETRY_MAX_ATTEMPTS` retries.
+    assert_eq!(env.faults().fired_count(rule), RETRY_MAX_ATTEMPTS + 1);
 }
