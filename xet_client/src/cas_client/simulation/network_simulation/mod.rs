@@ -6,6 +6,7 @@
 
 mod bandwidth_limit_router;
 mod fault_injection;
+mod http_framing;
 mod network_profile;
 
 pub use bandwidth_limit_router::NetworkSimulationProxy;
