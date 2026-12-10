@@ -192,6 +192,7 @@ pub(crate) fn plan_push(wd: &Path, staging: &Path, updates: &[RefUpdate]) -> Res
 fn pushed_pointers(wd: &Path, updates: &[RefUpdate]) -> Result<BTreeMap<MerkleHash, Vec<u8>>> {
     let repo = git2::Repository::discover(wd)?;
     let odb = repo.odb()?;
+    let format = repo.object_format();
     // Revisions for `rev-list --stdin`. Include each pushed ref's new value; deletions send nothing.
     let mut revs = String::new();
     for update in updates.iter().filter(|u| !is_zero_oid(&u.local_oid)) {
@@ -203,7 +204,7 @@ fn pushed_pointers(wd: &Path, updates: &[RefUpdate]) -> Result<BTreeMap<MerkleHa
     // Exclude each updated ref's previous remote value: the remote already has that history. New refs
     // have none, and a value missing locally can't be walked, so both are skipped.
     for update in updates.iter().filter(|u| !is_zero_oid(&u.remote_oid)) {
-        if git2::Oid::from_str(&update.remote_oid).is_ok_and(|oid| odb.exists(oid)) {
+        if git2::Oid::from_str_ext(&update.remote_oid, format).is_ok_and(|oid| odb.exists(oid)) {
             revs.push_str(&format!("^{}\n", update.remote_oid));
         }
     }
@@ -223,7 +224,10 @@ fn pushed_pointers(wd: &Path, updates: &[RefUpdate]) -> Result<BTreeMap<MerkleHa
             Some(space) => (&line[..space], &line[space + 1..]),
             None => (line, &[][..]),
         };
-        let Some(oid) = std::str::from_utf8(oid).ok().and_then(|oid| git2::Oid::from_str(oid).ok()) else {
+        let Some(oid) = std::str::from_utf8(oid)
+            .ok()
+            .and_then(|oid| git2::Oid::from_str_ext(oid, format).ok())
+        else {
             continue;
         };
         let (size, kind) = odb.read_header(oid)?;
@@ -461,13 +465,14 @@ mod tests {
     use serial_test::serial;
     use xet_client::cas_client::{DirectAccessClient, MemoryClient};
     use xet_runtime::core::XetContext;
-    use xet_runtime::utils::CwdGuard;
+    use xet_runtime::utils::{CwdGuard, EnvVarGuard};
 
     use super::*;
     use crate::clean_session::CleanSession;
     use crate::selection::BINARY_LIMIT;
 
     const ZERO: &str = "0000000000000000000000000000000000000000";
+    const ZERO_SHA256: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
     fn binary(byte: u8, len: usize) -> Vec<u8> {
         let mut data = vec![byte; len];
@@ -599,6 +604,25 @@ mod tests {
         // A later push of the same history has nothing left to do.
         let again = push(&repo, &[update(&head(&repo)?, ZERO)], Some(pushed.client))?;
         assert_eq!(again.summary, UploadSummary::default());
+        Ok(())
+    }
+
+    #[test]
+    #[serial(env_var_write_read)]
+    fn sha256_repo_uploads_pointers() -> anyhow::Result<()> {
+        let _hash = EnvVarGuard::set("GIT_DEFAULT_HASH", "sha256");
+        let repo = TestRepo::new("main")?;
+        let _cwd = CwdGuard::set(repo.path())?;
+        let first = commit_staged(&repo, &[("a", &binary(b'a', BINARY_LIMIT + 1))], "a")?;
+        let second = commit_staged(&repo, &[("b", &binary(b'b', BINARY_LIMIT + 1))], "b")?;
+        assert_eq!(second.len(), 64);
+        let b_hash = file_hash(&repo.path().join("b"))?;
+
+        let staging = staging(&repo)?;
+        let plan = plan_push(repo.path(), &staging, &[update(&first, ZERO_SHA256)])?.expect("the pointer is pushed");
+        assert_eq!(plan.files.len(), 1);
+        let pointers = pushed_pointers(repo.path(), &[update(&second, &first)])?;
+        assert_eq!(pointers, BTreeMap::from([(b_hash, b"b".to_vec())]));
         Ok(())
     }
 
