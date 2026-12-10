@@ -21,9 +21,12 @@ impl GitRepo {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let start_path = path.as_ref();
 
-        let raw_repo = Repository::discover(start_path).map_err(|e| GitExtensionError::NoGitRepo {
-            path: start_path.to_path_buf(),
-            source: e,
+        let raw_repo = Repository::discover(start_path).map_err(|e| match e.code() {
+            git2::ErrorCode::NotFound => GitExtensionError::NoGitRepo {
+                path: start_path.to_path_buf(),
+                source: e,
+            },
+            _ => GitExtensionError::GitError(e),
         })?;
 
         Ok(Self {
@@ -140,8 +143,32 @@ mod tests {
     use anyhow::Result;
     use serial_test::serial;
 
+    use crate::errors::GitExtensionError;
     use crate::git_repo::GitRepo;
     use crate::test_utils::TestRepo;
+    use crate::utils::process_wrapping::run_git_captured;
+
+    #[test]
+    fn open_outside_a_repo_is_no_git_repo() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let result = GitRepo::open(dir.path());
+        assert!(matches!(result, Err(GitExtensionError::NoGitRepo { .. })));
+        Ok(())
+    }
+
+    #[test]
+    #[serial(env_var_write_read)]
+    fn open_with_unknown_object_format_is_git_error() -> Result<()> {
+        let repo = TestRepo::new("main")?;
+        run_git_captured(repo.path(), "config", &["core.repositoryformatversion", "1"])?;
+        run_git_captured(repo.path(), "config", &["extensions.objectformat", "unknown"])?;
+        let result = GitRepo::open(repo.path());
+        assert!(matches!(
+            result,
+            Err(GitExtensionError::GitError(e)) if e.code() == git2::ErrorCode::Invalid
+        ));
+        Ok(())
+    }
 
     #[test]
     #[serial(env_var_write_read)]
