@@ -239,7 +239,7 @@ impl LocalTestServerBuilder {
         let dynamic_provider = self.network_profile.clone();
         let (proxy_guard, client_endpoint): (Option<Arc<NetworkSimulationProxy>>, String) =
             if let Some(provider) = dynamic_provider {
-                let (proxy, listen_addr) = NetworkSimulationProxy::new(server_host_port.clone(), provider)
+                let (proxy, listen_addr) = NetworkSimulationProxy::new(server_host_port.clone(), provider, None)
                     .await
                     .expect("Failed to create network simulation proxy");
                 Arc::clone(&proxy).run_refill_loop();
