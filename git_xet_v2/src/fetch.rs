@@ -17,7 +17,7 @@ use crate::{GitXetError, MAX_POINTER_SIZE, Result, XetPointer};
 /// The distinct pointers in `revision`'s tree, by file hash. Unsupported or malformed pointers fail
 /// with their paths, before any network work.
 pub(crate) fn pointers_at(wd: &Path, revision: &str) -> Result<Vec<XetPointer>> {
-    let repo = git2::Repository::discover(wd)?;
+    let repo = crate::utils::open_repository(wd)?;
     let tree = repo.revparse_single(revision)?.peel_to_tree()?;
     let odb = repo.odb()?;
     let mut pointers = BTreeMap::new();

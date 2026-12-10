@@ -190,7 +190,7 @@ pub(crate) fn plan_push(wd: &Path, staging: &Path, updates: &[RefUpdate]) -> Res
 /// locally: the server already holds that history. New refs include their full history. Deletions
 /// contribute nothing.
 fn pushed_pointers(wd: &Path, updates: &[RefUpdate]) -> Result<BTreeMap<MerkleHash, Vec<u8>>> {
-    let repo = git2::Repository::discover(wd)?;
+    let repo = crate::utils::open_repository(wd)?;
     let odb = repo.odb()?;
     let format = repo.object_format();
     // Revisions for `rev-list --stdin`. Include each pushed ref's new value; deletions send nothing.
