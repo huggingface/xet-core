@@ -21,7 +21,7 @@ use super::super::RemoteClient;
 use super::super::interface::Client;
 use super::super::progress_tracked_streams::ProgressCallback;
 use super::local_server::{LocalServer, ServerLatencyProfile};
-use super::network_simulation::{NetworkProfile, NetworkSimulationProxy};
+use super::network_simulation::{FaultInjector, NetworkProfile, NetworkProfileOptions, NetworkSimulationProxy};
 #[cfg(unix)]
 use super::socket_proxy::UnixSocketProxy;
 use super::{DeletionControlableClient, DirectAccessClient, LocalClient, MemoryClient, RemoteSimulationClient};
@@ -84,6 +84,7 @@ pub struct LocalTestServerBuilder {
     client: Option<Arc<dyn DirectAccessClient>>,
     server_latency_profile: Option<ServerLatencyProfile>,
     network_profile: Option<NetworkProfile>,
+    fault_injection: bool,
     lifecycle_tag_deletion: bool,
 }
 
@@ -100,6 +101,7 @@ impl LocalTestServerBuilder {
             client: None,
             server_latency_profile: None,
             network_profile: None,
+            fault_injection: false,
             lifecycle_tag_deletion: false,
         }
     }
@@ -173,6 +175,13 @@ impl LocalTestServerBuilder {
         self
     }
 
+    /// Starts a fault-injecting proxy in front of the server; the client endpoint routes through it. Add faults through
+    /// [`LocalTestServer::fault_injector`]. Cannot be combined with [`Self::with_network_profile`].
+    pub fn with_fault_injection(mut self) -> Self {
+        self.fault_injection = true;
+        self
+    }
+
     /// Enables lifecycle-tag deletion mode on the backing client.
     ///
     /// When enabled, `delete_xorb`/`delete_shard` tag objects (retain bytes)
@@ -236,12 +245,21 @@ impl LocalTestServerBuilder {
         let tcp_endpoint = format!("http://{}:{}", host, port);
         let server_host_port = format!("{}:{}", host, port);
 
-        let dynamic_provider = self.network_profile.clone();
+        assert!(
+            !(self.fault_injection && self.network_profile.is_some()),
+            "with_fault_injection cannot be combined with with_network_profile"
+        );
+        let fault_injector = self.fault_injection.then(FaultInjector::new);
+        let dynamic_provider = self
+            .network_profile
+            .clone()
+            .or_else(|| fault_injector.as_ref().map(|_| NetworkProfileOptions::new().build()));
         let (proxy_guard, client_endpoint): (Option<Arc<NetworkSimulationProxy>>, String) =
             if let Some(provider) = dynamic_provider {
-                let (proxy, listen_addr) = NetworkSimulationProxy::new(server_host_port.clone(), provider, None)
-                    .await
-                    .expect("Failed to create network simulation proxy");
+                let (proxy, listen_addr) =
+                    NetworkSimulationProxy::new(server_host_port.clone(), provider, fault_injector.clone())
+                        .await
+                        .expect("Failed to create network simulation proxy");
                 Arc::clone(&proxy).run_refill_loop();
                 tokio::spawn({
                     let proxy = Arc::clone(&proxy);
@@ -324,6 +342,7 @@ impl LocalTestServerBuilder {
             socket_proxy,
             _ephemeral_socket_tempdir: ephemeral_tempdir,
             network_simulation_proxy: proxy_guard.clone(),
+            fault_injector,
             telemetry_docs: telemetry_docs.clone(),
             v1_reconstruction_ranges: v1_reconstruction_ranges.clone(),
         };
@@ -336,6 +355,7 @@ impl LocalTestServerBuilder {
             client,
             deletion_client,
             network_simulation_proxy: proxy_guard,
+            fault_injector,
             telemetry_docs: telemetry_docs.clone(),
             v1_reconstruction_ranges: v1_reconstruction_ranges.clone(),
         };
@@ -391,6 +411,7 @@ pub struct LocalTestServer {
     client: Arc<dyn DirectAccessClient>,
     deletion_client: Option<Arc<dyn DeletionControlableClient>>,
     network_simulation_proxy: Option<Arc<NetworkSimulationProxy>>,
+    fault_injector: Option<FaultInjector>,
     telemetry_docs: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     v1_reconstruction_ranges: Arc<std::sync::Mutex<Vec<Option<String>>>>,
 
@@ -405,6 +426,11 @@ impl LocalTestServer {
     /// routes through it.
     pub fn http_endpoint(&self) -> &str {
         &self.http_endpoint
+    }
+
+    /// Returns the fault injector when built with [`LocalTestServerBuilder::with_fault_injection`].
+    pub fn fault_injector(&self) -> Option<&FaultInjector> {
+        self.fault_injector.as_ref()
     }
 
     /// Returns total upload bytes possible since proxy start (0 if no proxy).
