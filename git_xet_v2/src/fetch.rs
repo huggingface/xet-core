@@ -54,7 +54,7 @@ pub(crate) fn pointers_at(wd: &Path, revision: &str) -> Result<Vec<XetPointer>> 
     walked?;
     if !invalid.is_empty() {
         return Err(GitXetError::NotSupported(format!(
-            "{revision} contains pointers git-hf cannot fetch:\n{}",
+            "{revision} contains pointers git-xet cannot fetch:\n{}",
             invalid.join("\n")
         )));
     }

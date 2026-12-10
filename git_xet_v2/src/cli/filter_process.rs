@@ -4,7 +4,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
 
 use crate::clean_session::CleanSession;
 use crate::cleaner::SelectingFileCleaner;
-use crate::constants::{CLONE_REPORT_ENV, GIT_HF_PROGRAM};
+use crate::constants::{CLONE_REPORT_ENV, GIT_XET_PROGRAM};
 use crate::filter_protocol::{Content, READ_CHUNK_SIZE, flush_packet, headers, write_data};
 use crate::utils::path_to_bytes;
 use crate::{GitXetError, Result};
@@ -24,7 +24,7 @@ pub(super) fn run() -> Result<()> {
     })?
 }
 
-/// When Git starts the filter for the checkout of `git hf clone`, appends the worktree root (where Git
+/// When Git starts the filter for the checkout of `git xet clone`, appends the worktree root (where Git
 /// runs filters) to the file clone named, NUL-terminated, so clone learns where the repository is. The
 /// file is not created here: only clone's own file is written. Best-effort: a failure must not break
 /// Git's checkout, and clone then reports that it could not set up the repository.
@@ -39,7 +39,7 @@ fn report_worktree_for_clone() {
         Ok(())
     });
     if let Err(error) = written {
-        eprintln!("{GIT_HF_PROGRAM}: could not report this clone's location to {GIT_HF_PROGRAM} clone: {error}");
+        eprintln!("{GIT_XET_PROGRAM}: could not report this clone's location to {GIT_XET_PROGRAM} clone: {error}");
     }
 }
 

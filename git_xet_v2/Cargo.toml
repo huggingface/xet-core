@@ -4,10 +4,6 @@ version = "0.1.0-dev"
 edition = "2024"
 publish = false
 
-[[bin]]
-name = "git-hf"
-path = "src/bin/main.rs"
-
 [dependencies]
 async-trait = { workspace = true }
 bytes = { workspace = true }

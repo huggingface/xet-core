@@ -45,6 +45,9 @@ pub enum GitXetError {
 
     #[error("Client error: {0}")]
     Client(#[from] ClientError),
+
+    #[error(transparent)]
+    Xet(#[from] git_xet_v2::GitXetError),
 }
 
 pub type Result<T> = std::result::Result<T, GitXetError>;

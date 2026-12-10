@@ -47,7 +47,7 @@ use xet_core_structures::metadata_shard::{
 };
 use xet_core_structures::xorb_object::{SerializedXorbObject, XorbObject};
 
-use crate::constants::GIT_HF_PROGRAM;
+use crate::constants::GIT_XET_PROGRAM;
 use crate::staging::try_lock_exclusive;
 use crate::{GitXetError, HexHash, MAX_POINTER_SIZE, Result, XetPointer};
 
@@ -179,7 +179,7 @@ pub(crate) fn plan_push(wd: &Path, staging: &Path, updates: &[RefUpdate]) -> Res
     }
     let index = StagedIndex::load(staging)?;
     if let Some(warning) = unreadable_warning(&index, &pointers) {
-        eprintln!("{GIT_HF_PROGRAM}: {warning}");
+        eprintln!("{GIT_XET_PROGRAM}: {warning}");
     }
     let plan = UploadPlan::new(staging, &index, &pointers)?;
     Ok((!plan.files.is_empty()).then_some(plan))
@@ -387,7 +387,7 @@ fn cache_shards(shards: &[MDBInMemoryShard], cache: &Path) {
         Ok(())
     });
     if let Err(error) = written {
-        eprintln!("{GIT_HF_PROGRAM}: could not write uploaded shards to {}: {error}", cache.display());
+        eprintln!("{GIT_XET_PROGRAM}: could not write uploaded shards to {}: {error}", cache.display());
     }
 }
 
