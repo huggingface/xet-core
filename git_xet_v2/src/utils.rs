@@ -50,6 +50,19 @@ pub(crate) fn path_from_bytes(bytes: &[u8]) -> PathBuf {
     }
 }
 
+/// Git resolves the empty tree of either format without storing it, so a commit on it, such as one made by
+/// `git commit --allow-empty` on an orphan branch, may lack it. libgit2 resolves only the SHA-1 one
+/// (`odb_hardcoded_type` in `odb.c`).
+pub(crate) fn open_repository(wd: &Path) -> Result<git2::Repository> {
+    let repo = git2::Repository::discover(wd)?;
+    if repo.object_format() == git2::ObjectFormat::Sha256 {
+        let odb = repo.odb()?;
+        odb.add_new_mempack_backend(1000)?;
+        odb.write(git2::ObjectType::Tree, &[])?;
+    }
+    Ok(repo)
+}
+
 /// Whether Git selects a repository for this directory, following the same rules as `git config --local`.
 pub(crate) fn is_inside_repository(wd: &Path) -> Result<bool> {
     let output = run_git_captured_with_input_and_output(wd, "rev-parse", ["--git-dir"])?.wait_with_status()?;
