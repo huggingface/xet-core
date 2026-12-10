@@ -3,9 +3,9 @@
 //! Rules match a substring of an HTTP/1.1 request line (e.g. `"GET /v1/fetch_term"`). The proxy frames HTTP/1.1
 //! messages in both directions with [`super::http_framing`] while copying the two directions concurrently. It supports
 //! keep-alive and pipelined requests, request lines split across reads, chunked and `Content-Length` bodies, interim
-//! `1xx` responses, responses to `HEAD`, and responses sent before their request is fully sent. It drops the connection
-//! on `CONNECT` and `Upgrade` requests, `101` responses, malformed messages, and response bytes that arrive with no
-//! request awaiting a response.
+//! `1xx` responses, responses to `HEAD`, and responses sent before their request is fully sent. It resets the client
+//! connection on `CONNECT` and `Upgrade` requests, `101` responses, malformed messages, and response bytes that arrive
+//! with no request awaiting a response.
 
 use std::io::{self, ErrorKind};
 use std::pin::pin;
@@ -20,7 +20,8 @@ use super::http_framing::{RequestEvent, RequestFramer, ResponseFramer};
 
 /// What the proxy does to a request matched by a [`FaultRule`]. Byte counts include HTTP headers. Request bytes are
 /// counted from the first byte of the request, and response bytes from the first byte of the response to it, including
-/// any interim `1xx` responses.
+/// any interim `1xx` responses. A byte-limit fault takes effect once that many bytes have been forwarded, including
+/// when the request or response is exactly that long; it never takes effect on a shorter one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultAction {
     /// Reset the connection (RST) when the request arrives, before forwarding any of it.
@@ -30,8 +31,8 @@ pub enum FaultAction {
     /// Forward this many response bytes, then close the connection cleanly (FIN), truncating the response.
     CloseAfterResponseBytes(u64),
     /// Forward this many response bytes, then forward nothing more while keeping the connection open. The connection
-    /// is held until the client closes it, so a client without a read timeout keeps it open until the runtime shuts
-    /// down.
+    /// is held until the client resets it or the runtime shuts down; a client that closes cleanly, or only shuts down
+    /// its sending side, does not end the stall.
     StallAfterResponseBytes(u64),
     /// Forward this many request bytes upstream, then reset the connection.
     ResetAfterRequestBytes(u64),
@@ -152,7 +153,7 @@ enum Fault {
     Reset,
     /// Close the client connection cleanly (FIN).
     Close,
-    /// Stop forwarding in both directions, keeping both connections open until the client closes its side.
+    /// Stop forwarding in both directions, keeping both connections open.
     Stall,
 }
 
@@ -160,15 +161,17 @@ enum Fault {
 #[derive(Debug)]
 struct PendingResponse {
     is_head_request: bool,
-    fault: Option<(FaultRuleId, FaultAction)>,
+    /// The response fault the request's rule applies, with the rule and the number of response bytes forwarded first.
+    fault: Option<(FaultRuleId, Fault, u64)>,
 }
 
 /// Proxies one client connection to `upstream`, applying `injector`'s rules to each request.
 ///
 /// The two directions are copied concurrently, so a response that starts before its request is fully sent cannot
 /// block the request. A request's rule is matched once its head has arrived, before any of the request is forwarded.
-/// Returns an [`io::ErrorKind::InvalidData`] error, dropping the connection, for messages that
-/// [`super::http_framing`] rejects and for response bytes that arrive with no request awaiting a response.
+/// Resets the client connection and returns an [`io::ErrorKind::InvalidData`] error for messages that
+/// [`super::http_framing`] rejects and for response bytes that arrive with no request awaiting a response; other I/O
+/// errors also reset the client connection.
 pub(super) async fn proxy_with_faults(
     client: TcpStream,
     upstream: TcpStream,
@@ -176,33 +179,42 @@ pub(super) async fn proxy_with_faults(
 ) -> io::Result<()> {
     let (mut client_read, mut client_write) = client.into_split();
     let (mut upstream_read, mut upstream_write) = upstream.into_split();
-    let fault = {
+    let outcome = {
         let (pending_tx, pending_rx) = mpsc::unbounded_channel();
         let mut requests = pin!(forward_requests(&mut client_read, &mut upstream_write, &injector, pending_tx));
         let mut responses = pin!(forward_responses(&mut upstream_read, &mut client_write, &injector, pending_rx));
         let (mut requests_done, mut responses_done) = (false, false);
         loop {
-            let fault = tokio::select! {
+            let outcome = tokio::select! {
                 result = &mut requests, if !requests_done => {
                     requests_done = true;
-                    result?
+                    result
                 },
                 result = &mut responses, if !responses_done => {
                     responses_done = true;
-                    result?
+                    result
                 },
-                else => break None,
+                else => break Ok(None),
             };
-            if fault.is_some() {
-                break fault;
+            if !matches!(outcome, Ok(None)) {
+                break outcome;
             }
         }
     };
-    match fault {
-        None => Ok(()),
-        Some(Fault::Reset) => reset(client_read.reunite(client_write).map_err(io::Error::other)?),
-        Some(Fault::Close) => client_write.shutdown().await,
-        Some(Fault::Stall) => stall(&mut client_read).await,
+    match outcome {
+        Ok(None) => Ok(()),
+        Ok(Some(Fault::Reset)) => reset(client_read, client_write),
+        Ok(Some(Fault::Close)) => {
+            client_write.shutdown().await?;
+            drop((upstream_read, upstream_write));
+            // Closing with unread client bytes would send an RST, and could discard response bytes not yet sent.
+            discard_until_eof(&mut client_read).await
+        },
+        Ok(Some(Fault::Stall)) => stall(&mut client_read).await,
+        Err(err) => {
+            let _ = reset(client_read, client_write);
+            Err(err)
+        },
     }
 }
 
@@ -248,11 +260,12 @@ async fn forward_requests(
                 },
                 Some(RequestEvent::Head(head)) => {
                     in_body = true;
-                    let matched = injector.match_request(&head.request_line(), requests_seen > 0);
+                    let matched = injector.match_request(&head.request_line, requests_seen > 0);
                     requests_seen += 1;
                     let _ = pending.send(PendingResponse {
-                        is_head_request: head.is_head_method(),
-                        fault: matched,
+                        is_head_request: head.is_head,
+                        fault: matched
+                            .and_then(|(id, action)| action.response_fault().map(|(fault, limit)| (id, fault, limit))),
                     });
                     limit = match matched {
                         Some((id, FaultAction::ResetOnRequest)) => {
@@ -341,12 +354,9 @@ struct ResponseInFlight {
 
 impl ResponseInFlight {
     fn new(pending: PendingResponse) -> Self {
-        let fault = pending
-            .fault
-            .and_then(|(id, action)| action.response_fault().map(|(fault, limit)| (id, fault, limit)));
         Self {
             framer: ResponseFramer::new(pending.is_head_request),
-            fault,
+            fault: pending.fault,
             forwarded: 0,
         }
     }
@@ -374,30 +384,37 @@ impl ResponseInFlight {
     }
 }
 
-/// Closes the connection with a TCP RST instead of a FIN.
-fn reset(client: TcpStream) -> io::Result<()> {
+/// Rejoins the client connection's halves and closes it with a TCP RST instead of a FIN. Dropping the write half on
+/// its own would send a FIN first.
+fn reset(client_read: OwnedReadHalf, client_write: OwnedWriteHalf) -> io::Result<()> {
+    let client = client_read.reunite(client_write).map_err(io::Error::other)?;
     client.set_zero_linger()?;
     drop(client);
     Ok(())
 }
 
-/// Reads and discards from the client until it closes the connection, so the connection stays open while nothing is
-/// forwarded. A client without a read timeout keeps it open until the runtime shuts down.
-async fn stall(client: &mut OwnedReadHalf) -> io::Result<()> {
+/// Reads and discards from the client until it stops sending (EOF) or the read fails.
+async fn discard_until_eof(client: &mut OwnedReadHalf) -> io::Result<()> {
     let mut buf = [0u8; 1024];
     while client.read(&mut buf).await? != 0 {}
     Ok(())
 }
 
+/// Holds the connection open while nothing is forwarded, discarding what the client sends. A read error (the client
+/// reset the connection) ends the stall. EOF does not: it cannot tell a client that only shut down its sending side
+/// from one that closed, and a half-closed client must not see a FIN, so the connection is then held until the runtime
+/// drops this task.
+async fn stall(client: &mut OwnedReadHalf) -> io::Result<()> {
+    discard_until_eof(client).await?;
+    std::future::pending().await
+}
+
 #[cfg(test)]
 mod tests {
     use std::future::Future;
-    use std::io::ErrorKind;
     use std::time::Duration;
 
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpStream};
-    use tokio::sync::mpsc;
+    use tokio::net::TcpListener;
 
     use super::super::NetworkSimulationProxy;
     use super::*;
@@ -660,6 +677,99 @@ mod tests {
         assert_eq!(injector.fired_count(id), 1);
     }
 
+    /// A stall holds the connection open even when the client already half-closed it: no EOF reaches the client.
+    #[tokio::test]
+    async fn test_stall_after_response_bytes_holds_half_closed_connection() {
+        let (upstream, _rx) = start_upstream(true).await;
+        let injector = FaultInjector::new();
+        let id = injector.add_rule(FaultRule::new("GET /a", FaultAction::StallAfterResponseBytes(100)));
+        let mut client = TcpStream::connect(start_proxy(upstream, injector.clone()).await).await.unwrap();
+
+        send_get(&mut client, "/a").await;
+        client.shutdown().await.unwrap();
+        let mut data = vec![0u8; 100];
+        client.read_exact(&mut data).await.unwrap();
+        assert_eq!(data, response()[..100]);
+
+        let mut buf = [0u8; 16];
+        let stalled = tokio::time::timeout(Duration::from_millis(300), client.read(&mut buf)).await;
+        assert!(stalled.is_err(), "expected neither bytes nor EOF after the stall point, got {stalled:?}");
+        assert_eq!(injector.fired_count(id), 1);
+    }
+
+    /// A clean close while the client is still uploading reaches the client as exactly the forwarded bytes and then
+    /// EOF, not as a reset caused by unread client bytes.
+    #[tokio::test]
+    async fn test_close_after_response_bytes_during_upload_ends_with_fin() {
+        const BODY_LEN: usize = 8 * 1024 * 1024;
+        let upstream = start_upstream_with(|mut stream| async move {
+            read_head(&mut stream).await;
+            let _ = stream.write_all(&response()).await;
+            let mut buf = vec![0u8; 65536];
+            while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+        })
+        .await;
+        let injector = FaultInjector::new();
+        let id = injector.add_rule(FaultRule::new("POST /up", FaultAction::CloseAfterResponseBytes(100)));
+        let mut client = TcpStream::connect(start_proxy(upstream, injector.clone()).await).await.unwrap();
+        let (mut client_read, mut client_write) = client.split();
+
+        let mut request = format!("POST /up HTTP/1.1\r\nHost: test\r\nContent-Length: {BODY_LEN}\r\n\r\n").into_bytes();
+        request.extend(std::iter::repeat_n(b'y', BODY_LEN));
+        let write = async {
+            client_write.write_all(&request).await?;
+            client_write.shutdown().await
+        };
+        let read = async {
+            let mut data = Vec::new();
+            client_read.read_to_end(&mut data).await.map(|_| data)
+        };
+        let (written, data) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(write, read) })
+            .await
+            .unwrap();
+        assert_eq!(data.unwrap(), response()[..100]);
+        written.unwrap();
+        assert_eq!(injector.fired_count(id), 1);
+    }
+
+    #[tokio::test]
+    async fn test_rejected_request_resets_connection() {
+        let (upstream, _rx) = start_upstream(true).await;
+        let mut client = TcpStream::connect(start_proxy(upstream, FaultInjector::new()).await)
+            .await
+            .unwrap();
+
+        client
+            .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .unwrap();
+
+        let (data, err) = tokio::time::timeout(Duration::from_secs(5), read_response(&mut client))
+            .await
+            .unwrap();
+        assert!(data.is_empty());
+        assert_eq!(err.map(|e| e.kind()), Some(ErrorKind::ConnectionReset));
+    }
+
+    #[tokio::test]
+    async fn test_unsolicited_response_resets_connection() {
+        let upstream = start_upstream_with(|mut stream| async move {
+            let _ = stream.write_all(&response()).await;
+            let mut buf = vec![0u8; 1024];
+            while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+        })
+        .await;
+        let mut client = TcpStream::connect(start_proxy(upstream, FaultInjector::new()).await)
+            .await
+            .unwrap();
+
+        let (data, err) = tokio::time::timeout(Duration::from_secs(5), read_response(&mut client))
+            .await
+            .unwrap();
+        assert!(data.is_empty());
+        assert_eq!(err.map(|e| e.kind()), Some(ErrorKind::ConnectionReset));
+    }
+
     #[tokio::test]
     async fn test_reset_after_request_bytes() {
         let (upstream, mut received) = start_upstream(false).await;
@@ -676,27 +786,26 @@ mod tests {
     }
 
     /// Regression test: the upstream answers with a large response before reading a large request body, so the proxy
-    /// must copy both directions at the same time.
+    /// must copy both directions at the same time. The sizes exceed what kernel socket buffers can absorb.
     #[tokio::test]
     async fn test_large_early_response_during_large_upload_does_not_deadlock() {
-        const LEN: usize = 8 * 1024 * 1024;
+        const LEN: usize = 32 * 1024 * 1024;
         let mut response = format!("HTTP/1.1 200 OK\r\nContent-Length: {LEN}\r\n\r\n").into_bytes();
         response.extend(std::iter::repeat_n(b'r', LEN));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap().to_string();
         let upstream_response = response.clone();
-        let upstream = start_upstream_with(move |mut stream| {
-            let response = upstream_response.clone();
-            async move {
-                let mut body_read = read_head(&mut stream).await.len();
-                stream.write_all(&response).await.unwrap();
-                let mut buf = vec![0u8; 65536];
-                while body_read < LEN {
-                    let n = stream.read(&mut buf).await.unwrap();
-                    assert_ne!(n, 0);
-                    body_read += n;
-                }
+        let upstream_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut body_read = read_head(&mut stream).await.len();
+            stream.write_all(&upstream_response).await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            while body_read < LEN {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert_ne!(n, 0, "upstream: connection closed before the body ended");
+                body_read += n;
             }
-        })
-        .await;
+        });
         let mut client = TcpStream::connect(start_proxy(upstream, FaultInjector::new()).await)
             .await
             .unwrap();
@@ -710,9 +819,11 @@ mod tests {
             client_read.read_exact(&mut received).await.unwrap();
             received
         };
-        let ((), received) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(write, read) })
+        let client = async { Ok(tokio::join!(write, read)) };
+        let joined = tokio::time::timeout(Duration::from_secs(30), async { tokio::try_join!(client, upstream_task) })
             .await
             .expect("proxy deadlocked");
+        let (((), received), ()) = joined.unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
         assert!(received == response);
     }
 

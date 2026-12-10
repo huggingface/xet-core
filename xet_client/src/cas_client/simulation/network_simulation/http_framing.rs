@@ -14,25 +14,13 @@ use std::io::{self, ErrorKind};
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_HEADERS: usize = 128;
 
-/// The request line of a request head.
+/// What the proxy needs from a request head.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RequestHead {
-    method: String,
-    target: String,
-    /// Minor version: 0 for HTTP/1.0, 1 for HTTP/1.1.
-    minor_version: u8,
-}
-
-impl RequestHead {
     /// The request line without its CRLF, e.g. `GET /a HTTP/1.1`.
-    pub(super) fn request_line(&self) -> String {
-        format!("{} {} HTTP/1.{}", self.method, self.target, self.minor_version)
-    }
-
-    /// Whether the response to this request has no body regardless of its headers.
-    pub(super) fn is_head_method(&self) -> bool {
-        self.method == "HEAD"
-    }
+    pub(super) request_line: String,
+    /// Whether this is a `HEAD` request, whose response has no body regardless of its headers.
+    pub(super) is_head: bool,
 }
 
 /// A request boundary reported by [`RequestFramer::advance`].
@@ -88,9 +76,8 @@ impl RequestFramer {
                     return Err(invalid_data("Upgrade requests are not supported"));
                 }
                 let head = RequestHead {
-                    method: method.to_owned(),
-                    target: target.to_owned(),
-                    minor_version,
+                    request_line: format!("{method} {target} HTTP/1.{minor_version}"),
+                    is_head: method == "HEAD",
                 };
                 let body = if is_chunked(request.headers)? {
                     Body::Chunked(Chunked::START)
@@ -209,6 +196,8 @@ impl Body {
 enum Chunked {
     /// Reading the hex chunk size; `None` until the first digit.
     Size(Option<u64>),
+    /// Skipping whitespace after the chunk size (BWS, RFC 9112 §7.1.1).
+    SizeWhitespace(u64),
     /// Skipping a chunk extension after `;`.
     Extension(u64),
     /// Expecting the LF that ends a chunk size line.
@@ -261,9 +250,10 @@ impl Chunked {
                     .ok_or_else(|| invalid_data("chunk size overflows u64"))?;
                 Chunked::Size(Some(size))
             },
-            (Chunked::Size(Some(size)), b';') => Chunked::Extension(size),
-            (Chunked::Size(Some(size)), b'\r') => Chunked::SizeLf(size),
-            (Chunked::Size(_), _) => return Err(invalid_data("invalid chunk size")),
+            (Chunked::Size(Some(size)) | Chunked::SizeWhitespace(size), b' ' | b'\t') => Chunked::SizeWhitespace(size),
+            (Chunked::Size(Some(size)) | Chunked::SizeWhitespace(size), b';') => Chunked::Extension(size),
+            (Chunked::Size(Some(size)) | Chunked::SizeWhitespace(size), b'\r') => Chunked::SizeLf(size),
+            (Chunked::Size(_) | Chunked::SizeWhitespace(_), _) => return Err(invalid_data("invalid chunk size")),
             (Chunked::Extension(size), b'\r') => Chunked::SizeLf(size),
             (Chunked::Extension(size), _) => Chunked::Extension(size),
             (Chunked::SizeLf(0), b'\n') => Chunked::TrailerStart,
@@ -307,13 +297,19 @@ fn find_header<'a>(headers: &'a [httparse::Header<'a>], name: &'a str) -> impl I
         .map(|h| h.value)
 }
 
-/// Whether the body is chunked: the final transfer coding is `chunked`. Any other transfer coding is rejected.
+/// Whether the body is chunked: the final transfer coding is `chunked`. Empty list elements are ignored (RFC 9110
+/// §5.6.1). Any other final transfer coding is rejected.
 fn is_chunked(headers: &[httparse::Header<'_>]) -> io::Result<bool> {
-    let Some(last) = find_header(headers, "transfer-encoding").last() else {
+    let mut values = find_header(headers, "transfer-encoding").peekable();
+    if values.peek().is_none() {
         return Ok(false);
-    };
-    let final_coding = last.rsplit(|&b| b == b',').next().unwrap_or_default().trim_ascii();
-    if !final_coding.eq_ignore_ascii_case(b"chunked") {
+    }
+    let final_coding = values
+        .flat_map(|value| value.split(|&b| b == b','))
+        .map(<[u8]>::trim_ascii)
+        .filter(|coding| !coding.is_empty())
+        .last();
+    if !final_coding.is_some_and(|coding| coding.eq_ignore_ascii_case(b"chunked")) {
         return Err(invalid_data("unsupported Transfer-Encoding"));
     }
     Ok(true)
@@ -382,18 +378,11 @@ mod tests {
         }
     }
 
-    fn request_head(request_line: &str) -> RequestHead {
-        let mut parts = request_line.split(' ');
-        let (method, target, version) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
-        RequestHead {
-            method: method.to_owned(),
-            target: target.to_owned(),
-            minor_version: version.strip_prefix("HTTP/1.").unwrap().parse().unwrap(),
-        }
-    }
-
-    fn head(request_line: &str) -> RequestEvent {
-        RequestEvent::Head(request_head(request_line))
+    fn head(request_line: &str, is_head: bool) -> RequestEvent {
+        RequestEvent::Head(RequestHead {
+            request_line: request_line.to_owned(),
+            is_head,
+        })
     }
 
     /// Offset just past the first blank line in `data`.
@@ -428,15 +417,9 @@ mod tests {
         assert!(err.to_string().contains(message), "unexpected error: {err}");
     }
 
-    const CHUNKED_BODY: &[u8] = b"5;name=value\r\nhello\r\nA\r\n0123456789\r\n0\r\nX-Trailer: t\r\nX-Other: u\r\n\r\n";
-
-    #[test]
-    fn test_request_line_and_head_method() {
-        let get = request_head("GET /a?b=c HTTP/1.0");
-        assert_eq!(get.request_line(), "GET /a?b=c HTTP/1.0");
-        assert!(!get.is_head_method());
-        assert!(request_head("HEAD /a HTTP/1.1").is_head_method());
-    }
+    /// Includes whitespace before a chunk extension and before the CRLF of a size line, which RFC 9112 allows.
+    const CHUNKED_BODY: &[u8] =
+        b"5 ;name=value\r\nhello\r\nA \t\r\n0123456789\r\n0\r\nX-Trailer: t\r\nX-Other: u\r\n\r\n";
 
     #[test]
     fn test_request_with_content_length() {
@@ -444,7 +427,7 @@ mod tests {
         assert_request_events(
             data,
             &[
-                (head_end(data), head("POST /a HTTP/1.1")),
+                (head_end(data), head("POST /a HTTP/1.1", false)),
                 (data.len(), RequestEvent::End),
             ],
         );
@@ -453,30 +436,52 @@ mod tests {
     #[test]
     fn test_request_with_zero_length_body() {
         let data = b"POST /a HTTP/1.1\r\nContent-Length: 0\r\n\r\n";
-        assert_request_events(data, &[(data.len(), head("POST /a HTTP/1.1")), (data.len(), RequestEvent::End)]);
+        assert_request_events(
+            data,
+            &[
+                (data.len(), head("POST /a HTTP/1.1", false)),
+                (data.len(), RequestEvent::End),
+            ],
+        );
         let data = b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n";
-        assert_request_events(data, &[(data.len(), head("GET /a HTTP/1.1")), (data.len(), RequestEvent::End)]);
+        assert_request_events(
+            data,
+            &[
+                (data.len(), head("GET /a HTTP/1.1", false)),
+                (data.len(), RequestEvent::End),
+            ],
+        );
     }
 
     #[test]
     fn test_chunked_request_with_trailers() {
-        let mut data = b"PUT /a HTTP/1.1\r\nTransfer-Encoding: gzip, chunked\r\n\r\n".to_vec();
+        let mut data = b"PUT /a HTTP/1.1\r\nTransfer-Encoding: gzip, chunked, \r\n\r\n".to_vec();
         let head_len = data.len();
         data.extend_from_slice(CHUNKED_BODY);
-        assert_request_events(&data, &[(head_len, head("PUT /a HTTP/1.1")), (data.len(), RequestEvent::End)]);
+        assert_request_events(
+            &data,
+            &[
+                (head_len, head("PUT /a HTTP/1.1", false)),
+                (data.len(), RequestEvent::End),
+            ],
+        );
     }
 
     #[test]
     fn test_pipelined_requests() {
-        let first = b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n";
+        let first = b"GET /a?b=c HTTP/1.1\r\nHost: x\r\n\r\n";
         let second = b"POST /b HTTP/1.0\r\nContent-Length: 3\r\n\r\nabc";
-        let data = [&first[..], second].concat();
+        let third = b"HEAD /c HTTP/1.1\r\n\r\n";
+        let data = [&first[..], second, third].concat();
+        let second_end = first.len() + second.len();
         assert_request_events(
             &data,
             &[
-                (first.len(), head("GET /a HTTP/1.1")),
+                (first.len(), head("GET /a?b=c HTTP/1.1", false)),
                 (first.len(), RequestEvent::End),
-                (first.len() + head_end(second), head("POST /b HTTP/1.0")),
+                (first.len() + head_end(second), head("POST /b HTTP/1.0", false)),
+                (second_end, RequestEvent::End),
+                (data.len(), head("HEAD /c HTTP/1.1", true)),
                 (data.len(), RequestEvent::End),
             ],
         );
@@ -574,7 +579,7 @@ mod tests {
             (b"HTTP/1.1 abc OK\r\n\r\n", "malformed response head"),
             (b"HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", "invalid Content-Length"),
             (b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 2\r\n\r\n", "conflicting Content-Length"),
-            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5 \r\n", "invalid chunk size"),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5 5\r\n", "invalid chunk size"),
             (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX: y\rz", "trailer line not terminated"),
         ];
         for (data, message) in cases {
