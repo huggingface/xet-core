@@ -192,9 +192,9 @@ impl XetFileDownloadGroup {
     ///   [`XetUploadCommit::commit`](crate::xet_session::XetUploadCommit::commit).
     /// * `dest_path` – Local path where the downloaded file will be written. Parent directories are created
     ///   automatically.
-    /// * `resume` – When true, keeps the prefix of dest_path that an earlier interrupted download recorded in its
-    ///   resume log and fetches the rest, then verifies the xet hash and downloads from scratch on a mismatch. Without
-    ///   a resume log the file is downloaded in full
+    /// * `resume` – When true, writes resume log and keeps the prefix of dest_path that an earlier interrupted download
+    ///   recorded in its resume log and fetches the rest, then verifies the xet hash and downloads from scratch on a
+    ///   mismatch. Without a resume log the file is downloaded in full
     ///
     /// Returns a [`XetFileDownload`] that can be used to poll status and per-file
     /// progress without taking the GIL.

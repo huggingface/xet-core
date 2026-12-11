@@ -437,7 +437,6 @@ impl FileDownloadSession {
         resume: bool,
         id: UniqueId,
     ) -> Result<u64> {
-        let resume = resume && std::fs::metadata(write_path).is_ok_and(|m| m.len() > 0);
         let (mut total_bytes, n_bytes) = self.download_file_with_id(file_info, write_path, resume, id).await?;
 
         // A download that started from scratch truncated the file and rewrote every byte,
@@ -529,12 +528,12 @@ impl FileDownloadSession {
         let name = Arc::from(write_path.to_string_lossy().as_ref());
         self.progress.remove_item(id);
 
-        let offset = if resume {
-            std::fs::metadata(write_path).map(|f| f.len()).ok()
+        let (resume_metadata_writer, offset) = if resume {
+            self.open_resume_metadata_writer(file_info, write_path, std::fs::metadata(write_path).map(|f| f.len()).ok())
         } else {
-            None
+            (None, None)
         };
-        let (resume_metadata_writer, offset) = self.open_resume_metadata_writer(file_info, write_path, offset);
+
         let range = offset.map(FileRange::from_offset);
 
         let progress_updater = self.progress.new_item(id, name);
@@ -1238,6 +1237,141 @@ mod tests {
                 assert_eq!(n_bytes, original_data.len() as u64);
                 assert_eq!(read(&out_path).unwrap(), original_data);
                 assert!(!journal_path.exists());
+            })
+            .unwrap();
+    }
+
+    /// Metadata is created only by `resume = true` downloads, including one into a destination that
+    /// does not exist yet. A download that fails leaves its metadata behind, so failing on purpose
+    /// (the destination's parent is a regular file) exposes what a download recorded.
+    #[test]
+    fn test_download_file_records_resume_metadata_only_with_resume() {
+        let runtime = get_runtime();
+        runtime
+            .bridge_sync(async {
+                let temp = tempdir().unwrap();
+                let cas_path = temp.path().join("cas");
+                let original_data = b"Resume metadata is only written when resume is requested";
+
+                let xfi = upload_data(&cas_path, original_data).await;
+                let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
+                let session = FileDownloadSession::new(config.into(), None).await.unwrap();
+
+                let blocker = temp.path().join("blocker");
+                write(&blocker, b"not a directory").unwrap();
+                let out_path = blocker.join("output.txt");
+                let metadata_path = session.resume_metadata_path(&xfi, &out_path).unwrap();
+
+                for resume in [false, true] {
+                    session.download_file(&xfi, &out_path, resume).await.unwrap_err();
+                    assert_eq!(metadata_path.exists(), resume, "resume = {resume}");
+                }
+            })
+            .unwrap();
+    }
+
+    /// A download started from scratch with `resume = true` records every chunk it writes, so an
+    /// interruption at any point leaves a prefix the next `resume = true` call can keep.
+    #[test]
+    fn test_fresh_download_with_resume_records_chunks_and_resumes() {
+        let runtime = get_runtime();
+        runtime
+            .bridge_sync(async {
+                let temp = tempdir().unwrap();
+                let cas_path = temp.path().join("cas");
+                let original_data = multi_chunk_data(512 * 1024);
+                let file_len = original_data.len() as u64;
+
+                let xfi = upload_data(&cas_path, &original_data).await;
+                let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
+                let session = FileDownloadSession::new(config.into(), None).await.unwrap();
+
+                let out_path = temp.path().join("fresh_resume.bin");
+                let metadata_path = session.resume_metadata_path(&xfi, &out_path).unwrap();
+
+                // `download_file_with_id` skips the cleanup that follows a completed download,
+                // leaving the metadata exactly as an interruption after the last write would.
+                session
+                    .download_file_with_id(&xfi, &out_path, true, UniqueId::new())
+                    .await
+                    .unwrap();
+
+                let mut reader = ResumeMetadataReader::open(&metadata_path).unwrap();
+                assert_eq!(reader.hash(), xfi.merkle_hash().unwrap());
+                let mut chunk_lengths = Vec::new();
+                reader.read_batch(&mut chunk_lengths, usize::MAX).unwrap();
+                assert!(chunk_lengths.len() > 1, "test data must span several chunks");
+                assert_eq!(chunk_lengths.iter().map(|&l| l as u64).sum::<u64>(), file_len);
+
+                // Interrupt: keep only half the file. Resume restarts at the last recorded chunk
+                // boundary that fits in what is left.
+                let truncated_len = file_len / 2;
+                let resume_offset = chunk_lengths
+                    .iter()
+                    .scan(0u64, |end, &len| {
+                        *end += len as u64;
+                        Some(*end)
+                    })
+                    .take_while(|&end| end <= truncated_len)
+                    .last()
+                    .unwrap_or(0);
+                assert!(resume_offset > 0, "the kept half must contain a whole chunk");
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&out_path)
+                    .unwrap()
+                    .set_len(truncated_len)
+                    .unwrap();
+
+                let (id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
+
+                assert_eq!(n_bytes, file_len);
+                assert_eq!(read(&out_path).unwrap(), original_data);
+                let item = session.item_report(id).unwrap();
+                assert_eq!(item.total_bytes, file_len - resume_offset, "resume must keep the recorded prefix");
+                assert_eq!(item.total_verification_bytes_completed, file_len);
+                assert!(!metadata_path.exists());
+            })
+            .unwrap();
+    }
+
+    /// A download without `resume` records nothing, so resuming what it left behind starts over.
+    #[test]
+    fn test_download_without_resume_then_resume_downloads_in_full() {
+        let runtime = get_runtime();
+        runtime
+            .bridge_sync(async {
+                let temp = tempdir().unwrap();
+                let cas_path = temp.path().join("cas");
+                let original_data = multi_chunk_data(512 * 1024);
+                let file_len = original_data.len() as u64;
+
+                let xfi = upload_data(&cas_path, &original_data).await;
+                let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
+                let session = FileDownloadSession::new(config.into(), None).await.unwrap();
+
+                let out_path = temp.path().join("no_resume.bin");
+                let metadata_path = session.resume_metadata_path(&xfi, &out_path).unwrap();
+
+                session
+                    .download_file_with_id(&xfi, &out_path, false, UniqueId::new())
+                    .await
+                    .unwrap();
+                assert!(!metadata_path.exists());
+
+                // Interrupt: keep only half the file.
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&out_path)
+                    .unwrap()
+                    .set_len(file_len / 2)
+                    .unwrap();
+
+                let (id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
+
+                assert_eq!(n_bytes, file_len);
+                assert_eq!(read(&out_path).unwrap(), original_data);
+                assert_eq!(session.item_report(id).unwrap().total_bytes, file_len);
             })
             .unwrap();
     }

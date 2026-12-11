@@ -158,8 +158,9 @@ impl PyXetFileDownloadGroup {
     ///
     /// ``dest_path`` — local filesystem path to write the file to.
     ///
-    /// ``resume`` —  when True, keeps the prefix of dest_path that an earlier interrupted download recorded in its
-    /// resume log   and fetches the rest, then verifies the xet hash and downloads from scratch on a mismatch.
+    /// ``resume`` — when True, writes resume log and keeps the prefix of dest_path that an earlier
+    ///   interrupted download recorded in its resume log and fetches the rest, then verifies
+    ///   the xet hash and downloads from scratch on a mismatch.
     ///   Without a resume log the file is downloaded in full
     ///
     /// Returns immediately with a :class:`XetFileDownload` handle.  Call

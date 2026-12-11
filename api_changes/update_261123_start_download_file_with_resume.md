@@ -10,8 +10,8 @@
 File downloads can resume from a partial local file. The `hf-xet` API gains new methods that take a
 `resume` flag, and the old methods are deprecated without changing their signatures.
 
-Resume is driven by a **resume metadata file**: a small file, written alongside the download,
-that records the length of every chunk already written to disk. The metadata file is what makes a resumed
+Resume is driven by a **resume metadata file**: a small file, written alongside a `resume = true`
+download, that records the length of every chunk already written to disk. The metadata file is what makes a resumed
 file verifiable — a file uploaded by a different chunker cannot be re-chunked locally to reproduce
 its xet hash, so the recorded lengths are the only way to recover the chunk sequence the hash was
 built from. See "On-disk artifacts" below.
@@ -29,11 +29,17 @@ The same as `download_file_to_path` / `download_file_to_path_blocking` plus `res
 return a `XetFileDownload` handle immediately; the download runs in the background and `finish`
 waits for it. The name matches the Python method, `XetFileDownloadGroup.start_download_file`.
 
-With `resume = false`, `dest_path` is truncated to zero and rewritten, exactly as before.
+With `resume = false`, `dest_path` is truncated to zero and rewritten, exactly as before. No
+metadata is recorded, so a `resume = false` download that is interrupted cannot be resumed later;
+the next `resume = true` call for it starts from zero. Any metadata left over from an earlier
+attempt is still deleted once the download completes.
 
 With `resume = true`:
 
-- A missing or empty `dest_path` is a fresh download; the flag is dropped.
+- Every chunk written is recorded in the metadata file as the download runs, so this download can
+  itself be resumed if it is interrupted. **A download is resumable only if the interrupted attempt
+  was also started with `resume = true`.**
+- A missing or empty `dest_path` is downloaded in full, and its chunks are recorded.
 - Otherwise the session looks for the metadata belonging to this `(file hash, destination path)`
   pair. The resume point is the end of the last complete chunk recorded there that still fits
   within the file's current length. `dest_path` is truncated to that point and the download
@@ -45,8 +51,11 @@ With `resume = true`:
 - After a resume that actually appended bytes, the file's xet hash is recomputed from the
   metadata's chunk lengths and compared with `file_info`. On a mismatch, on a `ResumeMetadataError`
   raised while hashing, or if `file_info` carries a size and the file's size differs from it, a
-  warning is logged and the file is downloaded again from scratch. The check reads and hashes every byte of the file, so a resume costs a full local
-  read. Its memory use is bounded at a few tens of kilobytes regardless of file size.
+  warning is logged and the file is downloaded again from scratch. That re-download does not record
+  metadata, so if it is interrupted the next attempt starts from zero. The check reads and hashes
+  every byte of the file, so a resume costs a full local read. It reads up to 1024 recorded chunks
+  per read, so its memory use is bounded by `1024 × MAX_CHUNK_SIZE` (128 MiB) regardless of file
+  size.
 - A file that is already complete appends zero bytes and is still verified.
 
 ### Deprecated: `download_file_to_path` / `download_file_to_path_blocking`
@@ -79,6 +88,9 @@ group.start_download_file(file_info, dest_path, resume=False)
 ```
 
 Defaults to `False`, so existing calls are unaffected. `resume=True` behaves as described above.
+Because metadata is only recorded for `resume=True`, callers such as `huggingface_hub` must pass
+`resume=True` on the first attempt too, not only when retrying, for an interrupted download to be
+resumable.
 
 ## Progress accounting
 
@@ -257,7 +269,7 @@ An open-ended range starting at `offset`. `FileRange::from_offset(0)` is equival
 
 ## On-disk artifacts
 
-Resume metadata lives in a `resume_metadata` directory inside the parent of
+Resume metadata is created only by `resume = true` downloads. It lives in a `resume_metadata` directory inside the parent of
 `shard_cache_directory`, which makes it a sibling of the `shard-cache` directory in every session
 layout. One file per download:
 
@@ -272,7 +284,7 @@ The destination is mixed into the name so that two concurrent downloads of the s
 different paths do not share metadata.
 
 Format: `b"XET_RESUME_METADATA"` + a version byte (`1`) + the raw 32-byte xet hash, followed by
-big-endian `u32` chunk lengths. The header is validated on open; a mismatch truncates the file and
+native-endian `u32` chunk lengths. The header is validated on open; a mismatch truncates the file and
 starts over.
 
 A metadata file is deleted once its download completes — including the case where verification failed and
