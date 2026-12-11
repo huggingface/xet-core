@@ -387,8 +387,8 @@ impl XetFileDownloadGroupInner {
                             },
                             progress: ds.item_report(task_id),
                         }),
-                        Ok(Err(e)) => Err(XetError::TaskError(e.to_string())),
-                        Err(e) => Err(XetError::TaskError(e.to_string())),
+                        Ok(Err(e)) => Err(XetError::from(e)),
+                        Err(e) => Err(XetError::from(e)),
                     }
                 }
             }
@@ -713,7 +713,34 @@ mod tests {
             .await
             .unwrap();
         let err = group.finish().await.unwrap_err();
-        assert!(matches!(err, XetError::TaskError(_)));
+        assert!(matches!(err, XetError::DataIntegrity(_)), "unexpected error: {err:?}");
+        assert!(matches!(handle.status().unwrap(), XetTaskState::Error(_)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    // A local write failure (here ENOSPC from /dev/full) keeps its I/O category, so Python
+    // callers get an OSError rather than a generic task error.
+    async fn test_download_write_failure_maps_to_io() {
+        let temp = tempdir().unwrap();
+        let session = XetSessionBuilder::new().build().unwrap();
+        let endpoint = format!("local://{}", temp.path().join("cas").display());
+        let file_info = upload_bytes(&session, &endpoint, b"no space left", "full.bin").await.unwrap();
+
+        let group = session
+            .new_file_download_group()
+            .unwrap()
+            .with_endpoint(&endpoint)
+            .build()
+            .await
+            .unwrap();
+        let handle = group
+            .download_file_to_path(file_info, PathBuf::from("/dev/full"))
+            .await
+            .unwrap();
+        let err = group.finish().await.unwrap_err();
+        assert!(matches!(err, XetError::Io(_)), "unexpected error: {err:?}");
+        assert!(err.to_string().contains("No space left on device"), "unexpected message: {err}");
         assert!(matches!(handle.status().unwrap(), XetTaskState::Error(_)));
     }
 
