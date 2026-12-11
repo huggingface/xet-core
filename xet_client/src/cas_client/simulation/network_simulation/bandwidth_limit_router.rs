@@ -1,4 +1,4 @@
-//! TCP proxy that enforces bandwidth, latency, and optional connection drop.
+//! TCP proxy that enforces bandwidth, latency, and optional connection drop, or injects per-request faults.
 //!
 //! Centered on [`NetworkSimulationProxy`]: one struct holds profile state, limiters,
 //! and provider. Refill and accept loops take `Arc<Self>` and check a shared
@@ -17,7 +17,8 @@ use tokio::sync::{Mutex, Semaphore};
 use tokio::time::{Instant, interval, sleep, sleep_until};
 use xet_runtime::utils::ClosureGuard;
 
-use super::network_profile::{NetworkConfig, NetworkProfile};
+use super::fault_injection::{FaultInjector, proxy_with_faults};
+use super::network_profile::{NetworkConfig, NetworkProfile, NetworkProfileOptions};
 use crate::error::{ClientError, Result};
 
 const BUF_SIZE: usize = 65536;
@@ -45,6 +46,8 @@ pub struct NetworkSimulationProxy {
     download_limiter: Arc<Semaphore>,
     upstream: String,
     listener: Mutex<Option<TcpListener>>,
+    /// When set, connections bypass bandwidth/latency simulation and go through [`proxy_with_faults`].
+    fault_injector: Option<FaultInjector>,
 }
 
 impl fmt::Debug for NetworkSimulationProxy {
@@ -64,6 +67,20 @@ impl Drop for NetworkSimulationProxy {
 impl NetworkSimulationProxy {
     /// Build the proxy, bind the listener, and return `(Arc<Self>, listen_address)`.
     pub async fn new(upstream_endpoint: String, network_profile: NetworkProfile) -> Result<(Arc<Self>, String)> {
+        Self::build(upstream_endpoint, network_profile, None).await
+    }
+
+    /// Build a proxy that applies `fault_injector`'s rules to each request instead of simulating bandwidth, latency,
+    /// or drops, and return `(Arc<Self>, listen_address)`. No refill loop is needed.
+    pub async fn with_faults(upstream_endpoint: String, fault_injector: FaultInjector) -> Result<(Arc<Self>, String)> {
+        Self::build(upstream_endpoint, NetworkProfileOptions::new().build(), Some(fault_injector)).await
+    }
+
+    async fn build(
+        upstream_endpoint: String,
+        network_profile: NetworkProfile,
+        fault_injector: Option<FaultInjector>,
+    ) -> Result<(Arc<Self>, String)> {
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(map_proxy_err)?;
         let listen_addr = listener.local_addr().map_err(map_proxy_err)?;
         let listen_str = format!("127.0.0.1:{}", listen_addr.port());
@@ -83,6 +100,7 @@ impl NetworkSimulationProxy {
             download_limiter: Arc::new(Semaphore::new(0)),
             upstream: upstream_endpoint,
             listener: Mutex::new(Some(listener)),
+            fault_injector,
         });
         Ok((proxy, listen_str))
     }
@@ -185,6 +203,9 @@ impl NetworkSimulationProxy {
             return Ok(());
         }
         let upstream_stream = TcpStream::connect(self.upstream.as_str()).await?;
+        if let Some(injector) = &self.fault_injector {
+            return proxy_with_faults(client, upstream_stream, injector.clone()).await;
+        }
         let (client_read, client_write) = client.into_split();
         let (upstream_read, upstream_write) = upstream_stream.into_split();
         let latency = (profile.latency, profile.jitter);
