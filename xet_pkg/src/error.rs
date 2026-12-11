@@ -301,7 +301,6 @@ impl From<tokio_with_wasm::alias::task::JoinError> for XetError {
     }
 }
 
-
 impl From<tokio::sync::AcquireError> for XetError {
     fn from(e: tokio::sync::AcquireError) -> Self {
         XetError::Cancelled(format!("Semaphore closed: {e}"))
