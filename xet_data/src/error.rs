@@ -10,6 +10,7 @@ use xet_client::cas_client::auth::AuthError;
 use xet_core_structures::CoreError;
 use xet_core_structures::merklehash::DataHashError;
 use xet_runtime::RuntimeError;
+#[cfg(not(target_family = "wasm"))]
 use xet_runtime::core::par_utils::ParutilsError;
 use xet_runtime::utils::errors::SingleflightError;
 
@@ -51,11 +52,7 @@ pub enum DataError {
     ClientError(#[from] ClientError),
 
     #[error("Subtask scheduling error: {0}")]
-    JoinError(#[from] tokio::task::JoinError),
-
-    #[cfg(target_family = "wasm")]
-    #[error("Subtask scheduling error (wasm): {0}")]
-    WasmTaskJoinError(#[from] tokio_with_wasm::task::JoinError),
+    JoinError(#[from] tokio_with_wasm::alias::task::JoinError),
 
     #[error("Non-small file not cleaned: {0}")]
     FileNotCleanedError(#[from] FromUtf8Error),
@@ -111,6 +108,7 @@ impl From<SingleflightError<DataError>> for DataError {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl From<ParutilsError<DataError>> for DataError {
     fn from(value: ParutilsError<DataError>) -> Self {
         match value {
