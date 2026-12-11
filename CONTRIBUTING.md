@@ -41,8 +41,9 @@ There are several ways you can contribute to xet-core:
 
 ## Fixing outstanding issues
 
-If you notice an issue with the existing code and have a fix in mind, feel free to [start contributing](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/creating-a-pull-request) and open
-a Pull Request!
+If you run into an issue while using xet-core and have a fix in mind, feel free to [start contributing](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/creating-a-pull-request) and open
+a Pull Request! Please tell us about the real-world problem your fix solves: pull requests based only on static analysis
+of the code will usually be closed (see [Did you find the bug through static analysis?](#did-you-find-the-bug-through-static-analysis)).
 
 ## Submitting a bug-related issue or feature request
 
@@ -61,10 +62,23 @@ library itself, and not your code.
 Once you've confirmed the bug hasn't already been reported, please include the following information in your issue so 
 we can quickly resolve it:
 
+* **How you found the bug**: did you hit it while using xet-core in a real-life situation (briefly describe the use
+  case), or did you find it through static code analysis (reading the code, or running an AI agent or analysis tool on it)?
 * Your **OS type and version**, as well as your environment versions (versions of rust, python, and dependencies).
 * A short, self-contained, code snippet that allows us to reproduce the bug.
 * The *full* traceback if an exception is raised.
 * Attach any other additional information, like screenshots, you think may help.
+
+### Did you find the bug through static analysis?
+
+Reading the code (or running an AI agent or analysis tool on it) will always surface some theoretical edge cases, but
+fixing them adds review and maintenance cost for little benefit to the people who use xet-core. That's why **issues and
+pull requests that come only from a static analysis of the codebase, with no real-world failure behind them, will
+usually be closed.**
+
+We are much more interested in the problems you actually run into while using xet-core, whether directly or through
+`huggingface_hub`, `hf_xet` or `git-xet`. Tell us what you were doing, what went wrong and how it affected you: those
+are the reports that keep xet-core robust and reliable.
 
 ### Do you want a new feature?
 
