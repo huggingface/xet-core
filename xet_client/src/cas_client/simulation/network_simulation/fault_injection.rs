@@ -8,6 +8,7 @@
 //! with no request awaiting a response.
 
 use std::io::{self, ErrorKind};
+use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 
@@ -170,8 +171,9 @@ struct PendingResponse {
 /// The two directions are copied concurrently, so a response that starts before its request is fully sent cannot
 /// block the request. A request's rule is matched once its head has arrived, before any of the request is forwarded.
 /// Resets the client connection and returns an [`io::ErrorKind::InvalidData`] error for messages that
-/// [`super::http_framing`] rejects and for response bytes that arrive with no request awaiting a response; other I/O
-/// errors also reset the client connection.
+/// [`super::http_framing`] rejects and for response bytes that arrive with no request awaiting a response. A failed
+/// upstream write only stops the request direction (see [`forward_request_bytes`]); other I/O errors reset the client
+/// connection.
 pub(super) async fn proxy_with_faults(
     client: TcpStream,
     upstream: TcpStream,
@@ -249,8 +251,10 @@ async fn forward_requests(
             data = rest;
             if !in_body {
                 held_head.extend_from_slice(consumed);
-            } else if forward_request_bytes(upstream, consumed, &mut limit, injector).await? {
-                return Ok(Some(Fault::Reset));
+            } else if let ControlFlow::Break(outcome) =
+                forward_request_bytes(upstream, consumed, &mut limit, injector).await
+            {
+                return Ok(outcome);
             }
             match event {
                 None => break,
@@ -276,8 +280,10 @@ async fn forward_requests(
                         _ => None,
                     };
                     let head_bytes = std::mem::take(&mut held_head);
-                    if forward_request_bytes(upstream, &head_bytes, &mut limit, injector).await? {
-                        return Ok(Some(Fault::Reset));
+                    if let ControlFlow::Break(outcome) =
+                        forward_request_bytes(upstream, &head_bytes, &mut limit, injector).await
+                    {
+                        return Ok(outcome);
                     }
                 },
             }
@@ -285,26 +291,31 @@ async fn forward_requests(
     }
 }
 
-/// Forwards `data` upstream, but no more than `limit` still lets through. Returns true, after recording the rule as
-/// applied, once the limit is reached.
+/// Forwards `data` upstream, but no more than `limit` still lets through. Breaks with [`Fault::Reset`], after recording
+/// the rule as applied, once the limit is reached.
+///
+/// Breaks with no fault if the upstream write fails: a server that answers before reading the whole request and then
+/// closes makes later writes fail, and the response direction must still deliver that answer, so the request direction
+/// stops without resetting the client.
 async fn forward_request_bytes(
     upstream: &mut OwnedWriteHalf,
     data: &[u8],
     limit: &mut Option<(FaultRuleId, u64)>,
     injector: &FaultInjector,
-) -> io::Result<bool> {
+) -> ControlFlow<Option<Fault>> {
+    let allowed = limit.map_or(data.len() as u64, |(_, remaining)| remaining.min(data.len() as u64));
+    if upstream.write_all(&data[..allowed as usize]).await.is_err() {
+        return ControlFlow::Break(None);
+    }
     let Some((id, remaining)) = limit else {
-        upstream.write_all(data).await?;
-        return Ok(false);
+        return ControlFlow::Continue(());
     };
-    let allowed = (*remaining).min(data.len() as u64);
-    upstream.write_all(&data[..allowed as usize]).await?;
     *remaining -= allowed;
     if *remaining > 0 {
-        return Ok(false);
+        return ControlFlow::Continue(());
     }
     injector.record_applied(*id);
-    Ok(true)
+    ControlFlow::Break(Some(Fault::Reset))
 }
 
 /// Copies responses from upstream to the client, starting the next [`PendingResponse`] at the first byte of each
@@ -956,5 +967,45 @@ mod tests {
         assert_eq!(err.map(|e| e.kind()), Some(ErrorKind::ConnectionReset));
         assert_eq!(received.recv().await, Some(first.len()));
         assert_eq!(injector.fired_count(id), 1);
+    }
+
+    /// Regression test: an upstream that answers before reading the whole request body and then closes makes the
+    /// proxy's upstream writes fail, which must not keep that answer from the client.
+    #[tokio::test]
+    async fn test_early_response_then_upstream_close_reaches_client() {
+        const EARLY: &[u8] = b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        const LEN: usize = 16 * 1024 * 1024;
+        let upstream = start_upstream_with(|mut stream| async move {
+            read_head(&mut stream).await;
+            stream.write_all(EARLY).await.unwrap();
+        })
+        .await;
+        let mut client = TcpStream::connect(start_proxy(upstream, FaultInjector::new()).await)
+            .await
+            .unwrap();
+        let (mut client_read, mut client_write) = client.split();
+
+        let mut request = format!("POST /up HTTP/1.1\r\nHost: test\r\nContent-Length: {LEN}\r\n\r\n").into_bytes();
+        request.extend(std::iter::repeat_n(b'q', LEN));
+        let write = async {
+            let _ = client_write.write_all(&request).await;
+        };
+        let read = async {
+            let mut received = Vec::new();
+            let mut buf = vec![0u8; 4096];
+            loop {
+                match client_read.read(&mut buf).await {
+                    Ok(0) | Err(_) => return received,
+                    Ok(n) => received.extend_from_slice(&buf[..n]),
+                }
+            }
+        };
+        let ((), received) = tokio::time::timeout(Duration::from_secs(30), async { tokio::join!(write, read) })
+            .await
+            .unwrap();
+        // Windows discards received-but-unread data when an RST arrives, as it would without the proxy.
+        if cfg!(not(windows)) {
+            assert_eq!(received, EARLY);
+        }
     }
 }
