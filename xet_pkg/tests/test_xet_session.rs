@@ -575,7 +575,7 @@ async fn async_download_invalid_hash_fails() {
         .await
         .unwrap();
     let err = group.finish().await.unwrap_err();
-    assert!(matches!(err, SessionError::TaskError(_)));
+    assert!(matches!(err, SessionError::DataIntegrity(_)));
     assert!(matches!(handle.status().unwrap(), XetTaskState::Error(_)));
 }
 

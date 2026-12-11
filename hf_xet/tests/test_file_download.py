@@ -5,6 +5,10 @@ Not covered here (require a real CAS server):
   - token, token_refresh_url, custom_headers kwargs
 """
 
+import os
+
+import pytest
+
 import hf_xet
 from conftest import upload_bytes_get_info, upload_file_get_info, upload_stream_get_info
 
@@ -103,6 +107,14 @@ class TestFileDownloadGroup:
             raised = True
         assert raised
 
+    @pytest.mark.skipif(not os.path.exists("/dev/full"), reason="requires /dev/full")
+    def test_write_failure_raises_os_error(self, endpoint):
+        info = upload_bytes_get_info(endpoint, os.urandom(1 << 20))
+        group = hf_xet.XetSession().new_file_download_group(endpoint=endpoint)
+        group.start_download_file(info, "/dev/full")
+        with pytest.raises(OSError, match="No space left on device"):
+            group.wait_to_finish()
+
 
 # ── XetFileDownload handle ────────────────────────────────────────────────────
 
@@ -135,5 +147,3 @@ class TestFileDownloadHandle:
         h = group.start_download_file(info, str(tmp_path / "out.bin"))
         assert h.task_id() is not None
         group.wait_to_finish()
-
-
