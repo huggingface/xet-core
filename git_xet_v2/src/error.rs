@@ -7,7 +7,7 @@ use xet_client::ClientError;
 use crate::{MAX_POINTER_SIZE, PointerError};
 
 #[derive(Error, Debug)]
-pub enum GitHfError {
+pub enum GitXetError {
     #[error("Invalid filter protocol: {0}")]
     FilterProtocol(String),
 
@@ -83,9 +83,9 @@ fn invalid_pointer_advice(error: &PointerError) -> String {
     }
 }
 
-pub type Result<T> = std::result::Result<T, GitHfError>;
+pub type Result<T> = std::result::Result<T, GitXetError>;
 
-impl From<GitExtensionError> for GitHfError {
+impl From<GitExtensionError> for GitXetError {
     fn from(error: GitExtensionError) -> Self {
         match error {
             GitExtensionError::CommandFailed { reason, source } => Self::CommandFailed { reason, source },

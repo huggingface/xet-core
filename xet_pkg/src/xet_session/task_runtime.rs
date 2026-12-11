@@ -93,6 +93,20 @@ impl TaskRuntime {
         Ok(child)
     }
 
+    /// Drops references to children that no longer exist.
+    ///
+    /// [`child`](Self::child) never prunes, so a parent that outlives many short-lived children (the session
+    /// root, a stream group) calls this before adding one to keep its child list bounded.
+    pub(super) fn prune_children(&self) -> Result<(), XetError> {
+        self.children.lock()?.retain(|weak| weak.strong_count() > 0);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn child_count(&self) -> Result<usize, XetError> {
+        Ok(self.children.lock()?.len())
+    }
+
     pub(super) fn status(&self) -> Result<XetTaskState, XetError> {
         Ok(self.state.lock()?.clone())
     }

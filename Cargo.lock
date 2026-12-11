@@ -1708,7 +1708,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "git_hf"
+name = "git_xet"
+version = "0.2.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "clap",
+ "git-url-parse",
+ "git2",
+ "git_extension_common",
+ "hf-xet",
+ "http",
+ "rust-netrc",
+ "serde",
+ "serde_json",
+ "serial_test",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "xet-client",
+ "xet-data",
+ "xet-runtime",
+]
+
+[[package]]
+name = "git_xet_v2"
 version = "0.1.0-dev"
 dependencies = [
  "anyhow",
@@ -1732,30 +1756,6 @@ dependencies = [
  "xet-data",
  "xet-runtime",
  "xet_pointer_file",
-]
-
-[[package]]
-name = "git_xet"
-version = "0.2.1"
-dependencies = [
- "anyhow",
- "async-trait",
- "clap",
- "git-url-parse",
- "git2",
- "git_extension_common",
- "hf-xet",
- "http",
- "rust-netrc",
- "serde",
- "serde_json",
- "serial_test",
- "tempfile",
- "thiserror 2.0.18",
- "tokio",
- "xet-client",
- "xet-data",
- "xet-runtime",
 ]
 
 [[package]]
@@ -1883,7 +1883,7 @@ checksum = "e712f64ec3850b98572bffac52e2c6f282b29fe6c5fa6d42334b30be438d95c1"
 
 [[package]]
 name = "hf-xet"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5854,7 +5854,7 @@ checksum = "9edde0db4769d2dc68579893f2306b26c6ecfbe0ef499b013d731b7b9247e0b9"
 
 [[package]]
 name = "xet-client"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "anyhow",
  "approx",
@@ -5904,7 +5904,7 @@ dependencies = [
 
 [[package]]
 name = "xet-core-structures"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5942,7 +5942,7 @@ dependencies = [
 
 [[package]]
 name = "xet-data"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5979,7 +5979,7 @@ dependencies = [
 
 [[package]]
 name = "xet-runtime"
-version = "1.8.1"
+version = "1.8.2"
 dependencies = [
  "anyhow",
  "async-trait",

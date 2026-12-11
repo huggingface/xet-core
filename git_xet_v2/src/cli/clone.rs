@@ -1,7 +1,7 @@
-//! `git hf clone`: clones a repository and, if it uses the `hf` filter, sets up git-hf in it and
+//! `git hf clone`: clones a repository and, if it uses the `xet` filter, sets up git-hf in it and
 //! materializes its Xet files.
 //!
-//! Git's own `git clone` does the cloning, with the `hf` filter registered for that one command only
+//! Git's own `git clone` does the cloning, with the `xet` filter registered for that one command only
 //! (`git -c`, saved in no config), so its checkout writes the pointer files unchanged whether or not
 //! git-hf is installed globally. All arguments pass to Git as given. Git starts the filter only for a
 //! repository whose attributes use it, and the filter then reports that worktree's location. This
@@ -19,7 +19,7 @@ use super::install::{self, PROCESS, PROCESS_KEY, REQUIRED_KEY};
 use super::pull;
 use crate::constants::{CLONE_REPORT_ENV, GIT_HF_PROGRAM};
 use crate::utils::path_from_bytes;
-use crate::{GitHfError, Result};
+use crate::{GitXetError, Result};
 
 pub(super) fn run(git_args: &[OsString]) -> Result<()> {
     let report = tempfile::NamedTempFile::new()?;
@@ -56,7 +56,7 @@ pub(super) fn run(git_args: &[OsString]) -> Result<()> {
     let mut failed = Vec::new();
     for worktree in worktrees {
         let set_up = std::env::set_current_dir(&worktree)
-            .map_err(GitHfError::from)
+            .map_err(GitXetError::from)
             .and_then(|()| install::local())
             .and_then(|()| pull::run(None, false));
         if let Err(error) = set_up {
@@ -67,7 +67,7 @@ pub(super) fn run(git_args: &[OsString]) -> Result<()> {
     if failed.is_empty() {
         return Ok(());
     }
-    Err(GitHfError::CommandFailed {
+    Err(GitXetError::CommandFailed {
         reason: format!(
             "these worktrees hold pointer checkouts; run `{GIT_HF_PROGRAM} install --local` and `{GIT_HF_PROGRAM} \
              pull` in each to retry:\n{}",

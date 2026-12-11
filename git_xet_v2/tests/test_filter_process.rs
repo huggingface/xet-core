@@ -5,7 +5,7 @@ use anyhow::Result;
 use git_extension_common::GitRepo;
 use git_extension_common::process_wrapping::{run_git_captured, run_git_captured_with_input_and_output};
 use git_extension_common::test_utils::TestRepo;
-use git_hf::XetPointer;
+use git_xet_v2::XetPointer;
 use serial_test::serial;
 use xet_core_structures::metadata_shard::streaming_shard::MDBMinimalShard;
 use xet_core_structures::xorb_object::XorbObject;
@@ -15,9 +15,9 @@ use xet_core_structures::xorb_object::XorbObject;
 fn git_add_checkout_and_staged_reconstruction() -> Result<()> {
     let repo = TestRepo::new("main")?;
     let binary = env!("CARGO_BIN_EXE_git-hf").replace('\'', "'\\''");
-    repo.set_config("filter.hf.process", &format!("'{binary}' filter-process --smudge-passthrough"))?;
-    repo.set_config("filter.hf.required", "true")?;
-    fs::write(repo.path().join(".gitattributes"), "* filter=hf -text\n.gitattributes filter=\n")?;
+    repo.set_config("filter.xet.process", &format!("'{binary}' filter-process --smudge-passthrough"))?;
+    repo.set_config("filter.xet.required", "true")?;
+    fs::write(repo.path().join(".gitattributes"), "* filter=xet -text\n.gitattributes filter=\n")?;
     let mut data = vec![b'a'; 150000];
     data[0] = 0;
     fs::write(repo.path().join("large"), &data)?;
@@ -98,9 +98,9 @@ fn finalize_failure_is_reported_and_recoverable_per_worktree() -> Result<()> {
 
     let repo = TestRepo::new("main")?;
     let binary = env!("CARGO_BIN_EXE_git-hf").replace('\'', "'\\''");
-    repo.set_config("filter.hf.process", &format!("'{binary}' filter-process --smudge-passthrough"))?;
-    repo.set_config("filter.hf.required", "true")?;
-    fs::write(repo.path().join(".gitattributes"), "* filter=hf -text\n.gitattributes filter=\n")?;
+    repo.set_config("filter.xet.process", &format!("'{binary}' filter-process --smudge-passthrough"))?;
+    repo.set_config("filter.xet.required", "true")?;
+    fs::write(repo.path().join(".gitattributes"), "* filter=xet -text\n.gitattributes filter=\n")?;
     let mut data = vec![b'a'; 150000];
     data[0] = 0;
     fs::write(repo.path().join("large"), &data)?;
@@ -181,7 +181,7 @@ fn git_push_runs_git_hf_from_an_existing_hook() -> Result<()> {
     let out = String::from_utf8(out)?;
     assert!(!out.contains("left unchanged"), "{out}");
     assert_eq!(fs::read_to_string(hooks.join("pre-push"))?, hook);
-    fs::write(repo.path().join(".gitattributes"), "* filter=hf -text\n.gitattributes filter=\n")?;
+    fs::write(repo.path().join(".gitattributes"), "* filter=xet -text\n.gitattributes filter=\n")?;
 
     let remote = tempfile::tempdir()?;
     run_git_captured(remote.path(), "init", ["--bare", "-q"])?;

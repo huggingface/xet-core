@@ -11,7 +11,7 @@ use crate::auth::resolve_credential;
 use crate::constants::GIT_HF_PROGRAM;
 use crate::push::{parse_updates, plan_push, release_uploaded, token_reference, upload};
 use crate::staging::staging_dir;
-use crate::{GitHfError, Result, cas_token};
+use crate::{GitXetError, Result, cas_token};
 
 /// Uploads the staged data newly referenced by the pushed refs and removes it from staging.
 /// Everything before the upload is local, so pushes that reference no staged data never contact
@@ -31,7 +31,7 @@ pub(super) fn run(_remote: &str, location: &OsStr) -> Result<()> {
 
     // The location may embed a token, so messages show it only redacted.
     let invalid_url = |location: &str, detail: Option<String>| {
-        GitHfError::InvalidGitUrl(format!(
+        GitXetError::InvalidGitUrl(format!(
             "{location} is not a valid repository URL{}",
             detail.map(|detail| format!(" ({detail})")).unwrap_or_default()
         ))
@@ -52,8 +52,8 @@ pub(super) fn run(_remote: &str, location: &OsStr) -> Result<()> {
         let cas = cas_token::connect(&ctx, &url, reference, Operation::Upload, credential.helper(), &session_id)
             .await
             .map_err(|error| match credential.describe_failure(&error, &url, Operation::Upload) {
-                Some(message) => GitHfError::Auth(message),
-                None => GitHfError::Client(error),
+                Some(message) => GitXetError::Auth(message),
+                None => GitXetError::Client(error),
             })?;
         let cache = TranslatorConfig::new(
             &ctx,
@@ -68,7 +68,7 @@ pub(super) fn run(_remote: &str, location: &OsStr) -> Result<()> {
         )?
         .shard_cache_directory;
         let summary = upload(cas.client, &ctx.config.data.default_prefix, &staging, &plan, &cache).await?;
-        Ok::<_, GitHfError>((summary, plan, staging))
+        Ok::<_, GitXetError>((summary, plan, staging))
     })??;
     eprintln!(
         "{GIT_HF_PROGRAM}: uploaded {} xorbs ({} bytes) and registered {} files",

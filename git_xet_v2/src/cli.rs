@@ -30,9 +30,9 @@ enum Command {
     /// Explain automatic selection of files for Xet storage.
     #[command(hide = true)]
     Track,
-    /// Register the required hf process filter; --local also installs the pre-push hook.
+    /// Register the required xet process filter; --local also installs the pre-push hook.
     Install(InstallArgs),
-    /// Remove hf filter configuration; --local also removes the pre-push hook.
+    /// Remove xet filter configuration; --local also removes the pre-push hook.
     Uninstall(UninstallArgs),
     /// Clone a V2 repository and materialize its Xet files.
     Clone(CloneArgs),

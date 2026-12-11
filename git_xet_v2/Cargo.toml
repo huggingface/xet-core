@@ -1,5 +1,5 @@
 [package]
-name = "git_hf"
+name = "git_xet_v2"
 version = "0.1.0-dev"
 edition = "2024"
 publish = false

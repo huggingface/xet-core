@@ -10,7 +10,7 @@ members = [
 
     # Top-level crates (not published as packages)
     "git_xet",
-    "git_hf",
+    "git_xet_v2",
     "git_extension_common",
     "xet_pointer_file",
 ]
@@ -23,7 +23,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "1.8.1"
+version = "1.8.2"
 edition = "2024"
 license = "Apache-2.0"
 homepage = "https://github.com/huggingface/xet-core"

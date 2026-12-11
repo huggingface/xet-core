@@ -24,7 +24,7 @@ use crate::constants::GIT_HF_PROGRAM;
 use crate::hook::ensure_installed;
 use crate::staging::{StagedDedupSource, StagingClient, lock_shared, staging_dir};
 use crate::utils::path_from_bytes;
-use crate::{GitHfError, Result, cas_token};
+use crate::{GitXetError, Result, cas_token};
 
 pub(crate) struct CleanSession {
     pub(crate) ctx: XetContext,
@@ -51,7 +51,7 @@ impl CleanSessionState {
         let path = path_from_bytes(pathname);
         self.files
             .lock()
-            .map_err(|_| GitHfError::Internal("Clean session path lock poisoned".into()))?
+            .map_err(|_| GitXetError::Internal("Clean session path lock poisoned".into()))?
             .push(path);
         Ok(())
     }
@@ -98,7 +98,7 @@ impl CleanSession {
             let repo = GitRepo::open_from_cur_dir()?;
             let worktree = repo
                 .worktree_dir()?
-                .ok_or_else(|| GitHfError::NotSupported("Cleaning requires a worktree".into()))?;
+                .ok_or_else(|| GitXetError::NotSupported("Cleaning requires a worktree".into()))?;
             // Staged data reaches the Hub only through the pre-push hook. A failure here must not block
             // `git add`: without the hook, the server rejects pushes of unbacked pointers.
             match ensure_installed(&worktree) {
@@ -180,7 +180,7 @@ impl CleanSession {
         let files = state
             .files
             .lock()
-            .map_err(|_| GitHfError::Internal("Clean session path lock poisoned".into()))?;
+            .map_err(|_| GitXetError::Internal("Clean session path lock poisoned".into()))?;
         Err(finalize_failure(&error, &state.staging, &state.worktree, &files))
     }
 
@@ -219,9 +219,9 @@ fn finalize_failure(
     staging: &std::path::Path,
     worktree: &std::path::Path,
     files: &[PathBuf],
-) -> GitHfError {
+) -> GitXetError {
     let files: String = files.iter().map(|path| format!("  {}\n", path.display())).collect();
-    GitHfError::Staging(format!(
+    GitXetError::Staging(format!(
         "could not write the data of newly staged files to {}: {error}\nThese files in {} are staged as \
          pointers without their data:\n{files}Fix the error above, then run `git add --renormalize -- <paths>` \
          in {} to stage these files again. The Hub rejects pushes containing pointers whose data is missing.",
@@ -243,7 +243,7 @@ mod tests {
     use xet_runtime::utils::CwdGuard;
 
     use super::*;
-    use crate::{GitHfError, HexHash, PointerError, XetPointer};
+    use crate::{GitXetError, HexHash, PointerError, XetPointer};
 
     // The staging directory a session uses: its scratch directory is created there.
     fn staging_root(session: &CleanSession) -> anyhow::Result<std::path::PathBuf> {
@@ -282,7 +282,7 @@ mod tests {
         let pointers = std::thread::scope(|scope| {
             let first = scope.spawn(|| session.clean(&vec![0; BINARY_LIMIT + 1]));
             let second = scope.spawn(|| session.clean(&vec![1; BINARY_LIMIT + 1]));
-            Ok::<_, GitHfError>([first.join().unwrap()?, second.join().unwrap()?])
+            Ok::<_, GitXetError>([first.join().unwrap()?, second.join().unwrap()?])
         })?;
         assert_ne!(pointers[0], pointers[1]);
         let root = staging_root(&session)?;
@@ -362,7 +362,7 @@ mod tests {
         fs::rename(root.join("xorbs"), root.join("saved-xorbs"))?;
         fs::write(root.join("xorbs"), b"not a directory")?;
         // The pointer above is unbacked: the error names its cause and file, and no shard records it.
-        let Err(GitHfError::Staging(message)) = cleaner.finish_blocking() else {
+        let Err(GitXetError::Staging(message)) = cleaner.finish_blocking() else {
             panic!("expected a staging error");
         };
         assert!(message.contains(&format!("to {}: ", root.display())), "{message}");
@@ -387,7 +387,7 @@ mod tests {
         let broken = crlf.replace("size 42", "size x");
         assert!(matches!(
             cleaner.clean(broken.as_bytes()),
-            Err(GitHfError::InvalidPointer {
+            Err(GitXetError::InvalidPointer {
                 source: PointerError::InvalidSize,
                 ..
             })
