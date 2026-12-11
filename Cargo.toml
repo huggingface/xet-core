@@ -67,7 +67,7 @@ futures-util = "0.3"
 gearhash = "0.1.4"
 getrandom = { version = "0.4", features = ["wasm_js"] }
 git-url-parse = "0.4"
-git2 = "0.21"
+git2 = { version = "0.21", features = ["unstable-sha256"] }
 half = "2.7"
 heapify = "0.2"
 redb = "3.1"
