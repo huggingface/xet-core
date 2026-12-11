@@ -77,8 +77,8 @@ pull requests that come only from a static analysis of the codebase, with no rea
 usually be closed.**
 
 We are much more interested in the problems you actually run into while using xet-core, whether directly or through
-`huggingface_hub`, `hf_xet` or `git-xet`. Tell us what you were doing, what went wrong and how it affected you: those
-are the reports that keep xet-core robust and reliable.
+`huggingface-hub`, `hf-hub`, `hf-xet` or `git-xet`. Tell us what you were doing, what went wrong and how it affected
+you: those are the reports that keep xet-core robust and reliable.
 
 ### Do you want a new feature?
 

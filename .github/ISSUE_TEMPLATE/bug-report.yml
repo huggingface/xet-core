@@ -19,7 +19,7 @@ body:
     attributes:
       label: How did you find this bug?
       description: |
-        Did you hit it while using xet-core in a real-life situation (directly, or through `huggingface_hub`, `hf_xet` or `git-xet`)? Briefly describe what you were doing and how the bug affected you.
+        Did you hit it while using xet-core in a real-life situation (directly, or through `huggingface-hub`, `hf-hub`, `hf-xet` or `git-xet`)? Briefly describe what you were doing and how the bug affected you.
 
         If you found it through static code analysis (reading the code, or running an AI agent or analysis tool on it), please say so. Issues that come only from static analysis will usually be closed, see [CONTRIBUTING.md](https://github.com/huggingface/xet-core/blob/main/CONTRIBUTING.md#did-you-find-the-bug-through-static-analysis).
       placeholder: I was uploading a large dataset with hf upload when...
