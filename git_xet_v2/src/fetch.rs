@@ -91,7 +91,7 @@ pub(crate) async fn fetch_files(
             let _permit = permit;
             let info = XetFileInfo::new(pointer.hash.as_str().to_owned(), pointer.size);
             session.download_file(&info, &temp, false).await?;
-            Ok::<_, GitHfError>((pointer, temp))
+            Ok::<_, GitXetError>((pointer, temp))
         });
         while let Some(result) = tasks.try_join_next() {
             publish(result, cache, &mut summary)?;

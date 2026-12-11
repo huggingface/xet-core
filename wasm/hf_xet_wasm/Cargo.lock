@@ -3146,6 +3146,7 @@ name = "xet-data"
 version = "1.8.2"
 dependencies = [
  "async-trait",
+ "bytemuck",
  "bytes",
  "gearhash",
  "http",

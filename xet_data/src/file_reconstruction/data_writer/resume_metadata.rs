@@ -1,9 +1,9 @@
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use xet_core_structures::merklehash::MerkleHash;
-use xet_core_structures::utils::serialization_utils::{read_hash, read_u8, write_hash, write_u8};
+use xet_core_structures::utils::serialization_utils::{read_hash, read_u8};
 use xet_core_structures::xorb_object::constants::MAX_CHUNK_SIZE;
 
 #[derive(thiserror::Error, Debug)]
@@ -25,15 +25,15 @@ pub const RESUME_METADATA_VERSION: u8 = 1;
 // prefix + version + 32-byte hash
 pub const RESUME_METADATA_HEADER_LEN: usize = RESUME_METADATA_PREFIX.len() + 1 + 32;
 
-/// Width of one chunk-length record: a big-endian `u32`.
+/// Width of one chunk-length record: a native-endian `u32`.
 pub const RESUME_METADATA_RECORD_LEN: usize = size_of::<u32>();
 
 /// Records the chunk boundaries needed to recompute a file's xet hash.
 ///
 /// The file starts with [`RESUME_METADATA_PREFIX`], a version byte,
-/// and the raw 32-byte xet hash, followed by big-endian `u32` chunk lengths.
+/// and the raw 32-byte xet hash, followed by native-endian `u32` chunk lengths.
 pub struct ResumeMetadataWriter {
-    writer: BufWriter<File>,
+    writer: File,
 }
 
 struct ResumeMetadataHeader {
@@ -63,9 +63,13 @@ impl ResumeMetadataHeader {
     }
 
     fn write_to(&self, writer: &mut impl Write) -> Result<(), ResumeMetadataError> {
-        writer.write_all(RESUME_METADATA_PREFIX)?;
-        write_u8(writer, self.version)?;
-        Ok(write_hash(writer, &self.hash)?)
+        let mut header = [0u8; RESUME_METADATA_HEADER_LEN];
+        let (prefix, rest) = header.split_at_mut(RESUME_METADATA_PREFIX.len());
+        let (version, hash) = rest.split_at_mut(1);
+        prefix.copy_from_slice(RESUME_METADATA_PREFIX);
+        version[0] = self.version;
+        hash.copy_from_slice(self.hash.as_bytes());
+        Ok(writer.write_all(&header)?)
     }
 
     fn matches(&self, xet_hash: MerkleHash) -> bool {
@@ -98,9 +102,7 @@ impl ResumeMetadataWriter {
         }
 
         file.seek(SeekFrom::End(0))?;
-        Ok(Self {
-            writer: BufWriter::new(file),
-        })
+        Ok(Self { writer: file })
     }
 
     /// Opens the resume metadata and retains complete chunks whose cumulative length fits within `offset`.
@@ -130,12 +132,7 @@ impl ResumeMetadataWriter {
             file.set_len(0)?;
             file.seek(SeekFrom::Start(0))?;
             ResumeMetadataHeader::new(xet_hash).write_to(&mut file)?;
-            return Ok((
-                Self {
-                    writer: BufWriter::new(file),
-                },
-                0,
-            ));
+            return Ok((Self { writer: file }, 0));
         }
 
         let mut accumulated = 0u64;
@@ -148,7 +145,7 @@ impl ResumeMetadataWriter {
                 Err(err) => return Err(ResumeMetadataError::Io(err)),
             }
 
-            let chunk_length = u32::from_be_bytes(length_bytes) as u64;
+            let chunk_length = u32::from_ne_bytes(length_bytes) as u64;
             if chunk_length > offset - accumulated {
                 break;
             }
@@ -160,24 +157,12 @@ impl ResumeMetadataWriter {
         let mut file = reader.into_inner();
         file.set_len(metadata_position)?;
         file.seek(SeekFrom::Start(metadata_position))?;
-        Ok((
-            Self {
-                writer: BufWriter::new(file),
-            },
-            accumulated,
-        ))
+        Ok((Self { writer: file }, accumulated))
     }
 
     pub fn write_chunk_lengths(&mut self, chunk_lengths: &[u32]) -> Result<(), ResumeMetadataError> {
-        for chunk_length in chunk_lengths {
-            self.writer.write_all(&chunk_length.to_be_bytes())?;
-        }
+        self.writer.write_all(bytemuck::cast_slice(chunk_lengths))?;
         Ok(())
-    }
-
-    /// Flushes buffered records to the underlying file.
-    pub fn flush(&mut self) -> Result<(), ResumeMetadataError> {
-        Ok(self.writer.flush()?)
     }
 }
 
@@ -187,7 +172,7 @@ pub struct ResumeMetadataReader {
     file: File,
     hash: MerkleHash,
     chunks_remaining: u64,
-    record_buffer: Vec<u8>,
+    record_buffer: Vec<u32>,
 }
 
 impl ResumeMetadataReader {
@@ -244,15 +229,10 @@ impl ResumeMetadataReader {
             return Ok(());
         }
 
-        self.record_buffer.resize(count * RESUME_METADATA_RECORD_LEN, 0);
-        self.file.read_exact(&mut self.record_buffer)?;
+        self.record_buffer.resize(count, 0);
+        self.file.read_exact(bytemuck::cast_slice_mut(&mut self.record_buffer))?;
 
-        for record in self.record_buffer.chunks_exact(RESUME_METADATA_RECORD_LEN) {
-            let chunk_length = u32::from_be_bytes(
-                record
-                    .try_into()
-                    .map_err(|_| ResumeMetadataError::InvalidData("invalid metadata record".to_string()))?,
-            );
+        for &chunk_length in &self.record_buffer {
             if chunk_length == 0 || chunk_length as usize > *MAX_CHUNK_SIZE {
                 return Err(ResumeMetadataError::InvalidChunkLength(chunk_length));
             }
@@ -285,11 +265,10 @@ mod tests {
         let mut writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
 
         writer.write_chunk_lengths(&[5, 258]).unwrap();
-        writer.flush().unwrap();
 
         let mut expected = expected_header(&xet_hash);
-        expected.extend_from_slice(&5u32.to_be_bytes());
-        expected.extend_from_slice(&258u32.to_be_bytes());
+        expected.extend_from_slice(&5u32.to_ne_bytes());
+        expected.extend_from_slice(&258u32.to_ne_bytes());
         assert_eq!(std::fs::read(path).unwrap(), expected);
     }
 
@@ -301,16 +280,14 @@ mod tests {
 
         let mut writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
         writer.write_chunk_lengths(&[5, 10]).unwrap();
-        writer.flush().unwrap();
         drop(writer);
 
         let mut writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
         writer.write_chunk_lengths(&[20]).unwrap();
-        writer.flush().unwrap();
 
         let mut expected = expected_header(&xet_hash);
         for length in [5u32, 10, 20] {
-            expected.extend_from_slice(&length.to_be_bytes());
+            expected.extend_from_slice(&length.to_ne_bytes());
         }
         assert_eq!(std::fs::read(path).unwrap(), expected);
     }
@@ -322,8 +299,8 @@ mod tests {
         std::fs::write(&path, b"not resume metadata").unwrap();
         let xet_hash = MerkleHash::from([42; 32]);
 
-        let mut writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
-        writer.flush().unwrap();
+        let writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
+        drop(writer);
 
         assert_eq!(std::fs::read(path).unwrap(), expected_header(&xet_hash));
     }
@@ -337,11 +314,10 @@ mod tests {
 
         let mut writer = ResumeMetadataWriter::open(&path, original_hash).unwrap();
         writer.write_chunk_lengths(&[5, 10]).unwrap();
-        writer.flush().unwrap();
         drop(writer);
 
-        let mut writer = ResumeMetadataWriter::open(&path, new_hash).unwrap();
-        writer.flush().unwrap();
+        let writer = ResumeMetadataWriter::open(&path, new_hash).unwrap();
+        drop(writer);
 
         assert_eq!(std::fs::read(path).unwrap(), expected_header(&new_hash));
     }
@@ -354,11 +330,11 @@ mod tests {
         let mut contents = RESUME_METADATA_PREFIX.to_vec();
         contents.push(RESUME_METADATA_VERSION + 1);
         contents.extend_from_slice(xet_hash.as_bytes());
-        contents.extend_from_slice(&5u32.to_be_bytes());
+        contents.extend_from_slice(&5u32.to_ne_bytes());
         std::fs::write(&path, contents).unwrap();
 
-        let mut writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
-        writer.flush().unwrap();
+        let writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
+        drop(writer);
 
         assert_eq!(std::fs::read(path).unwrap(), expected_header(&xet_hash));
     }
@@ -370,8 +346,8 @@ mod tests {
         std::fs::write(&path, RESUME_METADATA_PREFIX).unwrap();
         let xet_hash = MerkleHash::from([42; 32]);
 
-        let mut writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
-        writer.flush().unwrap();
+        let writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
+        drop(writer);
 
         assert_eq!(std::fs::read(path).unwrap(), expected_header(&xet_hash));
     }
@@ -384,17 +360,15 @@ mod tests {
 
         let mut writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
         writer.write_chunk_lengths(&[5, 10, 20]).unwrap();
-        writer.flush().unwrap();
         drop(writer);
 
         let (mut writer, accumulated) = ResumeMetadataWriter::open_for_offset(&path, xet_hash, 14).unwrap();
         assert_eq!(accumulated, 5);
         writer.write_chunk_lengths(&[7]).unwrap();
-        writer.flush().unwrap();
 
         let mut expected = expected_header(&xet_hash);
-        expected.extend_from_slice(&5u32.to_be_bytes());
-        expected.extend_from_slice(&7u32.to_be_bytes());
+        expected.extend_from_slice(&5u32.to_ne_bytes());
+        expected.extend_from_slice(&7u32.to_ne_bytes());
         assert_eq!(std::fs::read(path).unwrap(), expected);
     }
 
@@ -406,17 +380,15 @@ mod tests {
 
         let mut writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
         writer.write_chunk_lengths(&[5, 10, 20]).unwrap();
-        writer.flush().unwrap();
         drop(writer);
 
         let (mut writer, accumulated) = ResumeMetadataWriter::open_for_offset(&path, xet_hash, 15).unwrap();
         assert_eq!(accumulated, 15);
         writer.write_chunk_lengths(&[7]).unwrap();
-        writer.flush().unwrap();
 
         let mut expected = expected_header(&xet_hash);
         for length in [5u32, 10, 7] {
-            expected.extend_from_slice(&length.to_be_bytes());
+            expected.extend_from_slice(&length.to_ne_bytes());
         }
         assert_eq!(std::fs::read(path).unwrap(), expected);
     }
@@ -429,17 +401,15 @@ mod tests {
 
         let mut writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
         writer.write_chunk_lengths(&[5, 10]).unwrap();
-        writer.flush().unwrap();
         drop(writer);
 
         let (mut writer, accumulated) = ResumeMetadataWriter::open_for_offset(&path, xet_hash, 100).unwrap();
         assert_eq!(accumulated, 15);
         writer.write_chunk_lengths(&[20]).unwrap();
-        writer.flush().unwrap();
 
         let mut expected = expected_header(&xet_hash);
         for length in [5u32, 10, 20] {
-            expected.extend_from_slice(&length.to_be_bytes());
+            expected.extend_from_slice(&length.to_ne_bytes());
         }
         assert_eq!(std::fs::read(path).unwrap(), expected);
     }
@@ -452,7 +422,6 @@ mod tests {
 
         let mut writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
         writer.write_chunk_lengths(&[5, 10, 20, 40, 80]).unwrap();
-        writer.flush().unwrap();
         drop(writer);
 
         let mut reader = ResumeMetadataReader::open(&path).unwrap();
@@ -481,7 +450,6 @@ mod tests {
 
         let mut writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
         writer.write_chunk_lengths(&[5]).unwrap();
-        writer.flush().unwrap();
         drop(writer);
 
         let mut bytes = std::fs::read(&path).unwrap();
@@ -501,7 +469,6 @@ mod tests {
 
             let mut writer = ResumeMetadataWriter::open(&path, xet_hash).unwrap();
             writer.write_chunk_lengths(&[invalid_length]).unwrap();
-            writer.flush().unwrap();
             drop(writer);
 
             let mut reader = ResumeMetadataReader::open(&path).unwrap();

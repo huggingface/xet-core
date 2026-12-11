@@ -19,8 +19,6 @@ use xet_client::cas_types::FileRange;
 use xet_client::chunk_cache::ChunkCache;
 #[cfg(not(target_family = "wasm"))]
 use xet_core_structures::merklehash::{MerkleHash, MerkleHashSubtree, compute_data_hash};
-#[cfg(not(target_family = "wasm"))]
-use xet_core_structures::xorb_object::constants::MAX_CHUNK_SIZE;
 use xet_runtime::core::XetContext;
 use xet_runtime::utils::UniqueId;
 
@@ -666,7 +664,8 @@ fn range_bounds_to_file_range(range: &impl RangeBounds<u64>, file_size: Option<u
 /// Returns `Err` when the hash could not be computed at all, such as an unreadable file
 /// or a recorded length no chunker could have produced.
 ///
-/// Memory is bounded at a few tens of kilobytes regardless of file size: chunk hashes
+/// The file is read one batch of chunks at a time with a single read per batch, so memory
+/// is bounded by `CHUNKS_BATCH_SIZE * MAX_CHUNK_SIZE` regardless of file size: chunk hashes
 /// are folded into a [`MerkleHashSubtree`] batch by batch rather than collected. The
 /// call reads the whole file and hashes every byte, so callers on an async runtime
 /// should dispatch it with `spawn_blocking`.
@@ -687,34 +686,38 @@ fn hash_file_with_resume_metadata(
     }
 
     let mut chunk_lengths = Vec::with_capacity(CHUNKS_BATCH_SIZE);
-    let mut chunk_nodes = Vec::with_capacity(CHUNKS_BATCH_SIZE);
+    let mut hash_nodes = Vec::with_capacity(CHUNKS_BATCH_SIZE);
 
-    let mut chunk_buffer = vec![0u8; *MAX_CHUNK_SIZE];
+    let mut batch_buffer = Vec::new();
     let mut aggregate: Option<MerkleHashSubtree> = None;
 
     while metadata.chunks_remaining() != 0 {
         metadata.read_batch(&mut chunk_lengths, CHUNKS_BATCH_SIZE)?;
+        ctx.check_sigint_shutdown()?;
 
-        chunk_nodes.clear();
+        let batch_len: usize = chunk_lengths.iter().map(|&len| len as usize).sum();
+        batch_buffer.resize(batch_len, 0);
+        if let Err(err) = file.read_exact(&mut batch_buffer) {
+            if err.kind() == ErrorKind::UnexpectedEof {
+                return Err(ResumeMetadataError::ChunkLengthExceedsFileSize(bytes_read + batch_len as u64).into());
+            }
+            return Err(err.into());
+        }
+
+        hash_nodes.clear();
+        let mut to_hash = batch_buffer.as_slice();
         for &chunk_length in chunk_lengths.iter() {
             ctx.check_sigint_shutdown()?;
-            let chunk = &mut chunk_buffer[..chunk_length as usize];
-            if let Err(err) = file.read_exact(chunk) {
-                if err.kind() == ErrorKind::UnexpectedEof {
-                    return Err(
-                        ResumeMetadataError::ChunkLengthExceedsFileSize(bytes_read + chunk_length as u64).into()
-                    );
-                }
-                return Err(err.into());
-            }
-            chunk_nodes.push((compute_data_hash(chunk), chunk_length as u64));
+            let (chunk, rest) = to_hash.split_at(chunk_length as usize);
+            to_hash = rest;
+            hash_nodes.push((compute_data_hash(chunk), chunk_length as u64));
             bytes_read += chunk_length as u64;
             if let Some(progress) = progress {
                 progress.report_verification_bytes_completed(chunk_length as u64);
             }
         }
 
-        let batch = MerkleHashSubtree::from_chunks(aggregate.is_none(), &chunk_nodes, metadata.chunks_remaining() == 0);
+        let batch = MerkleHashSubtree::from_chunks(aggregate.is_none(), &hash_nodes, metadata.chunks_remaining() == 0);
 
         if let Some(aggregated) = aggregate.as_mut() {
             aggregated.merge_into(&batch)?;
@@ -817,7 +820,6 @@ mod tests {
         std::fs::create_dir_all(metadata_path.parent().unwrap()).unwrap();
         let mut metadata = ResumeMetadataWriter::open(&metadata_path, xfi.merkle_hash().unwrap()).unwrap();
         metadata.write_chunk_lengths(&chunk_lengths).unwrap();
-        metadata.flush().unwrap();
 
         prefix_len
     }
@@ -848,7 +850,6 @@ mod tests {
         let chunk_length = file_data.len() as u32 + 1;
         let mut writer = ResumeMetadataWriter::open(&metadata_path, MerkleHash::default()).unwrap();
         writer.write_chunk_lengths(&[chunk_length]).unwrap();
-        writer.flush().unwrap();
         drop(writer);
 
         let metadata = ResumeMetadataReader::open(&metadata_path).unwrap();
@@ -902,7 +903,6 @@ mod tests {
 
         let mut writer = ResumeMetadataWriter::open(&metadata_path, MerkleHash::default()).unwrap();
         writer.write_chunk_lengths(&chunk_lengths).unwrap();
-        writer.flush().unwrap();
         drop(writer);
 
         let metadata = ResumeMetadataReader::open(&metadata_path).unwrap();
@@ -1066,7 +1066,6 @@ mod tests {
                 std::fs::create_dir_all(metadata_path.parent().unwrap()).unwrap();
                 let mut metadata = ResumeMetadataWriter::open(&metadata_path, xfi.merkle_hash().unwrap()).unwrap();
                 metadata.write_chunk_lengths(&[original_data.len() as u32]).unwrap();
-                metadata.flush().unwrap();
                 drop(metadata);
 
                 let (id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
@@ -1166,7 +1165,6 @@ mod tests {
                 std::fs::create_dir_all(metadata_path.parent().unwrap()).unwrap();
                 let mut metadata = ResumeMetadataWriter::open(&metadata_path, xfi.merkle_hash().unwrap()).unwrap();
                 metadata.write_chunk_lengths(&[original_data.len() as u32]).unwrap();
-                metadata.flush().unwrap();
                 drop(metadata);
 
                 let (_id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
@@ -1199,7 +1197,6 @@ mod tests {
                 std::fs::create_dir_all(metadata_path.parent().unwrap()).unwrap();
                 let mut metadata = ResumeMetadataWriter::open(&metadata_path, xfi.merkle_hash().unwrap()).unwrap();
                 metadata.write_chunk_lengths(&[oversized_data.len() as u32]).unwrap();
-                metadata.flush().unwrap();
                 drop(metadata);
 
                 let (id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();
@@ -1234,7 +1231,6 @@ mod tests {
                 std::fs::create_dir_all(journal_path.parent().unwrap()).unwrap();
                 let mut journal = ResumeMetadataWriter::open(&journal_path, xfi.merkle_hash().unwrap()).unwrap();
                 journal.write_chunk_lengths(&[0]).unwrap();
-                journal.flush().unwrap();
                 drop(journal);
 
                 let (_id, n_bytes) = session.download_file(&xfi, &out_path, true).await.unwrap();

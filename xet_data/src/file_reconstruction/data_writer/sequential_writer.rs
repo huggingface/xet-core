@@ -152,18 +152,15 @@ impl SyncWriterThread {
         }
     }
 
-    fn write_chunk_lengths(&mut self, chunk_lengths: &[u32]) -> Result<()> {
-        if let Some(writer) = self.resume_metadata_writer.as_mut() {
-            writer.write_chunk_lengths(chunk_lengths)?;
+    fn write_chunk_lengths(&mut self, chunk_lengths: &[u32]) {
+        if let Some(writer) = self.resume_metadata_writer.as_mut()
+            && !chunk_lengths.is_empty()
+        {
+            writer.write_chunk_lengths(chunk_lengths).unwrap_or_else(|e| {
+                tracing::warn!(error = ?e, "Failed to write resume metadata, abort writing metadata");
+                self.resume_metadata_writer = None;
+            });
         }
-        Ok(())
-    }
-
-    fn flush_chunk_lengths(&mut self) -> Result<()> {
-        if let Some(writer) = self.resume_metadata_writer.as_mut() {
-            writer.flush()?;
-        }
-        Ok(())
     }
 
     /// Run the non-vectorized writer loop.
@@ -171,8 +168,7 @@ impl SyncWriterThread {
         while let Some(write) = self.next_write(true)? {
             let len = write.data.len() as u64;
             writer.write_all(&write.data)?;
-            self.write_chunk_lengths(&write.chunk_lengths)?;
-            self.flush_chunk_lengths()?;
+            self.write_chunk_lengths(&write.chunk_lengths);
 
             self.bytes_written.fetch_add(len, Ordering::Relaxed);
             if let Some(ref updater) = self.progress_updater {
@@ -196,6 +192,7 @@ impl SyncWriterThread {
     /// Run the vectorized writer loop.
     fn run_vectorized(mut self, mut writer: impl Write) -> Result<()> {
         let mut pending_writes: VecDeque<PendingWrite> = VecDeque::new();
+        let mut completed_chunk_lengths: Vec<u32> = Vec::new();
 
         while !self.finished || !pending_writes.is_empty() {
             self.ctx.check_sigint_shutdown()?;
@@ -239,15 +236,16 @@ impl SyncWriterThread {
                 updater.report_bytes_completed(written as u64);
             }
 
-            // Pop completed writes, recording their chunks and releasing permits.
+            // Pop completed writes, collecting their chunk lengths and releasing permits.
             // For partial writes, slice the Bytes and retain the lengths until the term completes.
+            completed_chunk_lengths.clear();
             let mut remaining = written;
             while remaining > 0 && !pending_writes.is_empty() {
                 let front_len = pending_writes.front().unwrap().data.len();
                 if remaining >= front_len {
                     remaining -= front_len;
                     let completed = pending_writes.pop_front().unwrap();
-                    self.write_chunk_lengths(&completed.chunk_lengths)?;
+                    completed_chunk_lengths.extend_from_slice(&completed.chunk_lengths);
                     drop(completed.permit);
                 } else {
                     let front = pending_writes.front_mut().unwrap();
@@ -255,7 +253,8 @@ impl SyncWriterThread {
                     remaining = 0;
                 }
             }
-            self.flush_chunk_lengths()?;
+
+            self.write_chunk_lengths(&completed_chunk_lengths);
         }
 
         writer.flush()?;
@@ -742,7 +741,7 @@ mod tests {
             expected.push(RESUME_METADATA_VERSION);
             expected.extend_from_slice(xet_hash.as_bytes());
             for length in [5u32, 1, 5] {
-                expected.extend_from_slice(&length.to_be_bytes());
+                expected.extend_from_slice(&length.to_ne_bytes());
             }
             assert_eq!(std::fs::read(metadata_path).unwrap(), expected);
         }

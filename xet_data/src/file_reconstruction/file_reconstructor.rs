@@ -1339,7 +1339,7 @@ mod tests {
         expected_metadata.push(RESUME_METADATA_VERSION);
         expected_metadata.extend_from_slice(file_contents.file_hash.as_bytes());
         for _ in 0..3 {
-            expected_metadata.extend_from_slice(&(TEST_CHUNK_SIZE as u32).to_be_bytes());
+            expected_metadata.extend_from_slice(&(TEST_CHUNK_SIZE as u32).to_ne_bytes());
         }
         assert_eq!(std::fs::read(metadata_path).unwrap(), expected_metadata);
     }
