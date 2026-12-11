@@ -90,7 +90,7 @@ pub(crate) async fn fetch_files(
         tasks.spawn(async move {
             let _permit = permit;
             let info = XetFileInfo::new(pointer.hash.as_str().to_owned(), pointer.size);
-            session.download_file(&info, &temp).await?;
+            session.download_file(&info, &temp, false).await?;
             Ok::<_, GitXetError>((pointer, temp))
         });
         while let Some(result) = tasks.try_join_next() {

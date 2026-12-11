@@ -158,17 +158,28 @@ impl PyXetFileDownloadGroup {
     ///
     /// ``dest_path`` — local filesystem path to write the file to.
     ///
+    /// ``resume`` — when True, writes resume log and keeps the prefix of dest_path that an earlier
+    ///   interrupted download recorded in its resume log and fetches the rest, then verifies
+    ///   the xet hash and downloads from scratch on a mismatch.
+    ///   Without a resume log the file is downloaded in full
+    ///
     /// Returns immediately with a :class:`XetFileDownload` handle.  Call
     /// :meth:`finish` (or exit the ``with`` block) to wait for completion.
+    #[pyo3(signature = (file_info, dest_path, resume = false))]
     pub fn start_download_file(
         &self,
         py: Python<'_>,
         file_info: XetFileInfo,
         dest_path: String,
+        resume: bool,
     ) -> PyResult<PyXetFileDownload> {
         let path: std::path::PathBuf = dest_path.into();
         let inner = self.inner.clone();
-        let handle = py.detach(|| inner.download_file_to_path_blocking(file_info, path).map_err(convert_xet_error))?;
+        let handle = py.detach(|| {
+            inner
+                .start_download_file_blocking(file_info, path, resume)
+                .map_err(convert_xet_error)
+        })?;
         if let Some(ref handles) = self.download_handles {
             handles
                 .write()

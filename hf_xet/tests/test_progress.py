@@ -104,6 +104,14 @@ class TestDownloadProgressCallback:
         assert hasattr(group_report, "total_bytes")
         assert isinstance(item_reports, dict)
 
+        # Nothing was resumed, so nothing was verified.
+        final_group, final_items = calls[-1]
+        assert final_group.total_verification_bytes == 0
+        assert final_group.total_verification_bytes_completed == 0
+        for item in final_items.values():
+            assert item.total_verification_bytes == 0
+            assert item.total_verification_bytes_completed == 0
+
     def test_item_count_matches_file_count(self, endpoint, tmp_path):
         payloads = {f"f{i}.bin": f"content {i}".encode() for i in range(3)}
         infos = {name: upload_bytes_get_info(endpoint, data) for name, data in payloads.items()}

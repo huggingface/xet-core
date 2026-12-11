@@ -17,7 +17,7 @@ use super::super::FileReconstructionError;
 use super::super::data_writer::DataFuture;
 use super::super::error::Result;
 use super::retrieval_urls::TermBlockRetrievalURLs;
-use super::xorb_block::{XorbBlock, XorbBlockData, XorbReference};
+use super::xorb_block::{ChunkPosition, XorbBlock, XorbBlockData, XorbReference};
 use crate::progress_tracking::ItemProgressUpdater;
 /// A single term in a file reconstruction, representing a contiguous byte range
 /// in the output file that maps to a chunk range within a xorb block.
@@ -29,7 +29,7 @@ pub struct FileTerm {
     // Absolute chunk range within the full xorb.  Doesn't account for only a partial xorb being downloaded.
     pub xorb_chunk_range: ChunkRange,
 
-    // The index of the (chunk index, byte offset) pair in the xorb block that starts this file term.
+    // The index of the (chunk index, chunk data) pair in the xorb block that starts this file term.
     pub xorb_block_start_index: usize,
 
     // The byte offset into the first range of the xorb block should this term not start on a chunk boundary.
@@ -43,13 +43,25 @@ pub struct FileTerm {
 }
 
 impl FileTerm {
-    pub fn extract_bytes(&self, xorb_block_data: &XorbBlockData) -> Bytes {
-        let (_, start_byte_offset) = xorb_block_data.chunk_offsets[self.xorb_block_start_index];
-        let start_byte_offset = start_byte_offset + self.offset_into_first_range as usize;
+    pub fn extract_bytes(&self, xorb_block_data: &XorbBlockData) -> (Bytes, Vec<u32>) {
+        let (_, ChunkPosition { offset, .. }) = xorb_block_data.chunks[self.xorb_block_start_index];
+        let start_byte_offset = offset + self.offset_into_first_range as usize;
         let expected_size = (self.byte_range.end - self.byte_range.start) as usize;
         let end_byte_offset = start_byte_offset + expected_size;
 
-        xorb_block_data.data.slice(start_byte_offset..end_byte_offset)
+        // When this term starts inside a chunk, that chunk is recorded in full by the term that
+        // covers the bytes before it, so recording it again here would put one chunk into the
+        // resume metadata twice and shift every boundary after it. This term only supplies its
+        // tail, so skip it and let the preceding term own it.
+        let skip_shared_first_chunk = usize::from(self.offset_into_first_range > 0);
+        let chunks_count = (self.xorb_chunk_range.end - self.xorb_chunk_range.start) as usize;
+        let chunk_lengths = xorb_block_data.chunks
+            [self.xorb_block_start_index..self.xorb_block_start_index + chunks_count]
+            .iter()
+            .skip(skip_shared_first_chunk)
+            .map(|(_, chunk)| chunk.size as u32)
+            .collect();
+        (xorb_block_data.data.slice(start_byte_offset..end_byte_offset), chunk_lengths)
     }
 
     /// Get a future that will retrieve and extract the data bytes for this file term.
@@ -67,8 +79,8 @@ impl FileTerm {
     ) -> Result<DataFuture> {
         // Fast path: data already cached, no need to spawn a task.
         if let Some(xorb_block_data) = self.xorb_block.data.get() {
-            let bytes = self.extract_bytes(xorb_block_data);
-            return Ok(Box::pin(async move { Ok(bytes) }));
+            let data = self.extract_bytes(xorb_block_data);
+            return Ok(Box::pin(async move { Ok(data) }));
         }
 
         let file_term = self.clone();
@@ -101,7 +113,7 @@ struct FileTermEntry {
     offset_into_first_range: u64,
     /// Index into the `xorb_blocks` / `xorb_block_retrieval_urls` vectors.
     xorb_block_index: usize,
-    /// Flattened index into the xorb block's `chunk_offsets` for this term's start chunk.
+    /// Flattened index into the xorb block's `chunks` for this term's start chunk.
     xorb_block_start_index: usize,
 }
 
@@ -255,7 +267,7 @@ pub async fn retrieve_file_term_block(
             uncompressed_size: term.unpacked_length as usize,
         });
 
-        // Compute the flattened index into the block's chunk_offsets for this term's
+        // Compute the flattened index into the block's chunks for this term's
         // starting chunk. This accounts for disjoint chunk ranges in multi-range blocks.
         //
         // The term_contained check above guarantees term.range.start falls within one of
@@ -490,11 +502,19 @@ mod tests {
                 .get_data_task(ctx.clone(), dyn_client.clone(), None, None)
                 .await
                 .unwrap();
-            let data = data_future.await.unwrap();
+            let (data, chunk_lengths) = data_future.await.unwrap();
 
-            // Verify the data size matches the byte range.
+            // Verify the data size and original chunk metadata.
             let expected_size = (file_term.byte_range.end - file_term.byte_range.start) as usize;
             assert_eq!(data.len(), expected_size, "Term {term_count} data size mismatch");
+            // A term starting mid-chunk leaves that chunk to the term before it, so it reports
+            // one length fewer than the chunks its range spans.
+            let shared_first_chunk = usize::from(file_term.offset_into_first_range > 0);
+            assert_eq!(
+                chunk_lengths.len(),
+                (file_term.xorb_chunk_range.end - file_term.xorb_chunk_range.start) as usize - shared_first_chunk
+            );
+            assert!(chunk_lengths.iter().all(|&size| size == TEST_CHUNK_SIZE as u32));
 
             reconstructed_data.extend_from_slice(&data);
 

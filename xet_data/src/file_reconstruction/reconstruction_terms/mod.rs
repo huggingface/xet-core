@@ -5,4 +5,4 @@ mod xorb_block;
 
 pub use file_term::FileTerm;
 pub use manager::ReconstructionTermManager;
-pub use xorb_block::{XorbBlock, XorbBlockData};
+pub use xorb_block::{ChunkPosition, XorbBlock, XorbBlockData};
