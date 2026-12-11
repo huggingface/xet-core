@@ -32,7 +32,7 @@ pub(super) fn all() -> Result<()> {
     system.and(global).and(local)
 }
 
-// Remove the entire filter.hf section when git-hf is registered in this scope. Git locks the config file before
+// Remove the entire filter.xet section when git-hf is registered in this scope. Git locks the config file before
 // looking for the section, so removing from a file the user can't write (such as /etc/gitconfig for non-root
 // users) fails even when there is nothing to remove. Reading takes no lock, so check for a registration first.
 fn uninstall_impl(location: ConfigLocation) -> Result<()> {
@@ -50,8 +50,9 @@ fn uninstall_impl(location: ConfigLocation) -> Result<()> {
 
     // Exit 128 means the section no longer exists, for example because a concurrent uninstall removed it. Any other
     // failure, such as a locked or unwritable config file (exit 255), is reported.
-    let output = run_git_captured_with_input_and_output(&wd, "config", [loc_profile, "--remove-section", "filter.hf"])?
-        .wait_with_status()?;
+    let output =
+        run_git_captured_with_input_and_output(&wd, "config", [loc_profile, "--remove-section", "filter.xet"])?
+            .wait_with_status()?;
     if output.status.code() == Some(128) {
         return Ok(());
     }
@@ -117,11 +118,11 @@ mod tests {
         let test_repo = TestRepo::new("main")?;
         test_repo.set_config(PROCESS_KEY, "custom-filter")?;
         test_repo.set_config(REQUIRED_KEY, "false")?;
-        test_repo.set_config("filter.hf.clean", "user-clean")?;
+        test_repo.set_config("filter.xet.clean", "user-clean")?;
         let _cwd = CwdGuard::set(test_repo.path())?;
         local()?;
         let config = GitRepo::open(test_repo.path())?.config()?;
-        for key in [PROCESS_KEY, REQUIRED_KEY, "filter.hf.clean"] {
+        for key in [PROCESS_KEY, REQUIRED_KEY, "filter.xet.clean"] {
             assert!(config.get_string(key).is_err());
         }
         Ok(())

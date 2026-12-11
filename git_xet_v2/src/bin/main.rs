@@ -1,6 +1,6 @@
 use std::process::ExitCode;
 
-use git_hf::{GIT_HF_PROGRAM, GitHfApp};
+use git_xet_v2::{GIT_HF_PROGRAM, GitHfApp};
 
 fn main() -> ExitCode {
     let app = GitHfApp::parse_args();

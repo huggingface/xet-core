@@ -10,7 +10,7 @@ members = [
 
     # Top-level crates (not published as packages)
     "git_xet",
-    "git_hf",
+    "git_xet_v2",
     "git_extension_common",
     "xet_pointer_file",
 ]

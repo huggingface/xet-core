@@ -3,10 +3,10 @@ use git_extension_common::process_wrapping::run_git_captured;
 use crate::constants::GIT_HF_PROGRAM;
 use crate::hook::ensure_installed;
 use crate::utils::git_get_all_config_values;
-use crate::{GitHfError, Result};
+use crate::{GitXetError, Result};
 
-pub(super) const PROCESS_KEY: &str = "filter.hf.process";
-pub(super) const REQUIRED_KEY: &str = "filter.hf.required";
+pub(super) const PROCESS_KEY: &str = "filter.xet.process";
+pub(super) const REQUIRED_KEY: &str = "filter.xet.required";
 pub(super) const PROCESS: &str = "git-hf filter-process --smudge-passthrough";
 
 #[derive(Default)]
@@ -43,7 +43,7 @@ pub(super) fn local() -> Result<()> {
     install_impl(ConfigLocation::Local)
 }
 
-// Set up the required "hf" process filter.
+// Set up the required "xet" process filter.
 fn install_impl(location: ConfigLocation) -> Result<()> {
     let wd = std::env::current_dir()?;
     let loc_profile = location.profile();
@@ -51,7 +51,7 @@ fn install_impl(location: ConfigLocation) -> Result<()> {
     // Check every process value before changing config, so a conflicting duplicate is not overlooked.
     let process = git_get_all_config_values(&wd, loc_profile, PROCESS_KEY)?;
     if process.iter().any(|value| value != PROCESS.as_bytes()) {
-        return Err(GitHfError::InvalidGitConfig(format!(
+        return Err(GitXetError::InvalidGitConfig(format!(
             "{PROCESS_KEY} conflicts with git-hf in {loc_profile} config; preserve or remove that setting before installing"
         )));
     }
@@ -85,7 +85,7 @@ mod tests {
     use xet_runtime::utils::{CwdGuard, EnvVarGuard};
 
     use super::{PROCESS, PROCESS_KEY, REQUIRED_KEY, global, local};
-    use crate::GitHfError;
+    use crate::GitXetError;
     use crate::cli::GitHfApp;
     use crate::utils::git_get_all_config_values;
 
@@ -138,7 +138,7 @@ mod tests {
         let config_path = GitRepo::open(test_repo.path())?.common_dir()?.join("config");
         let before = fs::read(&config_path)?;
         let _cwd = CwdGuard::set(test_repo.path())?;
-        assert!(matches!(local(), Err(GitHfError::InvalidGitConfig(_))));
+        assert!(matches!(local(), Err(GitXetError::InvalidGitConfig(_))));
         assert_eq!(fs::read(config_path)?, before);
         Ok(())
     }
@@ -178,7 +178,7 @@ mod tests {
         test_repo.set_config(PROCESS_KEY, "custom")?;
         run_git_captured(test_repo.path(), "config", ["--add", PROCESS_KEY, PROCESS])?;
         let _cwd = CwdGuard::set(test_repo.path())?;
-        assert!(matches!(local(), Err(GitHfError::InvalidGitConfig(_))));
+        assert!(matches!(local(), Err(GitXetError::InvalidGitConfig(_))));
         assert!(git_get_all_config_values(test_repo.path(), "--local", REQUIRED_KEY)?.is_empty());
         run_git_captured(test_repo.path(), "config", ["--replace-all", PROCESS_KEY, PROCESS])?;
         run_git_captured(test_repo.path(), "config", ["--add", PROCESS_KEY, PROCESS])?;

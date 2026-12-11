@@ -12,7 +12,7 @@ use xet_data::processing::{FileDownloadSession, XetFileInfo};
 use xet_runtime::core::XetContext;
 
 use crate::file_cache::FileCache;
-use crate::{GitHfError, MAX_POINTER_SIZE, Result, XetPointer};
+use crate::{GitXetError, MAX_POINTER_SIZE, Result, XetPointer};
 
 /// The distinct pointers in `revision`'s tree, by file hash. Unsupported or malformed pointers fail
 /// with their paths, before any network work.
@@ -53,7 +53,7 @@ pub(crate) fn pointers_at(wd: &Path, revision: &str) -> Result<Vec<XetPointer>> 
     }
     walked?;
     if !invalid.is_empty() {
-        return Err(GitHfError::NotSupported(format!(
+        return Err(GitXetError::NotSupported(format!(
             "{revision} contains pointers git-hf cannot fetch:\n{}",
             invalid.join("\n")
         )));
@@ -85,13 +85,13 @@ pub(crate) async fn fetch_files(
             .clone()
             .acquire_owned()
             .await
-            .map_err(|e| GitHfError::Internal(e.to_string()))?;
+            .map_err(|e| GitXetError::Internal(e.to_string()))?;
         let (session, temp) = (session.clone(), cache.temp_path()?);
         tasks.spawn(async move {
             let _permit = permit;
             let info = XetFileInfo::new(pointer.hash.as_str().to_owned(), pointer.size);
             session.download_file(&info, &temp).await?;
-            Ok::<_, GitHfError>((pointer, temp))
+            Ok::<_, GitXetError>((pointer, temp))
         });
         while let Some(result) = tasks.try_join_next() {
             publish(result, cache, &mut summary)?;
@@ -108,7 +108,7 @@ fn publish(
     cache: &FileCache,
     summary: &mut FetchSummary,
 ) -> Result<()> {
-    let (pointer, temp) = result.map_err(|e| GitHfError::Internal(e.to_string()))??;
+    let (pointer, temp) = result.map_err(|e| GitXetError::Internal(e.to_string()))??;
     cache.publish(temp, &pointer.hash)?;
     summary.files += 1;
     summary.bytes += pointer.size;
@@ -209,7 +209,7 @@ mod tests {
         let unsupported = a.to_string().replace("https://", "https://example.com/");
         commit(&repo, &[("dir/bad", unsupported)])?;
         let error = pointers_at(repo.path(), "HEAD").unwrap_err();
-        assert!(matches!(&error, GitHfError::NotSupported(message) if message.contains("dir/bad")), "{error}");
+        assert!(matches!(&error, GitXetError::NotSupported(message) if message.contains("dir/bad")), "{error}");
         // The earlier revision is still fetchable.
         assert_eq!(pointers_at(repo.path(), "HEAD~1")?, expected);
         Ok(())
@@ -225,7 +225,7 @@ mod tests {
         let blob = git2::Repository::open(repo.path())?.revparse_single("HEAD:a")?.id().to_string();
         fs::remove_file(repo.path().join(".git/objects").join(&blob[..2]).join(&blob[2..]))?;
         let error = pointers_at(repo.path(), "HEAD").unwrap_err();
-        assert!(matches!(&error, GitHfError::GitError(e) if e.code() == git2::ErrorCode::NotFound), "{error}");
+        assert!(matches!(&error, GitXetError::GitError(e) if e.code() == git2::ErrorCode::NotFound), "{error}");
         Ok(())
     }
 

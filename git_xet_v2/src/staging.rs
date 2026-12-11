@@ -38,7 +38,7 @@ use xet_data::processing::DeduplicationSource;
 use xet_runtime::core::XetContext;
 use xet_runtime::file_utils::SafeFileCreator;
 
-use crate::GitHfError;
+use crate::GitXetError;
 
 /// The staging directory of `repo`. It is under the common Git directory, so linked worktrees share it.
 pub(crate) fn staging_dir(repo: &GitRepo) -> crate::Result<PathBuf> {
@@ -118,7 +118,7 @@ impl StagedDedupSource {
             let path = entry?.path();
             if path.extension().is_some_and(|ext| ext == "mdb") {
                 let shard = MDBShardFile::load_from_file(&path, self.manager.shard_file_cache()).map_err(|e| {
-                    GitHfError::Staging(format!(
+                    GitXetError::Staging(format!(
                         "staged metadata file {} is unreadable ({e}). The data it recorded for recently added large \
                          files is lost. Delete this metadata file, then run `git add --renormalize .` to re-stage \
                          those files from the working tree",
@@ -132,7 +132,10 @@ impl StagedDedupSource {
             .register_shards(&shards, ChunkIndexSizeEnforcement::Eviction)
             .await
             .map_err(|e| {
-                GitHfError::Staging(format!("could not register staged metadata files in {}: {e}", directory.display()))
+                GitXetError::Staging(format!(
+                    "could not register staged metadata files in {}: {e}",
+                    directory.display()
+                ))
             })
     }
 }
@@ -474,7 +477,7 @@ mod tests {
 
         let source = StagedDedupSource::new(&ctx, &root.join("shards")).await?;
         let error = source.refresh().await.unwrap_err();
-        assert!(matches!(error, GitHfError::Staging(_)), "{error:?}");
+        assert!(matches!(error, GitXetError::Staging(_)), "{error:?}");
         assert!(error.to_string().contains(&path.display().to_string()), "{error}");
         Ok(())
     }

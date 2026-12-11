@@ -7,7 +7,7 @@ use crate::clean_session::CleanSession;
 use crate::filter_protocol::{Content, READ_CHUNK_SIZE};
 use crate::selection::{BINARY_LIMIT, BINARY_SAMPLE_SIZE, FILE_LIMIT, TEXT_LIMIT, is_binary};
 use crate::utils::crlf_to_lf;
-use crate::{GitHfError, HexHash, MAX_POINTER_SIZE, PointerError, Result, XetPointer};
+use crate::{GitXetError, HexHash, MAX_POINTER_SIZE, PointerError, Result, XetPointer};
 
 pub(crate) struct SelectingFileCleaner<'a> {
     session: &'a CleanSession,
@@ -25,7 +25,7 @@ impl<'a> SelectingFileCleaner<'a> {
         const _: () = assert!(BINARY_SAMPLE_SIZE > MAX_POINTER_SIZE);
         let mut prefix = Vec::new();
         input.read_up_to(&mut prefix, BINARY_SAMPLE_SIZE).await?;
-        let invalid = |source| GitHfError::InvalidPointer {
+        let invalid = |source| GitXetError::InvalidPointer {
             path: String::from_utf8_lossy(self.pathname).into_owned(),
             source,
         };
@@ -63,14 +63,14 @@ impl<'a> SelectingFileCleaner<'a> {
             }
             size += n as u64;
             if size > FILE_LIMIT {
-                return Err(GitHfError::NotSupported(format!("File exceeds {} GB", FILE_LIMIT / 1_000_000_000)));
+                return Err(GitXetError::NotSupported(format!("File exceeds {} GB", FILE_LIMIT / 1_000_000_000)));
             }
             cleaner.add_data(&buffer[..n]).await?;
         }
         let (info, _) = cleaner.finish().await?;
-        let hash = MerkleHash::from_hex(&info.hash).map_err(|e| GitHfError::Internal(e.to_string()))?;
+        let hash = MerkleHash::from_hex(&info.hash).map_err(|e| GitXetError::Internal(e.to_string()))?;
         let pointer_hash = HexHash::from_hex(&hash.hex())
-            .ok_or_else(|| GitHfError::Internal(format!("file hash {} isn't a pointer hash", info.hash)))?;
+            .ok_or_else(|| GitXetError::Internal(format!("file hash {} isn't a pointer hash", info.hash)))?;
         state.record_file(self.pathname)?;
         Ok(XetPointer::new(pointer_hash, size).to_string().into_bytes())
     }

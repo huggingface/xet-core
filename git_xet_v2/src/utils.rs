@@ -31,7 +31,7 @@ pub(crate) fn path_to_bytes(path: &Path) -> Result<Vec<u8>> {
     {
         Ok(path
             .to_str()
-            .ok_or_else(|| crate::GitHfError::NotSupported(format!("non-UTF-8 path {}", path.display())))?
+            .ok_or_else(|| crate::GitXetError::NotSupported(format!("non-UTF-8 path {}", path.display())))?
             .as_bytes()
             .to_vec())
     }
@@ -76,7 +76,7 @@ mod tests {
     use xet_runtime::utils::EnvVarGuard;
 
     use super::{crlf_to_lf, git_get_all_config_values};
-    use crate::GitHfError;
+    use crate::GitXetError;
 
     #[test]
     #[serial(env_var_write_read)]
@@ -101,7 +101,7 @@ mod tests {
         // Git fails with "--local can only be used inside a git repository" and exit 128, not a missing-key status 1.
         assert!(matches!(
             git_get_all_config_values(home.path(), "--local", "test.value"),
-            Err(GitHfError::CommandFailed { .. })
+            Err(GitXetError::CommandFailed { .. })
         ));
         Ok(())
     }

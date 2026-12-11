@@ -7,10 +7,10 @@ use crate::cleaner::SelectingFileCleaner;
 use crate::constants::{CLONE_REPORT_ENV, GIT_HF_PROGRAM};
 use crate::filter_protocol::{Content, READ_CHUNK_SIZE, flush_packet, headers, write_data};
 use crate::utils::path_to_bytes;
-use crate::{GitHfError, Result};
+use crate::{GitXetError, Result};
 
-fn protocol(message: &str) -> GitHfError {
-    GitHfError::FilterProtocol(message.into())
+fn protocol(message: &str) -> GitXetError {
+    GitXetError::FilterProtocol(message.into())
 }
 
 pub(super) fn run() -> Result<()> {
@@ -32,7 +32,7 @@ fn report_worktree_for_clone() {
     let Some(report) = std::env::var_os(CLONE_REPORT_ENV) else {
         return;
     };
-    let written = std::env::current_dir().map_err(GitHfError::from).and_then(|wd| {
+    let written = std::env::current_dir().map_err(GitXetError::from).and_then(|wd| {
         let mut entry = path_to_bytes(&wd)?;
         entry.push(0);
         std::fs::OpenOptions::new().append(true).open(report)?.write_all(&entry)?;
@@ -256,7 +256,7 @@ mod tests {
         request(&mut wire, &vec![1; 100001]);
         let mut output = Vec::new();
         let error = serve_wire(&wire, &mut output).unwrap_err();
-        assert!(matches!(error, GitHfError::InvalidPointer { .. }), "{error:?}");
+        assert!(matches!(error, GitXetError::InvalidPointer { .. }), "{error:?}");
         // The message names the file and says why it can't be stored.
         assert!(
             error
