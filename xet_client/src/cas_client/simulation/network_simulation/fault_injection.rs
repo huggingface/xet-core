@@ -639,7 +639,11 @@ mod tests {
 
         send_get(&mut client, "/a").await;
         let (data, err) = read_response(&mut client).await;
-        assert!(!data.is_empty());
+        // Windows discards received-but-unread data when an RST arrives, so the forwarded bytes are only observable
+        // elsewhere.
+        if cfg!(not(windows)) {
+            assert!(!data.is_empty());
+        }
         assert!(data.len() <= 100);
         assert_eq!(err.map(|e| e.kind()), Some(ErrorKind::ConnectionReset));
         assert_eq!(injector.fired_count(id), 1);
