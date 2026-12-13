@@ -18,10 +18,10 @@ use crate::error::{ClientError, Result};
 
 /// Middleware that rewrites https:// URLs to http:// when using Unix socket.
 /// This allows the proxy to parse plain HTTP and upgrade to HTTPS when forwarding.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 struct HttpsToHttpMiddleware;
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 #[async_trait::async_trait]
 impl Middleware for HttpsToHttpMiddleware {
     async fn handle(
@@ -41,7 +41,7 @@ impl Middleware for HttpsToHttpMiddleware {
 }
 
 /// Returns the URL without its query so presigned URL signatures are not logged.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 fn url_without_query(url: &reqwest::Url) -> reqwest::Url {
     let mut url = url.clone();
     url.set_query(None);
@@ -105,7 +105,7 @@ fn reqwest_client_raw(
         .read_timeout(client_cfg.read_timeout)
         .http1_only();
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     if let Some(ref path) = socket_path_for_builder {
         builder = builder.unix_socket(path.clone());
     }
@@ -138,7 +138,7 @@ fn reqwest_client_no_read_timeout(
         .connect_timeout(client_cfg.connect_timeout)
         .http1_only();
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     if let Some(ref path) = socket_path {
         builder = builder.unix_socket(path.clone());
     }
@@ -210,7 +210,7 @@ pub fn build_auth_http_client(
 
     let mut builder = ClientBuilder::new(raw_client);
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     if unix_socket_path.is_some() {
         builder = builder.with(HttpsToHttpMiddleware);
     }
@@ -243,7 +243,7 @@ pub fn build_auth_http_client_no_read_timeout(
     let raw_client = reqwest_client_no_read_timeout(ctx.config.as_ref(), unix_socket_path, custom_headers)?;
     let mut builder = ClientBuilder::new(raw_client);
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     if unix_socket_path.is_some() {
         builder = builder.with(HttpsToHttpMiddleware);
     }
@@ -426,7 +426,7 @@ pub fn request_id_from_response(res: &Response) -> &str {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     #[test]
     fn test_url_without_query_drops_query() {
         let url = reqwest::Url::parse("https://example.com/xorb?X-Amz-Credential=abc&X-Amz-Signature=secret").unwrap();
@@ -450,7 +450,7 @@ mod tests {
         assert!(debug.contains("/xorb"));
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "emscripten")))]
     mod uds_tests {
         use super::*;
 
