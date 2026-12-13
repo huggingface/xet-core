@@ -45,6 +45,15 @@ pub struct ReconstructionTermManager {
     total_transfer_bytes_reported: u64,
 }
 
+impl Drop for ReconstructionTermManager {
+    /// Aborts prefetches nobody will consume, such as after the reconstruction is cancelled.
+    fn drop(&mut self) {
+        for prefetch in &self.prefetch_queue {
+            prefetch.abort();
+        }
+    }
+}
+
 impl ReconstructionTermManager {
     pub async fn new(
         ctx: XetContext,
@@ -326,5 +335,48 @@ impl ReconstructionTermManager {
         self.prefetch_queue.push_back(jh);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use xet_client::cas_client::{ClientTestingUtils, DirectAccessClient, LocalClient};
+
+    use super::*;
+
+    /// Dropping the manager must abort its queued prefetches rather than leave them running (#942).
+    #[tokio::test]
+    async fn test_drop_aborts_prefetches() {
+        let ctx = XetContext::default().unwrap();
+        let client = LocalClient::temporary(ctx.clone()).await.unwrap();
+        let file_contents = client.upload_random_file(&[(1, (0, 4))], 101).await.unwrap();
+        let idle_count = Arc::strong_count(&client);
+
+        // Hold each prefetch in `get_reconstruction`, so it can only end early by being aborted.
+        client.set_api_delay_range(Some(Duration::from_secs(60)..Duration::from_secs(60)));
+        let config = Arc::new(ctx.config.reconstruction.clone());
+        let manager = ReconstructionTermManager::new(
+            ctx,
+            config,
+            client.clone(),
+            file_contents.file_hash,
+            FileRange::full(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!manager.prefetch_queue.is_empty());
+        assert!(Arc::strong_count(&client) > idle_count + 1, "the prefetch tasks should hold the client");
+
+        drop(manager);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&client) > idle_count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the prefetch tasks kept running after the manager was dropped");
     }
 }
