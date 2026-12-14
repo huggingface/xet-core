@@ -340,6 +340,8 @@ mod tests {
             total_transfer_bytes,
             total_transfer_bytes_completed,
             total_transfer_bytes_completion_rate: None,
+            total_verification_bytes: 0,
+            total_verification_bytes_completed: 0,
             shard: None,
         }
     }
@@ -349,6 +351,8 @@ mod tests {
             item_name: name.to_string(),
             total_bytes,
             bytes_completed,
+            total_verification_bytes: 0,
+            total_verification_bytes_completed: 0,
         }
     }
 

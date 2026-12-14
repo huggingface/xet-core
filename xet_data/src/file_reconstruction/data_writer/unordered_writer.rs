@@ -101,7 +101,7 @@ impl DataWriter for UnorderedWriter {
             let result = async {
                 run_state.check_error()?;
 
-                let data = data_future.await?;
+                let (data, _chunk_lengths) = data_future.await?;
 
                 if data.len() as u64 != expected_size {
                     return Err(FileReconstructionError::InternalWriterError(format!(
@@ -195,13 +195,15 @@ mod tests {
     use super::*;
 
     fn immediate_future(data: Bytes) -> DataFuture {
-        Box::pin(async move { Ok(data) })
+        let chunk_lengths = vec![data.len() as u32];
+        Box::pin(async move { Ok((data, chunk_lengths)) })
     }
 
     fn delayed_future(data: Bytes, delay: Duration) -> DataFuture {
+        let chunk_lengths = vec![data.len() as u32];
         Box::pin(async move {
             tokio::time::sleep(delay).await;
-            Ok(data)
+            Ok((data, chunk_lengths))
         })
     }
 
