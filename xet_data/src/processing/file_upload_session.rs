@@ -7,8 +7,8 @@ use std::io::Read;
 use std::mem::{swap, take};
 #[cfg(not(target_family = "wasm"))]
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 #[cfg(not(target_family = "wasm"))]
 use bytes::Bytes;
@@ -21,7 +21,8 @@ use tokio_with_wasm::alias as tokio;
 use tracing::Span;
 use tracing::{Instrument, info_span, instrument};
 use xet_client::cas_client::{Client, ProgressCallback};
-use xet_core_structures::metadata_shard::file_structs::MDBFileInfo;
+use xet_core_structures::merklehash::MerkleHash;
+use xet_core_structures::metadata_shard::file_structs::{FileDataSequenceEntry, MDBFileInfo};
 use xet_core_structures::xorb_object::SerializedXorbObject;
 use xet_runtime::core::XetContext;
 use xet_runtime::utils::UniqueId;
@@ -37,6 +38,27 @@ use crate::error::{DataError, Result};
 use crate::progress_tracking::upload_tracking::{CompletionTracker, FileXorbDependency};
 use crate::progress_tracking::{GroupProgressReport, ItemProgressReport, UploadGroupProgress};
 
+/// Whether successful writes through the supplied client establish remote shard availability.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum UploadShardCachePolicy {
+    /// Writes reach the remote CAS: export uploaded shards to the shared shard cache, and record uploaded xorbs so
+    /// later sessions for the same endpoint can resume against them.
+    #[default]
+    Populate,
+    /// Writes don't establish remote availability, for example with a local staging client: leave both the shared
+    /// shard cache and the xorb resume records untouched.
+    Skip,
+}
+
+/// Additional deduplication source whose xorb dependencies are already persisted.
+/// Matches require no transfer by this upload session. The caller owns their lifetime
+/// and any later transfer to a remote service.
+#[cfg_attr(not(target_family = "wasm"), async_trait::async_trait)]
+#[cfg_attr(target_family = "wasm", async_trait::async_trait(?Send))]
+pub trait DeduplicationSource: Send + Sync {
+    async fn query(&self, hashes: &[MerkleHash]) -> Result<Option<(usize, FileDataSequenceEntry)>>;
+}
+
 /// Manages the translation of files between the
 /// MerkleDB / pointer file format and the materialized version.
 ///
@@ -47,6 +69,7 @@ pub struct FileUploadSession {
     pub(crate) ctx: XetContext,
     pub(crate) client: Arc<dyn Client>,
     pub(crate) shard_interface: SessionShardInterface,
+    pub(crate) dedup_source: Option<Arc<dyn DeduplicationSource>>,
 
     /// Tracking upload completion between xorbs and files.
     pub(crate) completion_tracker: Arc<CompletionTracker>,
@@ -62,6 +85,12 @@ pub struct FileUploadSession {
 
     /// Set to true after finalize() has been called.
     finalized: AtomicBool,
+
+    /// First failure that can leave other files' data missing: registering or uploading a xorb, or
+    /// writing file info for a cut xorb. Other files can dedup against a xorb before its upload
+    /// finishes, and a cut can hold other files' data, so finalize returns this error even if the
+    /// file that hit it was abandoned.
+    upload_error: StdMutex<Option<Arc<DataError>>>,
 
     /// Session start, for the telemetry `duration_ms` and `ingest_ms`.
     #[cfg(not(target_family = "wasm"))]
@@ -95,23 +124,69 @@ impl FileUploadSession {
 
         let client = create_remote_client(&config, &session_id, dry_run).await?;
 
+        Self::with_client(
+            config,
+            client,
+            dry_run,
+            completion_tracker,
+            None,
+            #[cfg(not(target_family = "wasm"))]
+            UploadShardCachePolicy::Populate,
+        )
+        .await
+    }
+
+    /// Creates a session with a custom transfer client and optional additional dedup source.
+    /// Use `Skip` when successful client writes do not establish remote availability.
+    #[cfg(not(target_family = "wasm"))]
+    pub async fn new_with_client(
+        config: Arc<TranslatorConfig>,
+        client: Arc<dyn Client>,
+        dedup_source: Option<Arc<dyn DeduplicationSource>>,
+        cache_policy: UploadShardCachePolicy,
+    ) -> Result<Arc<Self>> {
+        let progress = UploadGroupProgress::with_speed_config(
+            config.ctx.config.data.progress_update_speed_sampling_window,
+            config.ctx.config.data.progress_update_speed_min_observations,
+        );
+        Self::with_client(config, client, false, Arc::new(CompletionTracker::new(progress)), dedup_source, cache_policy)
+            .await
+    }
+
+    async fn with_client(
+        config: Arc<TranslatorConfig>,
+        client: Arc<dyn Client>,
+        dry_run: bool,
+        completion_tracker: Arc<CompletionTracker>,
+        dedup_source: Option<Arc<dyn DeduplicationSource>>,
+        #[cfg(not(target_family = "wasm"))] cache_policy: UploadShardCachePolicy,
+    ) -> Result<Arc<Self>> {
+        let ctx = config.ctx.clone();
         #[cfg(target_family = "wasm")]
         let shard_interface = SessionShardInterface::new(&ctx, config.clone(), client.clone(), dry_run).await?;
 
         #[cfg(not(target_family = "wasm"))]
-        let shard_interface =
-            SessionShardInterface::new(&ctx, config.clone(), client.clone(), completion_tracker.clone(), dry_run)
-                .await?;
+        let shard_interface = SessionShardInterface::new(
+            &ctx,
+            config.clone(),
+            client.clone(),
+            completion_tracker.clone(),
+            dry_run,
+            cache_policy,
+        )
+        .await?;
 
         let session = Arc::new(Self {
             ctx,
             shard_interface,
+            dedup_source,
             client,
             completion_tracker,
             current_session_data: Mutex::new(DataAggregator::default()),
             deduplication_metrics: Mutex::new(DeduplicationMetrics::default()),
             xorb_upload_tasks: Mutex::new(JoinSet::new()),
             finalized: AtomicBool::new(false),
+            upload_error: StdMutex::new(None),
             #[cfg(not(target_family = "wasm"))]
             started_at: std::time::Instant::now(),
         });
@@ -339,8 +414,32 @@ impl FileUploadSession {
 
     /// Registers a new xorb for upload, returning true if the xorb was added to the upload queue and false
     /// if it was already in the queue and didn't need to be uploaded again.
+    ///
+    /// A failure, which may be another file's xorb upload collected here, is kept by the session.
     #[instrument(skip_all, name="FileUploadSession::register_new_xorb_for_upload", fields(xorb_len = xorb.num_bytes()))]
     pub(crate) async fn register_new_xorb(
+        self: &Arc<Self>,
+        xorb: RawXorbData,
+        file_dependencies: &[FileXorbDependency],
+    ) -> Result<bool> {
+        self.register_new_xorb_impl(xorb, file_dependencies)
+            .await
+            .map_err(|e| self.keep_upload_error(e))
+    }
+
+    /// Keeps the first failure in `upload_error` so finalize returns it, and hands the caller the same
+    /// shared error so both classify alike. Later failures go back to their caller unchanged.
+    fn keep_upload_error(&self, err: DataError) -> DataError {
+        let mut kept = self.upload_error.lock().unwrap();
+        if kept.is_some() {
+            return err;
+        }
+        let shared = Arc::new(err);
+        *kept = Some(shared.clone());
+        DataError::Shared(shared)
+    }
+
+    async fn register_new_xorb_impl(
         self: &Arc<Self>,
         xorb: RawXorbData,
         file_dependencies: &[FileXorbDependency],
@@ -562,7 +661,11 @@ impl FileUploadSession {
             });
 
             if register_files {
-                self.shard_interface.add_file_reconstruction_info(fi).await?;
+                // The cut may hold other files' data, so a failure here must fail the session too.
+                self.shard_interface
+                    .add_file_reconstruction_info(fi)
+                    .await
+                    .map_err(|e| self.keep_upload_error(e))?;
             } else {
                 file_infos.push(fi);
             }
@@ -603,7 +706,12 @@ impl FileUploadSession {
         #[cfg(not(target_family = "wasm"))]
         let finalize_started = std::time::Instant::now();
 
-        let result = self.clone().finalize_inner(return_files).await;
+        // A kept failure is the root cause, so it wins over whatever finalize itself hit.
+        let result = self
+            .clone()
+            .finalize_inner(return_files)
+            .await
+            .map_err(|e| self.upload_error.lock().unwrap().clone().map_or(e, DataError::Shared));
 
         #[cfg(not(target_family = "wasm"))]
         {
@@ -651,6 +759,12 @@ impl FileUploadSession {
 
         while let Some(result) = upload_tasks.join_next().await {
             result??;
+        }
+
+        // Return an earlier upload failure that went unnoticed because the file that hit it was aborted.
+        let upload_error = self.upload_error.lock().unwrap().clone();
+        if let Some(e) = upload_error {
+            return Err(DataError::Shared(e));
         }
 
         let all_file_info = if return_files {
@@ -882,7 +996,7 @@ mod tests {
         let config = TranslatorConfig::local_config(&ctx, cas_path).unwrap();
         let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-        let (_id, _n_bytes) = session.download_file(&xet_file, output_path).await.unwrap();
+        let (_id, _n_bytes) = session.download_file(&xet_file, output_path, false).await.unwrap();
     }
 
     use std::fs::{read, write};
@@ -922,6 +1036,71 @@ mod tests {
     }
 
     #[test]
+    fn test_completion_tracker_complete_after_cleaner_abort() {
+        let temp = tempdir().unwrap();
+        let ctx = XetContext::default().unwrap();
+        let config = TranslatorConfig::local_config(&ctx, &temp.path().join("cas")).unwrap();
+
+        ctx.runtime
+            .bridge_sync(async move {
+                let upload_session = FileUploadSession::new(config.into()).await.unwrap();
+                let (_id, mut cleaner) = upload_session
+                    .start_clean(Some("aborted.bin".into()), None, Sha256Policy::Compute)
+                    .unwrap();
+                // Less than a chunk: all bytes are still buffered when we abort.
+                cleaner.add_data(b"unfinished").await.unwrap();
+                assert_eq!(upload_session.report().total_bytes, 10);
+
+                cleaner.abort().await;
+
+                // Finalize (which runs `assert_complete` in debug builds) succeeds without the file.
+                let (_, progress) = upload_session.finalize_with_report().await.unwrap();
+                assert_eq!((progress.total_bytes_completed, progress.total_bytes), (0, 0));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn test_collected_xorb_failure_fails_finalize() {
+        let temp = tempdir().unwrap();
+        let ctx = XetContext::default().unwrap();
+        let config = TranslatorConfig::local_config(&ctx, &temp.path().join("cas")).unwrap();
+
+        ctx.runtime
+            .bridge_sync(async move {
+                let upload_session = FileUploadSession::new(config.into()).await.unwrap();
+                let (_id, mut cleaner) = upload_session
+                    .start_clean(Some("file.bin".into()), None, Sha256Policy::Skip)
+                    .unwrap();
+                cleaner.add_data(b"unfinished").await.unwrap();
+
+                // Stand-in for another file's xorb upload failing in the background.
+                let failed_upload = upload_session
+                    .xorb_upload_tasks
+                    .lock()
+                    .await
+                    .spawn(async { Err(DataError::HashNotFound) });
+                while !failed_upload.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+
+                // The detached finish cuts a xorb, so it collects the failure and fails.
+                let Err(DataError::Shared(collected)) = cleaner.finish_with_chunks_detached().await else {
+                    panic!("expected the shared upload failure");
+                };
+
+                // The collected failure was removed from the task set, but finalize still returns it,
+                // as the same error the finish got.
+                let Err(DataError::Shared(finalized)) = upload_session.finalize_with_report().await else {
+                    panic!("expected the shared upload failure");
+                };
+                assert!(Arc::ptr_eq(&collected, &finalized));
+                assert!(matches!(*finalized, DataError::HashNotFound));
+            })
+            .unwrap();
+    }
+
+    #[test]
     fn test_clean_skip_sha256_no_metadata_ext() {
         let temp = tempdir().unwrap();
         let data = b"Hello, skip sha256!";
@@ -950,5 +1129,78 @@ mod tests {
                 assert!(file_infos[0].metadata_ext.is_none(), "Skip should produce no metadata_ext");
             })
             .unwrap();
+    }
+
+    /// Dedup source backed by an in-memory shard, standing in for xorbs persisted outside the session.
+    struct InMemoryDeduplicationSource(xet_core_structures::metadata_shard::shard_in_memory::MDBInMemoryShard);
+
+    #[async_trait::async_trait]
+    impl DeduplicationSource for InMemoryDeduplicationSource {
+        async fn query(&self, hashes: &[MerkleHash]) -> Result<Option<(usize, FileDataSequenceEntry)>> {
+            Ok(self.0.chunk_hash_dedup_query(hashes))
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_dedup_source_matches_are_not_uploaded() -> Result<()> {
+        use rand::prelude::*;
+        use xet_client::cas_client::MemoryClient;
+        use xet_core_structures::metadata_shard::xorb_structs::{
+            MDBXorbInfo, XorbChunkSequenceEntry, XorbChunkSequenceHeader,
+        };
+
+        use crate::deduplication::Chunker;
+
+        let mut data = vec![0u8; 512 * 1024];
+        StdRng::seed_from_u64(7).fill_bytes(&mut data);
+
+        // Describe the whole file as one xorb that exists only in the dedup source.
+        let source_xorb_hash = MerkleHash::from([9, 9, 9, 9]);
+        let mut chunk_entries = Vec::new();
+        let mut offset = 0;
+        for chunk in Chunker::default().next_block(&data, true) {
+            chunk_entries.push(XorbChunkSequenceEntry::new(chunk.hash, chunk.data.len(), offset));
+            offset += chunk.data.len();
+        }
+        let mut source_shard = xet_core_structures::metadata_shard::shard_in_memory::MDBInMemoryShard::default();
+        source_shard.add_xorb_block(Arc::new(MDBXorbInfo {
+            metadata: XorbChunkSequenceHeader::new(source_xorb_hash, chunk_entries.len(), data.len()),
+            chunks: chunk_entries,
+        }))?;
+
+        let ctx = XetContext::from_external(tokio::runtime::Handle::current(), xet_runtime::config::XetConfig::new());
+        let dir = tempfile::tempdir()?;
+        let session = FileUploadSession::new_with_client(
+            Arc::new(TranslatorConfig::memory_config(&ctx, dir.path())?),
+            MemoryClient::new(ctx.clone()),
+            Some(Arc::new(InMemoryDeduplicationSource(source_shard))),
+            UploadShardCachePolicy::Skip,
+        )
+        .await?;
+
+        let (_id, mut cleaner) =
+            session.start_clean(Some("test".into()), Some(data.len() as u64), Sha256Policy::Skip)?;
+        cleaner.add_data(&data).await?;
+        cleaner.finish().await?;
+
+        let progress = session.clone();
+        let (metrics, file_infos) = session.finalize_with_file_info().await?;
+
+        // Every byte is deduped against the source, so no xorb is uploaded.
+        assert_eq!(metrics.deduped_bytes, data.len() as u64);
+        assert_eq!(metrics.new_bytes, 0);
+        assert_eq!(metrics.xorb_bytes_uploaded, 0);
+
+        // The file is reconstructed from the source's xorb.
+        assert_eq!(file_infos.len(), 1);
+        let segments = &file_infos[0].segments;
+        assert!(!segments.is_empty());
+        assert!(segments.iter().all(|segment| segment.xorb_hash == source_xorb_hash));
+
+        // Progress completes without waiting for an upload of that xorb.
+        let report = progress.report();
+        assert_eq!(report.total_bytes, data.len() as u64);
+        assert_eq!(report.total_bytes_completed, data.len() as u64);
+        Ok(())
     }
 }

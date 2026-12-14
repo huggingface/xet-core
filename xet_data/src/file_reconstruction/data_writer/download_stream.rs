@@ -125,7 +125,7 @@ impl DownloadStream {
 
         match self.receiver.blocking_recv() {
             Some(SequentialRetrievalItem::Data { receiver, permit }) => {
-                let data = match receiver.blocking_recv() {
+                let (data, _chunk_lengths) = match receiver.blocking_recv() {
                     Ok(data) => data,
                     Err(_) => {
                         self.run_state.check_error()?;
@@ -167,7 +167,7 @@ impl DownloadStream {
 
         match item {
             Some(SequentialRetrievalItem::Data { receiver, permit }) => {
-                let data = match receiver.await {
+                let (data, _chunk_lengths) = match receiver.await {
                     Ok(data) => data,
                     Err(_) => {
                         self.run_state.check_error()?;

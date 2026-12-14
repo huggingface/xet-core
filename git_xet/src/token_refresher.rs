@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use git_extension_common::{GitRepo, GitUrl};
 use http::header::HeaderMap;
 use xet_client::cas_client::auth::DirectRefreshRouteTokenRefresher;
 use xet_client::common::http_client::build_http_client;
@@ -8,8 +9,6 @@ use xet_runtime::core::XetContext;
 
 use crate::auth::get_credential;
 use crate::errors::Result;
-use crate::git_repo::GitRepo;
-use crate::git_url::GitUrl;
 
 /// Build a [`DirectRefreshRouteTokenRefresher`] for the git-xet path,
 /// deriving credentials from the git repo's credential helper.
@@ -26,7 +25,7 @@ pub fn new_git_token_refresher(
         Some(r) => r,
         None => repo.remote_url()?,
     };
-    let cred_helper = get_credential(repo, &remote_url, operation)?;
+    let (cred_helper, _) = get_credential(repo, &remote_url, operation)?;
     let client = build_http_client(ctx, session_id, None, custom_headers)?;
     Ok(DirectRefreshRouteTokenRefresher::new(
         ctx.clone(),

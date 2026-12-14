@@ -16,16 +16,23 @@ use super::super::error::Result;
 use super::retrieval_urls::{TermBlockRetrievalURLs, XorbURLProvider};
 use crate::progress_tracking::ItemProgressUpdater;
 
-/// Downloaded and decompressed data for a xorb block, including chunk boundary offsets.
+/// Byte position and length of a chunk within a xorb block's decompressed data.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ChunkPosition {
+    pub offset: usize,
+    pub size: usize,
+}
+
+/// Downloaded and decompressed data for a xorb block, including chunk boundary metadata.
 ///
 /// A single `XorbBlockData` may hold data from multiple disjoint chunk ranges
 /// (V2 multi-range fetch). The chunks are concatenated in range order, and
-/// `chunk_offsets` maps each chunk index to its byte position within `data`.
+/// `chunks` maps each chunk index to its position and length within `data`.
 pub struct XorbBlockData {
-    /// Pairs of (chunk_index, byte_offset) mapping each chunk to its start position
-    /// within `data`. Because the block can span multiple disjoint chunk ranges,
-    /// storing the chunk index alongside the offset avoids ambiguity.
-    pub chunk_offsets: Vec<(usize, usize)>,
+    /// Pairs of (chunk_index, chunk_data) for each chunk in `data`. Because the
+    /// block can span multiple disjoint chunk ranges, storing the chunk index
+    /// alongside the chunk metadata avoids ambiguity.
+    pub chunks: Vec<(usize, ChunkPosition)>,
 
     /// The concatenated decompressed chunk data for all ranges in this block.
     pub data: Bytes,
@@ -74,17 +81,27 @@ impl PartialEq for XorbBlock {
 
 impl Eq for XorbBlock {}
 
-/// Builds chunk offset pairs from chunk ranges and a flat byte-offset slice.
-fn build_chunk_offsets(chunk_ranges: &[ChunkRange], byte_offsets: &[u32]) -> Vec<(usize, usize)> {
-    let mut chunk_offsets = Vec::new();
+/// Builds chunk metadata from chunk ranges and a flat byte-offset slice.
+fn build_chunk_data(chunk_ranges: &[ChunkRange], byte_offsets: &[u32]) -> Vec<(usize, ChunkPosition)> {
+    let chunk_count = chunk_ranges.iter().map(|range| (range.end - range.start) as usize).sum();
+    let mut chunks = Vec::with_capacity(chunk_count);
     let mut offset_idx = 0;
     for range in chunk_ranges {
         for chunk_idx in range.start..range.end {
-            chunk_offsets.push((chunk_idx as usize, byte_offsets[offset_idx] as usize));
+            let chunk_idx = chunk_idx as usize;
+            let offset = byte_offsets[offset_idx] as usize;
+            let end = byte_offsets[offset_idx + 1] as usize;
+            chunks.push((
+                chunk_idx,
+                ChunkPosition {
+                    offset,
+                    size: end - offset,
+                },
+            ));
             offset_idx += 1;
         }
     }
-    chunk_offsets
+    chunks
 }
 
 impl XorbBlock {
@@ -128,9 +145,9 @@ impl XorbBlock {
                             let transfer_bytes: u64 = http_ranges.iter().map(|r| r.length()).sum();
                             updater.report_transfer_bytes_completed(transfer_bytes);
                         }
-                        let chunk_offsets = build_chunk_offsets(&chunk_ranges, &cache_range.offsets);
+                        let chunks = build_chunk_data(&chunk_ranges, &cache_range.offsets);
                         let data = Bytes::from(cache_range.data);
-                        return Ok(Arc::new(XorbBlockData { chunk_offsets, data }));
+                        return Ok(Arc::new(XorbBlockData { chunks, data }));
                     }
                 }
 
@@ -175,9 +192,8 @@ impl XorbBlock {
                     });
                 }
 
-                let chunk_offsets = build_chunk_offsets(&chunk_ranges, &chunk_byte_offsets);
-
-                Ok(Arc::new(XorbBlockData { chunk_offsets, data }))
+                let chunks = build_chunk_data(&chunk_ranges, &chunk_byte_offsets);
+                Ok(Arc::new(XorbBlockData { chunks, data }))
             })
             .await
             .cloned()
@@ -264,6 +280,25 @@ mod tests {
                 uncompressed_size: *size,
             })
             .collect()
+    }
+
+    #[test]
+    fn test_build_chunk_data() {
+        let ranges = &[ChunkRange::new(2, 5), ChunkRange::new(7, 9)];
+        let byte_offsets = &[0, 3, 8, 15, 20, 24];
+
+        let chunks = build_chunk_data(ranges, byte_offsets);
+
+        assert_eq!(
+            chunks,
+            vec![
+                (2, ChunkPosition { offset: 0, size: 3 }),
+                (3, ChunkPosition { offset: 3, size: 5 }),
+                (4, ChunkPosition { offset: 8, size: 7 }),
+                (7, ChunkPosition { offset: 15, size: 5 }),
+                (8, ChunkPosition { offset: 20, size: 4 }),
+            ]
+        );
     }
 
     #[test]

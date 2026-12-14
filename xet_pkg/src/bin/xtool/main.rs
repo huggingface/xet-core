@@ -156,20 +156,19 @@ pub fn normalize_endpoint(raw: &str) -> String {
 /// paths, or http(s) servers on a loopback address (e.g. a test CAS on
 /// `http://127.0.0.1:PORT`). Anything else is a remote CAS and is rejected.
 fn upload_endpoint_allowed(endpoint: &str) -> bool {
-    if !endpoint.contains("://") {
+    // `local://` endpoints are checked before URL parsing: a Windows path such as
+    // `local://C:\cas` is not a valid URL (`C:\cas` parses as a host with a bad port).
+    if !endpoint.contains("://") || endpoint.starts_with("local://") {
         return true;
     }
     let Ok(url) = url::Url::parse(endpoint) else {
         return false;
     };
-    match url.scheme() {
-        "local" => true,
-        _ => match url.host() {
-            Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            None => false,
-        },
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
     }
 }
 
@@ -306,6 +305,7 @@ mod tests {
     #[test]
     fn test_upload_endpoint_allowed_only_for_local() {
         assert!(upload_endpoint_allowed("local:///tmp/cas"));
+        assert!(upload_endpoint_allowed(r"local://C:\Users\runner\AppData\Local\Temp\cas"));
         assert!(upload_endpoint_allowed(&normalize_endpoint("/tmp/cas")));
         assert!(upload_endpoint_allowed("relative/path"));
         assert!(upload_endpoint_allowed("http://localhost:8080"));

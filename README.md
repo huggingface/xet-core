@@ -98,7 +98,7 @@ Quick debugging environment variables:
 ```bash
 RUST_BACKTRACE=full          # full Rust backtraces on panic
 RUST_LOG=info                # enable hf-xet logging
-HF_XET_LOG_FILE=/tmp/xet.log # write logs to a file (defaults to stdout)
+HF_XET_LOG_DEST=/tmp/xet.log # log file, or a directory with a trailing / (defaults to ~/.cache/huggingface/xet/logs/)
 ```
 
 ### Telemetry
@@ -113,6 +113,10 @@ To turn it off:
 ```bash
 HF_XET_TELEMETRY_ENABLED=0
 ```
+
+It is also off whenever huggingface_hub's telemetry opt-outs are set: `HF_HUB_DISABLE_TELEMETRY`,
+`DISABLE_TELEMETRY`, `DO_NOT_TRACK`, `HF_HUB_OFFLINE`, or `TRANSFORMERS_OFFLINE` (any of `1`, `ON`,
+`YES`, `TRUE`). These win over `HF_XET_TELEMETRY_ENABLED=1`.
 
 Tuning (rarely needed):
 
@@ -241,6 +245,28 @@ When adding or modifying code in the wasm-reachable crates, please keep the wasm
 - Gate filesystem-only code (`std::fs`, `tokio::fs`, `OpenOptions`, `spawn_blocking`, disk caches, file-path download methods) with `#[cfg(not(target_family = "wasm"))]`.
 
 See `api_changes/update_260515_wasm_target_support.md` for the full set of wasm-only differences and the patterns wasm-reachable code must follow. The example browser pages live at `wasm/hf_xet_wasm/examples/download.html` and `wasm/hf_xet_wasm/examples/upload.html`.
+
+### Developing with Nix
+
+If you use Nix run `nix develop` to enter the development shell defined in `flake.nix`. It provides
+all tools required to build and test Rust and Python packages along with some useful aliases.
+
+```bash
+# Entering the devshell
+nix develop
+
+cargo build     # build Rust crates
+cargo test      # test Rust crates
+cargo bench     # run benchmarks
+fmt             # run nightly fmt with --manifest-path ./Cargo.toml --all flags
+clippy          # run clippy with -r --verbose -- -D warnings
+build-python    # build hf_xet Python Package into local .venv
+test-python     # run integration tests with freshly built hf_xet package
+
+# you can also interact with it with ipython
+ipython
+In [1]: import hf_xet
+```
 
 ## References & History
 

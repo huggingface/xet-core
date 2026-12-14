@@ -16,18 +16,19 @@ path = "src/lib.rs"
 doctest = false
 
 [dependencies]
-xet-runtime = { version = "1.6.0", path = "../xet_runtime" }
-xet-core-structures = { version = "1.6.0", path = "../xet_core_structures" }
-xet-client = { version = "1.6.0", path = "../xet_client", default-features = false }
+xet-runtime = { version = "1.8.2", path = "../xet_runtime" }
+xet-core-structures = { version = "1.8.2", path = "../xet_core_structures" }
+xet-client = { version = "1.8.2", path = "../xet_client", default-features = false }
 
-anyhow = { workspace = true }
+anyhow = { workspace = true, optional = true }
 async-trait = { workspace = true }
+bytemuck = { workspace = true }
 bytes = { workspace = true }
-chrono = { workspace = true }
 clap = { workspace = true, optional = true }
 gearhash = { workspace = true }
 http = { workspace = true }
 itertools = { workspace = true }
+jiff = { workspace = true }
 more-asserts = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
@@ -35,12 +36,15 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio-util = { workspace = true }
+tokio_with_wasm = { workspace = true, features = ["rt", "sync", "macros"] }
 tracing = { workspace = true }
 url = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 pyo3 = { workspace = true, optional = true }
 
 [target.'cfg(target_family = "wasm")'.dependencies]
+# The current time comes from the JS host on wasm32-unknown-unknown.
+jiff = { workspace = true, features = ["js"] }
 tokio = { workspace = true, features = [
     "sync",
     "macros",
@@ -48,7 +52,6 @@ tokio = { workspace = true, features = [
     "rt",
     "time",
 ] }
-tokio_with_wasm = { workspace = true, features = ["rt", "sync", "macros"] }
 web-time = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -80,7 +83,6 @@ path = "examples/xorb-check/main.rs"
 [dev-dependencies]
 clap = { workspace = true }
 criterion = { version = "0.7", features = ["async_tokio"] }
-ctor = { workspace = true }
 dirs = { workspace = true }
 rand = { workspace = true }
 regex = { workspace = true }
@@ -88,6 +90,7 @@ serial_test = { workspace = true }
 tempfile = { workspace = true }
 tracing-test = { workspace = true }
 xet-client = { path = "../xet_client", features = ["simulation"] }
+xet-runtime = { path = "../xet_runtime", features = ["test-utils"] }
 
 [[bench]]
 name = "reconstruction_bench"
@@ -97,13 +100,14 @@ harness = false
 default = ["rustls-tls"]
 # TLS backend for the underlying reqwest client; see the xet-client crate.
 rustls-tls = ["xet-client/rustls-tls"]
+rustls-no-provider = ["xet-client/rustls-no-provider"]
 native-tls = ["xet-client/native-tls"]
 native-tls-vendored = ["xet-client/native-tls-vendored"]
 strict = []
 smoke-test = []
 expensive_tests = []
 # Internal tooling (the `x` and `xtool` binaries). Off by default.
-internal-tools = ["dep:clap"]
+internal-tools = ["dep:anyhow", "dep:clap"]
 fd-track = ["xet-runtime/fd-track", "xet-client/fd-track"]
 python = ["dep:pyo3"]
 simulation = ["xet-client/simulation", "xet-core-structures/simulation"]

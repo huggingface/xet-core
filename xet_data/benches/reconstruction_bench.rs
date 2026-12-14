@@ -53,7 +53,7 @@ fn bench_sequential_non_vectored(c: &mut Criterion) {
                     let path = dir.path().join("out.bin");
                     FileReconstructor::new(&ctx, &client, hash)
                         .with_config(cfg)
-                        .reconstruct_to_file(&path, None, false)
+                        .reconstruct_to_file(&path, None, None, None)
                         .await
                         .unwrap();
                 }
@@ -83,7 +83,7 @@ fn bench_sequential_vectored(c: &mut Criterion) {
                     let path = dir.path().join("out.bin");
                     FileReconstructor::new(&ctx, &client, hash)
                         .with_config(cfg)
-                        .reconstruct_to_file(&path, None, false)
+                        .reconstruct_to_file(&path, None, None, None)
                         .await
                         .unwrap();
                 }

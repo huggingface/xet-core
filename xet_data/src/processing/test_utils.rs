@@ -361,7 +361,7 @@ impl HydrateDehydrateTest {
             let out_filename = self.dest_dir.join(entry.file_name());
 
             let xf: XetFileInfo = serde_json::from_reader(File::open(entry.path()).unwrap()).unwrap();
-            let (_id, _) = session.download_file(&xf, &out_filename).await.unwrap();
+            let (_id, _) = session.download_file(&xf, &out_filename, false).await.unwrap();
         }
     }
 
@@ -478,5 +478,13 @@ impl TestEnvironment {
     #[cfg(feature = "simulation")]
     pub fn telemetry_docs(&self) -> Vec<serde_json::Value> {
         self._server.as_ref().map(|s| s.telemetry_docs()).unwrap_or_default()
+    }
+
+    /// Turns the simulation server's xorb upload grant API on or off.
+    #[cfg(feature = "simulation")]
+    pub async fn set_xorb_upload_grants_enabled(&self, enabled: bool) {
+        if let Some(server) = &self._server {
+            server.set_xorb_upload_grants_enabled(enabled).await.unwrap();
+        }
     }
 }

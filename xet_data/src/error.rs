@@ -1,4 +1,5 @@
 use std::string::FromUtf8Error;
+use std::sync::Arc;
 use std::sync::mpsc::RecvError;
 
 use thiserror::Error;
@@ -9,6 +10,7 @@ use xet_client::cas_client::auth::AuthError;
 use xet_core_structures::CoreError;
 use xet_core_structures::merklehash::DataHashError;
 use xet_runtime::RuntimeError;
+#[cfg(not(target_family = "wasm"))]
 use xet_runtime::core::par_utils::ParutilsError;
 use xet_runtime::utils::errors::SingleflightError;
 
@@ -50,11 +52,7 @@ pub enum DataError {
     ClientError(#[from] ClientError),
 
     #[error("Subtask scheduling error: {0}")]
-    JoinError(#[from] tokio::task::JoinError),
-
-    #[cfg(target_family = "wasm")]
-    #[error("Subtask scheduling error (wasm): {0}")]
-    WasmTaskJoinError(#[from] tokio_with_wasm::task::JoinError),
+    JoinError(#[from] tokio_with_wasm::alias::task::JoinError),
 
     #[error("Non-small file not cleaned: {0}")]
     FileNotCleanedError(#[from] FromUtf8Error),
@@ -88,8 +86,17 @@ pub enum DataError {
     #[error("File reconstruction error: {0}")]
     FileReconstructionError(#[from] FileReconstructionError),
 
+    #[cfg(not(target_family = "wasm"))]
+    #[error("Resume metadata error: {0}")]
+    ResumeMetadata(#[from] crate::file_reconstruction::ResumeMetadataError),
+
     #[error("Runtime error: {0}")]
     RuntimeError(#[from] RuntimeError),
+
+    /// One failure reported to several callers, e.g. a session-wide upload failure returned both
+    /// to the file that hit it and to finalize. Classify it by the inner error.
+    #[error(transparent)]
+    Shared(Arc<DataError>),
 }
 
 pub type Result<T> = std::result::Result<T, DataError>;
@@ -105,6 +112,7 @@ impl From<SingleflightError<DataError>> for DataError {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl From<ParutilsError<DataError>> for DataError {
     fn from(value: ParutilsError<DataError>) -> Self {
         match value {

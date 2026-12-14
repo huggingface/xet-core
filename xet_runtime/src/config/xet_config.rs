@@ -35,6 +35,14 @@ macro_rules! impl_xet_config_group_dispatch {
                 $(self.$group.apply_env_overrides();)*
                 #[cfg(not(target_family = "wasm"))]
                 self.system_monitor.apply_env_overrides();
+
+                // huggingface_hub's telemetry opt-outs have inverted polarity, so they can't be
+                // ENVIRONMENT_NAME_ALIASES entries. Applied last so an opt-out beats an explicit
+                // HF_XET_TELEMETRY_ENABLED=1.
+                if $crate::utils::configuration_utils::telemetry_opted_out() {
+                    self.telemetry.enabled = false;
+                }
+
                 self
             }
 
@@ -134,15 +142,10 @@ crate::all_config_groups!(impl_xet_config_group_dispatch);
 impl XetConfig {
     /// Create a new XetConfig instance with default values and apply environment variable overrides.
     /// If high performance mode is enabled (via environment variables HF_XET_HIGH_PERFORMANCE or HF_XET_HP),
-    /// also applies high performance settings automatically.
-    /// This is equivalent to `XetConfig::default().with_env_overrides()`, with `with_high_performance()`
-    /// called conditionally if high performance mode is enabled.
+    /// high performance settings are applied first and environment variable overrides afterwards,
+    /// so an explicitly set environment variable always beats the high performance preset.
     pub fn new() -> Self {
-        let mut config = Self::default().with_env_overrides();
-        if crate::utils::is_high_performance() {
-            config = config.with_high_performance();
-        }
-        config
+        Self::builder_from_env().build()
     }
 
     /// Apply high performance mode settings to this configuration.
@@ -152,10 +155,13 @@ impl XetConfig {
     /// - HF_XET_HIGH_PERFORMANCE
     /// - HF_XET_HP
     ///
-    /// This method sets the following values to their high performance defaults:
-    /// - data.max_concurrent_file_ingestion: 8 -> 100
+    /// This method raises file ingestion concurrency, widens the adaptive concurrency
+    /// bands, raises the reconstruction fetch sizes, and applies the high performance
+    /// (memory-derived) download buffer values.
     ///
-    /// Note: This method is automatically called by `XetConfig::new()` if high performance mode is enabled.
+    /// Note: This method is automatically called by `XetConfig::new()` if high performance mode
+    /// is enabled, before environment variable overrides are applied; explicitly set environment
+    /// variables therefore take precedence over these values.
     pub fn with_high_performance(mut self) -> Self {
         self.data.max_concurrent_file_ingestion = 100;
 
@@ -169,9 +175,10 @@ impl XetConfig {
 
         self.reconstruction.min_reconstruction_fetch_size = ByteSize::from("1gb");
         self.reconstruction.max_reconstruction_fetch_size = ByteSize::from("16gb");
-        self.reconstruction.download_buffer_size = ByteSize::from("16gb");
-        self.reconstruction.download_buffer_perfile_size = ByteSize::from("2gb");
-        self.reconstruction.download_buffer_limit = ByteSize::from("64gb");
+        let hp_buffers = crate::utils::system_memory::high_performance_download_buffer_sizes();
+        self.reconstruction.download_buffer_size = hp_buffers.size;
+        self.reconstruction.download_buffer_perfile_size = hp_buffers.perfile;
+        self.reconstruction.download_buffer_limit = hp_buffers.limit;
 
         self
     }
@@ -182,11 +189,70 @@ impl XetConfig {
         self.update_field(path, value)?;
         Ok(self)
     }
+
+    /// Start building a config from [`XetConfig::default`]; environment variables are ignored.
+    ///
+    /// Every field has a `<group>_<field>` setter, e.g. `telemetry_enabled` sets `telemetry.enabled`.
+    pub fn builder() -> XetConfigBuilder {
+        XetConfigBuilder {
+            config: Self::default(),
+        }
+    }
+
+    /// Start building a config with the same defaults, high performance preset, and environment
+    /// overrides as [`XetConfig::new`]. Setters override them before [`XetConfigBuilder::build`]
+    /// normalizes the reconstruction settings.
+    ///
+    /// Setters always win, including `telemetry_enabled(true)` over huggingface_hub's telemetry
+    /// opt-out variables.
+    pub fn builder_from_env() -> XetConfigBuilder {
+        let mut config = Self::default();
+        if crate::utils::is_high_performance() {
+            config = config.with_high_performance();
+        }
+        XetConfigBuilder {
+            config: config.with_env_overrides(),
+        }
+    }
+}
+
+/// Builder for [`XetConfig`], created by [`XetConfig::builder`] or [`XetConfig::builder_from_env`].
+///
+/// The `<group>_<field>` setters are generated from each config group's definition.
+#[derive(Debug, Clone)]
+pub struct XetConfigBuilder {
+    pub(crate) config: XetConfig,
+}
+
+impl XetConfigBuilder {
+    /// Finish building, normalizing the reconstruction settings like [`XetConfig::new`] does: a
+    /// `download_buffer_limit` below `download_buffer_size` is raised to match, with a warning.
+    pub fn build(mut self) -> XetConfig {
+        self.config.reconstruction.normalize();
+        self.config
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[serial_test::serial(env)]
+    #[cfg(not(target_family = "wasm"))]
+    fn test_builder_override_does_not_preserve_inflated_limit() {
+        use crate::utils::EnvVarGuard;
+
+        let _size = EnvVarGuard::set("HF_XET_RECONSTRUCTION_DOWNLOAD_BUFFER_SIZE", "16gb");
+        let _limit = EnvVarGuard::set("HF_XET_RECONSTRUCTION_DOWNLOAD_BUFFER_LIMIT", "1gb");
+
+        let config = XetConfig::builder_from_env()
+            .reconstruction_download_buffer_size(ByteSize::from("1mb"))
+            .build();
+
+        assert_eq!(config.reconstruction.download_buffer_size.as_u64(), 1_000_000);
+        assert_eq!(config.reconstruction.download_buffer_limit.as_u64(), 1_000_000_000);
+    }
 
     #[test]
     fn test_with_config_and_get() {
@@ -195,6 +261,20 @@ mod tests {
             .unwrap();
         assert_eq!(config.data.max_concurrent_file_ingestion, 16);
         assert_eq!(config.get("data.max_concurrent_file_ingestion").unwrap(), "16");
+    }
+
+    #[test]
+    fn test_get_byte_size_is_exact() {
+        let config = XetConfig::default()
+            .with_config("data.ingestion_block_size", "1234567")
+            .unwrap();
+        assert_eq!(config.data.ingestion_block_size.as_u64(), 1_234_567);
+
+        // The value read back must restore the same configuration.
+        let restored = XetConfig::default()
+            .with_config("data.ingestion_block_size", config.get("data.ingestion_block_size").unwrap())
+            .unwrap();
+        assert_eq!(restored.data.ingestion_block_size.as_u64(), 1_234_567);
     }
 
     #[test]
@@ -371,6 +451,107 @@ mod tests {
             assert!(keys.contains(&"system_monitor.enabled".to_owned()));
         }
         assert_eq!(keys.len(), expected_count);
+    }
+
+    #[test]
+    fn test_builder_defaults_match_default() {
+        let built = XetConfig::builder().build();
+        let default = XetConfig::default();
+        for key in default.all_keys() {
+            assert_eq!(built.get(&key).unwrap(), default.get(&key).unwrap(), "{key}");
+        }
+    }
+
+    #[test]
+    fn test_builder_setters() {
+        let config = XetConfig::builder()
+            .telemetry_enabled(false)
+            .chunk_cache_size_bytes(0)
+            .data_max_concurrent_file_ingestion(16)
+            .data_progress_update_interval(std::time::Duration::from_millis(500))
+            .log_dest(Some("path/to/log".to_owned()))
+            .log_prefix(String::from("custom"))
+            .data_default_cas_endpoint(format!("http://{}:{}", "example.com", 9090))
+            .client_shard_api_version(Some(2))
+            .xorb_simulation_max_bytes(Some(ByteSize::from("1mb")))
+            .reconstruction_download_buffer_size(ByteSize::from("2gb"))
+            .build();
+
+        assert!(!config.telemetry.enabled);
+        assert_eq!(config.chunk_cache.size_bytes, 0);
+        assert_eq!(config.data.max_concurrent_file_ingestion, 16);
+        assert_eq!(config.data.progress_update_interval, std::time::Duration::from_millis(500));
+        assert_eq!(config.log.dest.as_deref(), Some("path/to/log"));
+        assert_eq!(config.log.prefix, "custom");
+        assert_eq!(config.data.default_cas_endpoint, "http://example.com:9090");
+        assert_eq!(config.client.shard_api_version, Some(2));
+        assert_eq!(config.xorb.simulation_max_bytes.map(|b| b.as_u64()), Some(1_000_000));
+        assert_eq!(config.reconstruction.download_buffer_size.as_u64(), 2_000_000_000);
+    }
+
+    #[test]
+    fn test_builder_normalizes_reconstruction() {
+        let config = XetConfig::builder()
+            .reconstruction_download_buffer_size(ByteSize::from("2gb"))
+            .reconstruction_download_buffer_limit(ByteSize::from("1gb"))
+            .build();
+        assert_eq!(config.reconstruction.download_buffer_limit.as_u64(), 2_000_000_000);
+    }
+
+    #[test]
+    fn test_builder_clears_option() {
+        let config = XetConfig::builder()
+            .client_shard_api_version(Some(2))
+            .client_shard_api_version(None)
+            .log_dest(Some("path/to/log".to_owned()))
+            .log_dest(None)
+            .build();
+        assert_eq!(config.client.shard_api_version, None);
+        assert_eq!(config.log.dest, None);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn test_builder_path_setter() {
+        use crate::utils::TemplatedPathBuf;
+
+        let config = XetConfig::builder()
+            .system_monitor_log_path(Some(TemplatedPathBuf::new(std::path::PathBuf::from("/tmp/monitor.log"))))
+            .build();
+        assert_eq!(config.get("system_monitor.log_path").unwrap(), "/tmp/monitor.log");
+
+        let config = XetConfig::builder()
+            .system_monitor_log_path(Some(TemplatedPathBuf::new("/tmp/monitor_{PID}.log")))
+            .build();
+        assert_eq!(config.get("system_monitor.log_path").unwrap(), "/tmp/monitor_{PID}.log");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_builder_from_env_setters_override_env() {
+        use crate::utils::EnvVarGuard;
+
+        let _ingestion = EnvVarGuard::set("HF_XET_DATA_MAX_CONCURRENT_FILE_INGESTION", "7");
+        let _retries = EnvVarGuard::set("HF_XET_CLIENT_RETRY_MAX_ATTEMPTS", "9");
+
+        let config = XetConfig::builder_from_env().data_max_concurrent_file_ingestion(16).build();
+        assert_eq!(config.data.max_concurrent_file_ingestion, 16);
+        assert_eq!(config.client.retry_max_attempts, 9);
+
+        let config = XetConfig::builder().build();
+        assert_ne!(config.client.retry_max_attempts, 9);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    #[serial_test::serial(env)]
+    fn test_builder_from_env_telemetry_setter_beats_opt_out() {
+        use crate::utils::EnvVarGuard;
+
+        let _opt_out = EnvVarGuard::set("DO_NOT_TRACK", "1");
+        assert!(!XetConfig::builder_from_env().build().telemetry.enabled);
+        assert!(XetConfig::builder_from_env().telemetry_enabled(true).build().telemetry.enabled);
     }
 
     #[cfg(not(target_family = "wasm"))]

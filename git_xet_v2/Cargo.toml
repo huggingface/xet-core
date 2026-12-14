@@ -1,0 +1,44 @@
+[package]
+name = "git_xet_v2"
+version = "0.1.0-dev"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "git-hf"
+path = "src/bin/main.rs"
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+dirs = { workspace = true }
+git_extension_common = { path = "../git_extension_common" }
+git2 = { workspace = true }
+reflink-copy = { workspace = true }
+rust-netrc = { workspace = true }
+shellexpand = { workspace = true, features = ["path"] }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "rt", "sync", "time"] }
+url = { workspace = true }
+xet-client = { path = "../xet_client" }
+xet-core-structures = { path = "../xet_core_structures" }
+xet-data = { path = "../xet_data" }
+xet-runtime = { path = "../xet_runtime" }
+xet_pointer_file = { path = "../xet_pointer_file" }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+git_extension_common = { path = "../git_extension_common", features = ["test-utils"] }
+serial_test = { workspace = true }
+
+[features]
+git2-vendored-openssl = ["git_extension_common/git2-vendored-openssl"]
+
+# tell cargo-machete a renamed crate
+[package.metadata.cargo-machete.renamed]
+rust-netrc = "netrc"

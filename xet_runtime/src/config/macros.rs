@@ -93,6 +93,7 @@ macro_rules! config_group {
                         const_str::convert_ascii_case!(upper, stringify!($name)));
 
                     let mut maybe_env_value = std::env::var(ENV_VAR_NAME).ok();
+                    let mut env_var_name = ENV_VAR_NAME;
 
                     if maybe_env_value.is_none() {
                             for &(primary_name, alias_name) in $crate::config::ENVIRONMENT_NAME_ALIASES {
@@ -100,14 +101,19 @@ macro_rules! config_group {
                                     let alt_env_value = std::env::var(alias_name).ok();
                                     if alt_env_value.is_some() {
                                         maybe_env_value = alt_env_value;
+                                        env_var_name = alias_name;
                                         break;
                                     }
                                 }
                             }
                     }
 
-                    let default_value: $type = $value;
-                    self.$name = <$type>::parse_config_value(stringify!($name), maybe_env_value, default_value);
+                    // Fall back to the field's current value (initialized by Default, possibly
+                    // adjusted by a preset such as with_high_performance) rather than
+                    // re-evaluating the default expression: env overrides always win, and
+                    // values applied before this call are preserved.
+                    let default_value: $type = self.$name.clone();
+                    self.$name = <$type>::parse_config_value(env_var_name, maybe_env_value, default_value);
                 }
                 )+
             }
@@ -200,3 +206,41 @@ macro_rules! config_group {
         pub(crate) type ConfigValues = ConfigValueGroup;
     };
 }
+
+/// Crate-internal wrapper around [`config_group!`] for the groups that make up
+/// [`XetConfig`](crate::config::XetConfig).
+///
+/// In addition to the group struct, generates a `<group>_<field>` setter on
+/// [`XetConfigBuilder`](crate::config::XetConfigBuilder) for every field, documented with the
+/// field's own doc comment. `$group` must match the group's field name on `XetConfig`.
+///
+/// Each setter takes exactly the field type, so literals infer it. `Option` fields take the full
+/// `Option`, so passing `None` clears the value.
+macro_rules! xet_config_group {
+    ($group:ident, {
+        $(
+            $(#[$meta:meta])*
+            ref $name:ident : $type:ty = $value:expr;
+        )+
+    }) => {
+        $crate::config_group!({
+            $(
+                $(#[$meta])*
+                ref $name : $type = $value;
+            )+
+        });
+
+        pastey::paste! {
+            impl $crate::config::XetConfigBuilder {
+                $(
+                    $(#[$meta])*
+                    pub fn [<$group _ $name>](mut self, value: $type) -> Self {
+                        self.config.$group.$name = value;
+                        self
+                    }
+                )+
+            }
+        }
+    };
+}
+pub(crate) use xet_config_group;

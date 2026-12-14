@@ -38,6 +38,9 @@ const UPLOAD_KEYS: &[&str] = &[
     "dedup_ratio",
     "defrag_prevented_dedup_bytes",
     "defrag_prevented_dedup_chunks",
+    "direct_xorb_upload_bytes",
+    "direct_xorb_upload_count",
+    "direct_xorb_upload_ms",
     "direction",
     "duration_ms",
     "endpoint_host",
@@ -46,6 +49,11 @@ const UPLOAD_KEYS: &[&str] = &[
     "finalize_ms",
     "global_dedup_bytes",
     "global_dedup_chunks",
+    "grant_fallback_count",
+    "grant_unreachable_count",
+    "grant_xorb_upload_bytes",
+    "grant_xorb_upload_count",
+    "grant_xorb_upload_ms",
     "ingest_ms",
     "logical_throughput_bps",
     "n_files",
@@ -117,7 +125,11 @@ fn assert_envelope(doc: &Value, expected_event: &str) {
     assert_eq!(doc["event"], expected_event);
     assert!(doc["session_id"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(doc["user_agent"].as_str().is_some_and(|s| !s.is_empty()));
-    chrono::DateTime::parse_from_rfc3339(doc["time"].as_str().unwrap()).expect("time must be RFC3339");
+    doc["time"]
+        .as_str()
+        .unwrap()
+        .parse::<jiff::Timestamp>()
+        .expect("time must be RFC3339");
 
     // The camelCase spelling is only a server-side alias for older clients, and a body carrying
     // both is rejected as a duplicate field.
@@ -151,7 +163,36 @@ async fn test_upload_emits_one_terminal_document() {
     assert_eq!(metrics["total_bytes"], 96 * 1024);
     assert!(metrics["new_bytes"].as_u64().unwrap() > 0);
     assert!(metrics["xorb_bytes_uploaded"].as_u64().unwrap() > 0);
+    assert!(metrics["grant_xorb_upload_count"].as_u64().unwrap() > 0);
+    assert_eq!(metrics["grant_xorb_upload_bytes"], metrics["xorb_bytes_uploaded"]);
+    assert_eq!(metrics["direct_xorb_upload_count"], 0);
+    assert_eq!(metrics["direct_xorb_upload_bytes"], 0);
+    assert_eq!(metrics["direct_xorb_upload_ms"], 0);
+    assert_eq!(metrics["grant_fallback_count"], 0);
+    assert_eq!(metrics["grant_unreachable_count"], 0);
     assert!(metrics["endpoint_host"].as_str().unwrap().starts_with("127.0.0.1"));
+}
+
+/// With the grant API off, every xorb falls back to `POST /v1/xorbs` and is counted there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
+async fn test_upload_counts_xorbs_uploaded_through_direct_fallback() {
+    let env = TestEnvironment::new().await;
+    env.set_xorb_upload_grants_enabled(false).await;
+
+    let session = FileUploadSession::new(env.config.clone()).await.unwrap();
+    upload_bytes(&session, "a.bin", &vec![0xAB; 64 * 1024]).await;
+    session.finalize().await.unwrap();
+
+    let docs = env.telemetry_docs();
+    assert_eq!(docs.len(), 1, "expected exactly one terminal document, got {docs:#?}");
+    let metrics = &docs[0]["metrics"];
+    assert_eq!(metrics["grant_xorb_upload_count"], 0);
+    assert_eq!(metrics["grant_xorb_upload_bytes"], 0);
+    assert_eq!(metrics["grant_xorb_upload_ms"], 0);
+    assert!(metrics["direct_xorb_upload_count"].as_u64().unwrap() > 0);
+    assert!(metrics["direct_xorb_upload_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(metrics["grant_fallback_count"], 0, "grants were not offered, so no grant was issued");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -166,7 +207,7 @@ async fn test_download_emits_one_terminal_document() {
 
     let download = FileDownloadSession::new(env.config.clone(), None).await.unwrap();
     let out = env.base_dir.join("out.bin");
-    download.download_file(&xfi, &out).await.unwrap();
+    download.download_file(&xfi, &out, false).await.unwrap();
     download.finalize().await.unwrap();
 
     assert_eq!(std::fs::read(&out).unwrap(), data);
@@ -202,7 +243,7 @@ async fn test_transfer_id_separates_directions() {
     upload.finalize().await.unwrap();
 
     let download = FileDownloadSession::new(env.config.clone(), None).await.unwrap();
-    download.download_file(&xfi, &env.base_dir.join("o.bin")).await.unwrap();
+    download.download_file(&xfi, &env.base_dir.join("o.bin"), false).await.unwrap();
     download.finalize().await.unwrap();
 
     let docs = env.telemetry_docs();
@@ -359,16 +400,36 @@ async fn env_with_config(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(env)]
 async fn test_disabled_emits_nothing() {
-    let mut config = XetConfig::default();
-    config.telemetry.enabled = false;
-    let (server, translator, _temp) = env_with_config(config).await;
+    // `None` disables through config. The rest are huggingface_hub's opt-outs, read by
+    // `XetConfig::new()` and each required to beat an explicit HF_XET_TELEMETRY_ENABLED=1. They are
+    // spelled out rather than taken from xet_runtime so a variable dropped from that list fails here.
+    let _enabled = EnvVarGuard::set("HF_XET_TELEMETRY_ENABLED", "1");
+    for opt_out in [
+        None,
+        Some("HF_HUB_DISABLE_TELEMETRY"),
+        Some("DISABLE_TELEMETRY"),
+        Some("DO_NOT_TRACK"),
+        Some("HF_HUB_OFFLINE"),
+        Some("TRANSFORMERS_OFFLINE"),
+    ] {
+        let _opt_out = opt_out.map(|var| EnvVarGuard::set(var, "1"));
+        let config = match opt_out {
+            Some(_) => XetConfig::new(),
+            None => {
+                let mut config = XetConfig::default();
+                config.telemetry.enabled = false;
+                config
+            },
+        };
+        let (server, translator, _temp) = env_with_config(config).await;
 
-    let session = FileUploadSession::new(translator).await.unwrap();
-    upload_bytes(&session, "a.bin", &vec![0x44; 16 * 1024]).await;
-    session.finalize().await.unwrap();
+        let session = FileUploadSession::new(translator).await.unwrap();
+        upload_bytes(&session, "a.bin", &vec![0x44; 16 * 1024]).await;
+        session.finalize().await.unwrap();
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert!(server.telemetry_docs().is_empty(), "telemetry was disabled but documents were sent");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(server.telemetry_docs().is_empty(), "telemetry disabled by {opt_out:?} but documents were sent");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

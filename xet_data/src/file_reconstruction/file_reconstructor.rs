@@ -19,6 +19,8 @@ use xet_runtime::core::XetContext;
 use xet_runtime::utils::ClosureGuard;
 use xet_runtime::utils::adjustable_semaphore::AdjustableSemaphore;
 
+#[cfg(not(target_family = "wasm"))]
+use super::data_writer::resume_metadata::ResumeMetadataWriter;
 use super::data_writer::{DataWriter, DownloadStream, SequentialWriter, UnorderedDownloadStream};
 use super::error::{FileReconstructionError, Result};
 use super::reconstruction_terms::ReconstructionTermManager;
@@ -32,6 +34,7 @@ pub struct FileReconstructor {
     ctx: XetContext,
     client: Arc<dyn Client>,
     file_hash: MerkleHash,
+    file_size: Option<u64>,
     byte_range: Option<FileRange>,
     progress_updater: Option<Arc<ItemProgressUpdater>>,
     config: Arc<ReconstructionConfig>,
@@ -54,12 +57,22 @@ impl FileReconstructor {
             ctx: ctx.clone(),
             client: client.clone(),
             file_hash,
+            file_size: None,
             byte_range: None,
             progress_updater: default_progress_updater(),
             config: Arc::new(ctx.config.reconstruction.clone()),
             chunk_cache: None,
             custom_buffer_semaphore: None,
             cancellation_token: CancellationToken::new(),
+        }
+    }
+
+    /// Sets the known file size, capping reconstruction requests even when a byte range is supplied.
+    /// Ranges starting at or beyond this size produce no data or reconstruction requests.
+    pub fn with_file_size(self, file_size: u64) -> Self {
+        Self {
+            file_size: Some(file_size),
+            ..self
         }
     }
 
@@ -113,16 +126,24 @@ impl FileReconstructor {
 
     /// Reconstructs the file and writes it to the given path.
     ///
-    /// The file is opened with read/write access. When `truncate_file` is `true`
-    /// the file is truncated to the reconstructed length; when `false` the file
-    /// is left at its existing size, allowing multiple concurrent reconstructions
-    /// to write to different regions of the same file.
+    /// The file is opened with read/write access. When `set_file_length` is `Some(len)`,
+    /// the file is set to that length before reconstruction: `Some(0)` truncates the file,
+    /// while other values truncate or extend it with zero bytes as needed. When `None`, the
+    /// existing length is left unchanged, allowing concurrent writes to different regions.
     ///
     /// When `write_offset` is `Some(offset)`, writing begins at that byte
     /// position regardless of the byte range. When `None`, writing begins at
     /// the byte range start (or 0 for a full-file reconstruction).
+    /// When `resume_metadata_writer` is provided, original chunk lengths are
+    /// recorded after each corresponding term is written.
     #[cfg(not(target_family = "wasm"))]
-    pub async fn reconstruct_to_file(self, path: &Path, write_offset: Option<u64>, truncate_file: bool) -> Result<u64> {
+    pub async fn reconstruct_to_file(
+        self,
+        path: &Path,
+        write_offset: Option<u64>,
+        set_file_length: Option<u64>,
+        resume_metadata_writer: Option<ResumeMetadataWriter>,
+    ) -> Result<u64> {
         info!(
             file_hash = %self.file_hash,
             byte_range = ?self.byte_range,
@@ -135,7 +156,10 @@ impl FileReconstructor {
             std::fs::create_dir_all(parent)?;
         }
 
-        let mut file = OpenOptions::new().write(true).create(true).truncate(truncate_file).open(path)?;
+        let mut file = OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+        if let Some(length) = set_file_length {
+            file.set_len(length)?;
+        }
 
         let default_write_position = self.byte_range.map_or(0, |r| r.start);
         let seek_position = write_offset.unwrap_or(default_write_position);
@@ -145,7 +169,13 @@ impl FileReconstructor {
 
         let run_state = RunState::new(self.cancellation_token.clone(), self.file_hash, self.progress_updater.clone());
 
-        let data_writer = SequentialWriter::new(&self.ctx, file, self.config.use_vectored_write, run_state.clone());
+        let data_writer = SequentialWriter::new(
+            &self.ctx,
+            file,
+            self.config.use_vectored_write,
+            run_state.clone(),
+            resume_metadata_writer,
+        );
 
         self.run(data_writer, run_state, false).await
     }
@@ -163,7 +193,8 @@ impl FileReconstructor {
         );
 
         let run_state = RunState::new(self.cancellation_token.clone(), self.file_hash, self.progress_updater.clone());
-        let data_writer = SequentialWriter::new(&self.ctx, writer, self.config.use_vectored_write, run_state.clone());
+        let data_writer =
+            SequentialWriter::new(&self.ctx, writer, self.config.use_vectored_write, run_state.clone(), None);
         self.run(data_writer, run_state, false).await
     }
 
@@ -267,6 +298,7 @@ impl FileReconstructor {
         let Self {
             ctx,
             client,
+            file_size,
             byte_range,
             config,
             chunk_cache,
@@ -277,7 +309,11 @@ impl FileReconstructor {
         run_state.check_run_state()?;
 
         let file_hash = *run_state.file_hash();
-        let requested_range = byte_range.unwrap_or_else(FileRange::full);
+        let mut requested_range = byte_range.unwrap_or_else(FileRange::full);
+        if let Some(file_size) = file_size {
+            requested_range.end = requested_range.end.min(file_size);
+            requested_range.start = requested_range.start.min(requested_range.end);
+        }
 
         let mut term_manager = ReconstructionTermManager::new(
             ctx.clone(),
@@ -430,10 +466,8 @@ impl FileReconstructor {
         #[cfg(debug_assertions)]
         if !_is_streaming && let Some(updater) = run_state.progress_updater() {
             updater.assert_complete();
-            if let Some(byte_range) = byte_range
-                && byte_range.end < u64::MAX
-            {
-                assert_eq!(updater.total_bytes_completed(), byte_range.end - byte_range.start);
+            if requested_range.end < u64::MAX {
+                assert_eq!(updater.total_bytes_completed(), requested_range.end - requested_range.start);
             }
         }
 
@@ -464,6 +498,7 @@ mod tests {
     use xet_runtime::config::XetConfig;
     use xet_runtime::core::XetContext;
 
+    use super::super::data_writer::resume_metadata::{RESUME_METADATA_PREFIX, RESUME_METADATA_VERSION};
     use super::*;
     use crate::progress_tracking::ItemProgressUpdater;
 
@@ -533,7 +568,7 @@ mod tests {
             reconstructor = reconstructor.with_byte_range(range);
         }
 
-        reconstructor.reconstruct_to_file(&file_path, None, false).await?;
+        reconstructor.reconstruct_to_file(&file_path, None, None, None).await?;
 
         // Read back the data from the file at the expected location.
         let file_data = std::fs::read(&file_path)?;
@@ -561,7 +596,7 @@ mod tests {
             reconstructor = reconstructor.with_byte_range(range);
         }
 
-        reconstructor.reconstruct_to_file(&file_path, Some(offset), false).await?;
+        reconstructor.reconstruct_to_file(&file_path, Some(offset), None, None).await?;
 
         // Read back all file data.
         let file_data = std::fs::read(&file_path)?;
@@ -587,7 +622,7 @@ mod tests {
             reconstructor = reconstructor.with_byte_range(range);
         }
 
-        reconstructor.reconstruct_to_file(&file_path, Some(0), false).await?;
+        reconstructor.reconstruct_to_file(&file_path, Some(0), None, None).await?;
 
         // Read back all file data (it starts at offset 0).
         let file_data = std::fs::read(&file_path)?;
@@ -1282,6 +1317,33 @@ mod tests {
             .unwrap();
     }
 
+    #[tokio::test]
+    async fn test_reconstruct_to_file_with_resume_metadata_writer() {
+        let (client, file_contents) = setup_test_file(&[(1, (0, 3))]).await;
+        assert_eq!(file_contents.terms.len(), 1);
+        assert_eq!(file_contents.data.len(), 3 * TEST_CHUNK_SIZE);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("output.bin");
+        let metadata_path = temp_dir.path().join("resume.metadata");
+        let writer = ResumeMetadataWriter::open(&metadata_path, file_contents.file_hash).unwrap();
+        std::fs::write(&file_path, b"stale trailing bytes").unwrap();
+
+        FileReconstructor::new(&XetContext::default().unwrap(), &(client as Arc<dyn Client>), file_contents.file_hash)
+            .reconstruct_to_file(&file_path, None, Some(0), Some(writer))
+            .await
+            .unwrap();
+
+        assert_eq!(std::fs::read(file_path).unwrap(), file_contents.data);
+
+        let mut expected_metadata = RESUME_METADATA_PREFIX.to_vec();
+        expected_metadata.push(RESUME_METADATA_VERSION);
+        expected_metadata.extend_from_slice(file_contents.file_hash.as_bytes());
+        for _ in 0..3 {
+            expected_metadata.extend_from_slice(&(TEST_CHUNK_SIZE as u32).to_ne_bytes());
+        }
+        assert_eq!(std::fs::read(metadata_path).unwrap(), expected_metadata);
+    }
+
     // ==================== File Output Specific Tests ====================
     // Note: Basic file output is tested via reconstruct_and_verify_full/range.
     // These tests cover file-specific scenarios like multiple writes to the same file.
@@ -1297,7 +1359,7 @@ mod tests {
         FileReconstructor::new(&XetContext::default().unwrap(), &(client.clone() as Arc<dyn Client>), file_hash)
             .with_byte_range(range)
             .with_config(config)
-            .reconstruct_to_file(file_path, None, false)
+            .reconstruct_to_file(file_path, None, None, None)
             .await
     }
 
@@ -1353,7 +1415,7 @@ mod tests {
                 FileReconstructor::new(&XetContext::default().unwrap(), &(client as Arc<dyn Client>), file_hash)
                     .with_byte_range(range)
                     .with_config(config)
-                    .reconstruct_to_file(&file_path, None, false)
+                    .reconstruct_to_file(&file_path, None, None, None)
                     .await
             });
         }
@@ -1717,6 +1779,35 @@ mod tests {
     #[cfg(feature = "simulation")]
     mod server_tests {
         use super::*;
+
+        #[tokio::test]
+        async fn test_known_file_size_bounds_reconstruction_requests() {
+            let server = xet_client::cas_client::LocalTestServerBuilder::new().start().await;
+            let file = server
+                .client()
+                .upload_random_file(&[(1, (0, 3))], TEST_CHUNK_SIZE)
+                .await
+                .unwrap();
+            server.disable_v2_endpoints(404);
+            let file_size = file.data.len() as u64;
+            let mut config = test_config();
+            // An exact fetch boundary would require another query to discover EOF
+            // if the reconstructor ignored the supplied file size.
+            config.min_reconstruction_fetch_size = file_size.into();
+            config.max_reconstruction_fetch_size = (3 * file_size).into();
+
+            let buffer = Arc::new(std::sync::Mutex::new(Cursor::new(Vec::new())));
+            let written =
+                FileReconstructor::new(&XetContext::default().unwrap(), &server.remote_client(), file.file_hash)
+                    .with_config(&config)
+                    .with_file_size(file_size)
+                    .reconstruct_to_writer(StaticCursorWriter(buffer.clone()))
+                    .await
+                    .unwrap();
+            assert_eq!(written, file_size);
+            assert_eq!(buffer.lock().unwrap().get_ref(), &file.data);
+            assert_eq!(server.take_v1_reconstruction_ranges(), vec![Some(format!("bytes=0-{}", file_size - 1))]);
+        }
 
         // ==================== V1 Fallback Tests ====================
         //

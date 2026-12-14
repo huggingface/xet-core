@@ -29,7 +29,7 @@ class TestXetConfig:
         ]
 
     def test_with_config_dict_sets_distinct_field_types(self):
-        # Duration accepts either a humantime string ("501ms") or a timedelta.
+        # Duration accepts either a duration string ("501ms") or a timedelta.
         cfg = hf_xet.XetConfig().with_config(
             {
                 "data.max_concurrent_file_ingestion": 4,
