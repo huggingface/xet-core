@@ -81,6 +81,8 @@ pub struct GroupProgress {
     pub total_transfer_bytes_completed: AtomicU64,
     pub total_verification_bytes: AtomicU64,
     pub total_verification_bytes_completed: AtomicU64,
+    resumed_files: AtomicU64,
+    resume_fallback_files: AtomicU64,
     items: Mutex<HashMap<UniqueId, Arc<ItemProgress>>>,
     speed_tracker: Mutex<SpeedTracker>,
 }
@@ -100,6 +102,8 @@ impl GroupProgress {
             total_transfer_bytes_completed: AtomicU64::new(0),
             total_verification_bytes: AtomicU64::new(0),
             total_verification_bytes_completed: AtomicU64::new(0),
+            resumed_files: AtomicU64::new(0),
+            resume_fallback_files: AtomicU64::new(0),
             items: Mutex::new(HashMap::new()),
             speed_tracker: Mutex::new(SpeedTracker::new(half_life).with_min_observations(min_observations)),
         }
@@ -144,6 +148,16 @@ impl GroupProgress {
             .fetch_sub(item.total_verification_bytes.load(Ordering::Acquire), Ordering::Release);
     }
 
+    /// Counts a download that reused a prefix already on disk.
+    pub fn inc_resumed_files(&self) {
+        self.resumed_files.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a resumed download that failed verification and was downloaded again from scratch.
+    pub fn inc_resume_fallback(&self) {
+        self.resume_fallback_files.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Snapshot of aggregate progress. Reads completions first (Acquire), then totals
     /// to reduce transient sampling skew.
     ///
@@ -164,6 +178,9 @@ impl GroupProgress {
         let total_verification_bytes = self.total_verification_bytes.load(Ordering::Acquire);
         drop(items);
 
+        let resumed_files = self.resumed_files.load(Ordering::Relaxed);
+        let resume_fallback_files = self.resume_fallback_files.load(Ordering::Relaxed);
+
         debug_assert_le!(total_bytes_completed, total_bytes);
         debug_assert_le!(total_transfer_bytes_completed, total_transfer_bytes);
 
@@ -180,6 +197,8 @@ impl GroupProgress {
             total_transfer_bytes_completion_rate: transfer_rate,
             total_verification_bytes,
             total_verification_bytes_completed,
+            resumed_files,
+            resume_fallback_files,
             shard: None,
         }
     }
@@ -278,6 +297,8 @@ impl Default for GroupProgress {
             total_transfer_bytes_completed: AtomicU64::new(0),
             total_verification_bytes: AtomicU64::new(0),
             total_verification_bytes_completed: AtomicU64::new(0),
+            resumed_files: AtomicU64::new(0),
+            resume_fallback_files: AtomicU64::new(0),
             items: Mutex::new(HashMap::new()),
             speed_tracker: Mutex::new(
                 SpeedTracker::new(DEFAULT_SPEED_HALF_LIFE).with_min_observations(DEFAULT_MIN_OBSERVATIONS_FOR_RATE),
@@ -293,6 +314,8 @@ impl std::fmt::Debug for GroupProgress {
             .field("total_bytes_completed", &self.total_bytes_completed.load(Ordering::Relaxed))
             .field("total_transfer_bytes", &self.total_transfer_bytes.load(Ordering::Relaxed))
             .field("total_transfer_bytes_completed", &self.total_transfer_bytes_completed.load(Ordering::Relaxed))
+            .field("resumed_files", &self.resumed_files.load(Ordering::Relaxed))
+            .field("resume_fallback_files", &self.resume_fallback_files.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -740,6 +763,8 @@ pub struct GroupProgressReport {
     pub total_transfer_bytes_completion_rate: Option<f64>,
     pub total_verification_bytes: u64,
     pub total_verification_bytes_completed: u64,
+    pub resumed_files: u64,
+    pub resume_fallback_files: u64,
     /// Shard finalization progress when an upload commit is tracking shards.
     ///
     /// `None` for downloads, dry-run, or older callers that predate the shard
@@ -878,6 +903,25 @@ mod tests {
 
         assert_eq!(group.total_transfer_bytes.load(Ordering::Relaxed), 80);
         assert_eq!(group.total_transfer_bytes_completed.load(Ordering::Relaxed), 30);
+    }
+
+    /// Resume counts are group-level, so they survive the fallback's `remove_item`.
+    #[test]
+    fn test_resume_counts_in_report() {
+        let group = Arc::new(GroupProgress::new());
+        assert_eq!(group.report().resumed_files, 0);
+        assert_eq!(group.report().resume_fallback_files, 0);
+
+        let id = UniqueId::new();
+        group.new_item(id, "a.bin");
+        group.inc_resumed_files();
+        group.inc_resume_fallback();
+        group.remove_item(id);
+        group.inc_resumed_files();
+
+        let report = group.report();
+        assert_eq!(report.resumed_files, 2);
+        assert_eq!(report.resume_fallback_files, 1);
     }
 
     /// The case that motivates inferring an outcome at all: a download that transferred everything

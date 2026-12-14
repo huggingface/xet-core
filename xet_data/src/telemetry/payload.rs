@@ -27,7 +27,7 @@ use crate::deduplication::DeduplicationMetrics;
 use crate::progress_tracking::GroupProgressReport;
 
 /// Bumped when keys are added. Query-side branching hangs off this; it is not a wire version.
-pub const TELEMETRY_SCHEMA_VERSION: u64 = 2;
+pub const TELEMETRY_SCHEMA_VERSION: u64 = 3;
 
 /// Divides, guaranteeing a finite `f64`.
 ///
@@ -308,13 +308,18 @@ pub struct DownloadMetrics {
     /// Logical bytes produced per wire byte - dedup and compression combined, from the
     /// downloader's side.
     pub expansion_ratio: f64,
+
+    pub resumed_file_count: u64,
+    pub resume_fallback_count: u64,
 }
 
 impl DownloadMetrics {
-    pub fn new(common: CommonMetrics) -> Self {
+    pub fn new(common: CommonMetrics, progress: &GroupProgressReport) -> Self {
         Self {
             expansion_ratio: ratio(common.total_bytes_completed, common.transfer_bytes_completed),
             common,
+            resumed_file_count: progress.resumed_files,
+            resume_fallback_count: progress.resume_fallback_files,
         }
     }
 }
@@ -394,6 +399,8 @@ mod tests {
         "os",
         "outcome",
         "peak_concurrency",
+        "resume_fallback_count",
+        "resumed_file_count",
         "schema_version",
         "seq",
         "terminal",
@@ -450,6 +457,8 @@ mod tests {
         ("os", Kind::Str),
         ("outcome", Kind::Str),
         ("peak_concurrency", Kind::U64),
+        ("resume_fallback_count", Kind::U64),
+        ("resumed_file_count", Kind::U64),
         ("schema_version", Kind::U64),
         ("seq", Kind::U64),
         ("shard_bytes_uploaded", Kind::U64),
@@ -545,6 +554,8 @@ mod tests {
             total_transfer_bytes_completion_rate: Some(111.5),
             total_verification_bytes: 0,
             total_verification_bytes_completed: 0,
+            resumed_files: 2,
+            resume_fallback_files: 1,
             shard: Some(crate::progress_tracking::ShardUploadProgressReport {
                 total_shard_bytes: 25,
                 total_shard_bytes_upload_completed: 25,
@@ -583,7 +594,7 @@ mod tests {
     fn download_json() -> Value {
         let mut c = common();
         c.direction = Direction::Download.as_str();
-        serde_json::to_value(DownloadMetrics::new(c)).unwrap()
+        serde_json::to_value(DownloadMetrics::new(c, &progress())).unwrap()
     }
 
     fn sorted_keys(v: &Value) -> Vec<String> {
