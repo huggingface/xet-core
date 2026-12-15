@@ -222,7 +222,37 @@ impl XetFileDownloadGroup {
         self.task_runtime
             .bridge_async("start_download_file", async move {
                 inner
-                    .start_download_file_to_path(file_info, dest_path, resume, &task_runtime)
+                    .start_download_file_to_path(file_info, dest_path, DownloadMode::from_resume(resume), &task_runtime)
+                    .await
+            })
+            .await
+    }
+
+    /// Queue a file for download to `dest_path`, reading the chunks it shares with `seed_path`
+    /// from disk instead of downloading them.
+    ///
+    /// `seed_path` is typically an older revision of the same file. It is read only, never
+    /// modified, and each chunk read from it is verified against its hash. If CAS does not
+    /// know the seed's content, or the seed changes on disk, the missing parts are downloaded.
+    pub async fn start_download_file_with_seed(
+        &self,
+        file_info: XetFileInfo,
+        dest_path: PathBuf,
+        seed_path: PathBuf,
+    ) -> Result<XetFileDownload, XetError> {
+        info!(
+            group_id = %self.id(),
+            dest_path = ?dest_path,
+            seed_path = ?seed_path,
+            hash = %file_info.hash,
+            "Start download file with seed"
+        );
+        let inner = self.inner.clone();
+        let task_runtime = self.task_runtime.clone();
+        self.task_runtime
+            .bridge_async("start_download_file_with_seed", async move {
+                inner
+                    .start_download_file_to_path(file_info, dest_path, DownloadMode::Seed(seed_path), &task_runtime)
                     .await
             })
             .await
@@ -265,7 +295,7 @@ impl XetFileDownloadGroup {
         self.task_runtime
             .bridge_async("download_file_to_path", async move {
                 inner
-                    .start_download_file_to_path(file_info, dest_path, false, &task_runtime)
+                    .start_download_file_to_path(file_info, dest_path, DownloadMode::Fresh, &task_runtime)
                     .await
             })
             .await
@@ -351,9 +381,38 @@ impl XetFileDownloadGroup {
         let task_runtime = self.task_runtime.clone();
         self.task_runtime.bridge_sync("start_download_file_blocking", async move {
             inner
-                .start_download_file_to_path(file_info, dest_path, resume, &task_runtime)
+                .start_download_file_to_path(file_info, dest_path, DownloadMode::from_resume(resume), &task_runtime)
                 .await
         })
+    }
+
+    /// Blocking version of [`start_download_file_with_seed`](Self::start_download_file_with_seed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`XetError::WrongRuntimeMode`] if the session was created with an external
+    /// tokio runtime.
+    pub fn start_download_file_with_seed_blocking(
+        &self,
+        file_info: XetFileInfo,
+        dest_path: PathBuf,
+        seed_path: PathBuf,
+    ) -> Result<XetFileDownload, XetError> {
+        info!(
+            group_id = %self.id(),
+            dest_path = ?dest_path,
+            seed_path = ?seed_path,
+            hash = %file_info.hash,
+            "Start download file with seed"
+        );
+        let inner = self.inner.clone();
+        let task_runtime = self.task_runtime.clone();
+        self.task_runtime
+            .bridge_sync("start_download_file_with_seed_blocking", async move {
+                inner
+                    .start_download_file_to_path(file_info, dest_path, DownloadMode::Seed(seed_path), &task_runtime)
+                    .await
+            })
     }
 
     /// Blocking version of [`download_file_to_path`](Self::download_file_to_path).
@@ -386,7 +445,7 @@ impl XetFileDownloadGroup {
         let task_runtime = self.task_runtime.clone();
         self.task_runtime.bridge_sync("download_file_to_path_blocking", async move {
             inner
-                .start_download_file_to_path(file_info, dest_path, false, &task_runtime)
+                .start_download_file_to_path(file_info, dest_path, DownloadMode::Fresh, &task_runtime)
                 .await
         })
     }
@@ -429,6 +488,23 @@ pub(super) async fn finalize_download_session<T>(session: &Arc<FileDownloadSessi
     };
 }
 
+/// How a file download starts.
+#[derive(Debug, PartialEq, Eq)]
+enum DownloadMode {
+    /// Download the whole file from scratch.
+    Fresh,
+    /// Keep the prefix an earlier interrupted download recorded, then fetch the rest.
+    Resume,
+    /// Read the chunks shared with this local file from disk, then fetch the rest.
+    Seed(PathBuf),
+}
+
+impl DownloadMode {
+    fn from_resume(resume: bool) -> Self {
+        if resume { Self::Resume } else { Self::Fresh }
+    }
+}
+
 pub(super) struct XetFileDownloadGroupInner {
     group_id: UniqueId,
     active_tasks: RwLock<HashMap<UniqueId, XetFileDownload>>,
@@ -440,14 +516,22 @@ impl XetFileDownloadGroupInner {
         self: &Arc<Self>,
         file_info: XetFileInfo,
         dest_path: PathBuf,
-        resume: bool,
+        mode: DownloadMode,
         parent_task_runtime: &Arc<TaskRuntime>,
     ) -> Result<XetFileDownload, XetError> {
         let absolute_path = std::path::absolute(dest_path)?;
-        let (task_id, join_handle) = self
-            .download_session
-            .download_file_background(file_info.clone(), absolute_path.clone(), resume)
-            .await?;
+        let (task_id, join_handle) = match mode {
+            DownloadMode::Fresh | DownloadMode::Resume => {
+                self.download_session
+                    .download_file_background(file_info.clone(), absolute_path.clone(), mode == DownloadMode::Resume)
+                    .await?
+            },
+            DownloadMode::Seed(seed_path) => {
+                self.download_session
+                    .download_file_with_seed_background(file_info.clone(), absolute_path.clone(), seed_path)
+                    .await?
+            },
+        };
 
         let task_runtime = parent_task_runtime.child()?;
         let token = task_runtime.cancellation_token();

@@ -369,6 +369,29 @@ impl FileDownloadSession {
         Ok((id, handle))
     }
 
+    /// Spawns [`Self::download_file_with_seed`] in the background under the session's file
+    /// download semaphore, like [`Self::download_file_background`].
+    pub async fn download_file_with_seed_background(
+        self: &Arc<Self>,
+        file_info: XetFileInfo,
+        write_path: PathBuf,
+        seed_path: PathBuf,
+    ) -> Result<(UniqueId, JoinHandle<Result<u64>>)> {
+        self.check_not_finalized()?;
+        let session = self.clone();
+        let runtime = self.ctx.runtime.clone();
+        let semaphore = self.ctx.common.file_download_semaphore.clone();
+        let id = UniqueId::new();
+        let handle = runtime.spawn(async move {
+            let _permit = semaphore.acquire().await?;
+            let (_id, n_bytes, _from_seed) = session
+                .download_file_with_seed_id(id, &file_info, &write_path, &seed_path, None)
+                .await?;
+            Ok(n_bytes)
+        });
+        Ok((id, handle))
+    }
+
     /// Downloads a complete file to `write_path`, reading the chunks it shares with an older
     /// revision of the file on disk (`seed_path`) instead of CAS.
     ///
@@ -388,8 +411,20 @@ impl FileDownloadSession {
         seed_hash: Option<MerkleHash>,
     ) -> Result<(UniqueId, u64, u64)> {
         self.check_not_finalized()?;
+        self.download_file_with_seed_id(UniqueId::new(), file_info, write_path, seed_path, seed_hash)
+            .await
+    }
+
+    async fn download_file_with_seed_id(
+        self: &Arc<Self>,
+        id: UniqueId,
+        file_info: &XetFileInfo,
+        write_path: &Path,
+        seed_path: &Path,
+        seed_hash: Option<MerkleHash>,
+    ) -> Result<(UniqueId, u64, u64)> {
         let Some(seed) = SeedFile::open(&self.ctx, self.client.clone(), seed_path, seed_hash).await? else {
-            let (id, n_bytes) = self.download_file(file_info, write_path, false).await?;
+            let n_bytes = self.download_file_verify_resumed(file_info, write_path, false, id).await?;
             return Ok((id, n_bytes, 0));
         };
 
@@ -418,7 +453,6 @@ impl FileDownloadSession {
 
         // One progress item for the bytes read from the seed, and one per downloaded range, so
         // that the group totals add up to the file size and to the bytes actually transferred.
-        let id = UniqueId::new();
         let name: Arc<str> = Arc::from(write_path.to_string_lossy().as_ref());
         let progress_updater = self.progress.new_item(id, name.clone());
 
