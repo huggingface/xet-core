@@ -171,4 +171,24 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read(&out_path).unwrap(), s.new);
     }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_named_pipe_seed_is_ignored() {
+        let s = setup().await;
+        let session = FileDownloadSession::new(s.env.config.clone(), None).await.unwrap();
+        let pipe = s.env.base_dir.join("pipe");
+        let status = std::process::Command::new("mkfifo").arg(&pipe).status().unwrap();
+        assert!(status.success());
+        let out_path = s.env.base_dir.join("out");
+
+        // A pipe with no writer would block a plain open; the download must not wait on it.
+        let download = session.download_file_with_seed(&s.new_info, &out_path, &pipe);
+        let (_id, _n, from_seed) = tokio::time::timeout(std::time::Duration::from_secs(30), download)
+            .await
+            .expect("download blocked on the pipe")
+            .unwrap();
+        assert_eq!(from_seed, 0);
+        assert_eq!(fs::read(&out_path).unwrap(), s.new);
+    }
 }

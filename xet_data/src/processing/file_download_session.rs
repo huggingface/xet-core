@@ -451,10 +451,7 @@ impl FileDownloadSession {
                 .await??
         };
         if dest_is_seed {
-            return Err(DataError::ParameterError(format!(
-                "download destination {} is the seed file",
-                write_path.display()
-            )));
+            return Err(dest_is_seed_error(write_path));
         }
         let out = Arc::new(out);
 
@@ -463,6 +460,8 @@ impl FileDownloadSession {
         let _cancel_on_drop = CancelOnDrop(cancelled.clone());
 
         let seed = match SeedFile::open(&self.ctx, self.client.as_ref(), seed_path, cancelled).await {
+            // The path check above misses a seed path that changed since; compare the open files.
+            Ok(Some(seed)) if seed.is_same_file(&out)? => return Err(dest_is_seed_error(write_path)),
             Ok(seed) => seed,
             Err(err @ FileReconstructionError::RuntimeError(_)) => return Err(err.into()),
             Err(err) => {
@@ -803,26 +802,42 @@ fn merge_adjacent(ranges: Vec<FileRange>) -> Vec<FileRange> {
     merged
 }
 
-/// Whether the open `file` is the file at `path`, including through links. Compares metadata
-/// without opening `path`, so it also detects a seed that cannot be read.
+/// Whether the open `file` may be the file at `path`, including through links. Compares file
+/// identity without reading `path`, so it also detects a seed that cannot be read. Only a missing
+/// `path` is known to be a different file.
 #[cfg(not(target_family = "wasm"))]
 fn is_same_file_as_path(file: &File, path: &Path) -> bool {
-    let (Ok(file_meta), Ok(path_meta)) = (file.metadata(), std::fs::metadata(path)) else {
-        return false;
-    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        file_meta.dev() == path_meta.dev() && file_meta.ino() == path_meta.ino()
+        match (file.metadata(), std::fs::metadata(path)) {
+            (Ok(file), Ok(path)) => file.dev() == path.dev() && file.ino() == path.ino(),
+            (_, Err(err)) => err.kind() != std::io::ErrorKind::NotFound,
+            (Err(_), Ok(_)) => true,
+        }
     }
     #[cfg(not(unix))]
     {
-        let _ = (file_meta, path_meta);
-        match (file.try_clone().and_then(same_file::Handle::from_file), same_file::Handle::from_path(path)) {
-            (Ok(file), Ok(path)) => file == path,
-            _ => false,
+        // Opening with no access rights still identifies the file, even when it cannot be read.
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        let opened = std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path);
+        match opened {
+            Ok(other) => {
+                let handle = |file: &File| file.try_clone().and_then(same_file::Handle::from_file);
+                !matches!((handle(file), handle(&other)), (Ok(a), Ok(b)) if a != b)
+            },
+            Err(err) => err.kind() != std::io::ErrorKind::NotFound,
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn dest_is_seed_error(write_path: &Path) -> DataError {
+    DataError::ParameterError(format!("download destination {} is the seed file", write_path.display()))
 }
 
 /// Sets a flag when dropped, so that blocking work started for a download stops with it.

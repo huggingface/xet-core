@@ -137,6 +137,12 @@ impl SeedFile {
         }))
     }
 
+    /// Whether `other` is an open handle to this seed file, including through links.
+    pub(crate) fn is_same_file(&self, other: &File) -> std::io::Result<bool> {
+        let handle = |file: &File| file.try_clone().and_then(same_file::Handle::from_file);
+        Ok(handle(&self.file)? == handle(other)?)
+    }
+
     /// Splits a file's reconstruction into byte ranges read from this seed and byte ranges to
     /// download, at chunk granularity. Within each term, the leading and trailing chunks held
     /// by the seed are read from it; the chunks between them are downloaded.
@@ -254,11 +260,7 @@ async fn chunk_file_parallel(
         let cancelled = cancelled.clone();
         ctx.runtime
             .spawn_blocking(move || {
-                // Check the type before opening: opening a named pipe blocks until it has a writer.
-                if !std::fs::metadata(&path)?.is_file() {
-                    return Err(FileReconstructionError::InternalError("seed is not a regular file".to_string()));
-                }
-                let file = File::open(path)?;
+                let file = open_regular_file(&path)?;
                 let file_size = file.metadata()?.len() as usize;
                 let mut bounds = find_partitions(
                     &mut CancellableReader {
@@ -273,7 +275,7 @@ async fn chunk_file_parallel(
                 check_cancelled(&cancelled)?;
                 bounds.push(file_size);
                 let partitions: Vec<(u64, usize)> = bounds.windows(2).map(|b| (b[0] as u64, b[1] - b[0])).collect();
-                Ok((Arc::new(file), partitions))
+                Ok::<_, FileReconstructionError>((Arc::new(file), partitions))
             })
             .await??
     };
@@ -335,6 +337,27 @@ fn chunk_range(
         chunks.push((chunk.hash, chunk.data.len() as u32));
     }
     Ok(chunks)
+}
+
+/// Opens `path` for reading and checks that it is a regular file. On Unix the open does not
+/// block, so a named pipe without a writer is rejected instead of stalling the download.
+fn open_regular_file(path: &Path) -> Result<File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        const O_NONBLOCK: i32 = 0x0004;
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
+        const O_NONBLOCK: i32 = 0o4000;
+        options.custom_flags(O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(FileReconstructionError::InternalError("seed is not a regular file".to_string()));
+    }
+    Ok(file)
 }
 
 /// A reader of a file that fails once `cancelled` is set, so that a long scan stops with the download.
