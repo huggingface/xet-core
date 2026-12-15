@@ -20,7 +20,7 @@
 //! identity from the request's JWT.
 
 use serde::Serialize;
-use xet_client::cas_client::{Direction, TransferTelemetry, XorbUploadPathTotals};
+use xet_client::cas_client::{ConcurrencySnapshot, Direction, TransferTelemetry, XorbUploadPathTotals};
 use xet_runtime::utils::system_memory::USABLE_MEMORY;
 
 use super::outcome::Outcome;
@@ -28,7 +28,7 @@ use crate::deduplication::DeduplicationMetrics;
 use crate::progress_tracking::GroupProgressReport;
 
 /// Bumped when keys are added. Query-side branching hangs off this; it is not a wire version.
-pub const TELEMETRY_SCHEMA_VERSION: u64 = 4;
+pub const TELEMETRY_SCHEMA_VERSION: u64 = 5;
 
 /// Divides, guaranteeing a finite `f64`.
 ///
@@ -107,6 +107,10 @@ pub struct CommonMetrics {
     pub ewma_throughput_bps: f64,
 
     pub peak_concurrency: u64,
+    /// The concurrency controller's limit on requests in flight when the document was built.
+    pub concurrency_limit: u64,
+    /// Time-weighted mean of the requests in flight from the transfer's start until the document.
+    pub mean_concurrency: f64,
 }
 
 /// What the caller must supply that cannot be read off the transfer or the progress report.
@@ -130,6 +134,9 @@ pub struct TransferIdentity {
     pub endpoint_host: String,
     pub duration_ms: u64,
     pub peak_concurrency: u64,
+    /// Both directions' controllers; a document reports the one for its direction.
+    pub upload_concurrency: ConcurrencySnapshot,
+    pub download_concurrency: ConcurrencySnapshot,
 }
 
 impl From<&TransferTelemetry> for TransferIdentity {
@@ -140,6 +147,8 @@ impl From<&TransferTelemetry> for TransferIdentity {
             // Saturating: `as u64` on an out-of-range u128 would wrap.
             duration_ms: u64::try_from(telemetry.elapsed().as_millis()).unwrap_or(u64::MAX),
             peak_concurrency: telemetry.peak_concurrency(),
+            upload_concurrency: telemetry.concurrency(Direction::Upload),
+            download_concurrency: telemetry.concurrency(Direction::Download),
         }
     }
 }
@@ -175,6 +184,10 @@ impl CommonMetrics {
     pub fn new(identity: TransferIdentity, inputs: CommonInputs<'_>) -> Self {
         let progress = inputs.progress;
         let duration_ms = identity.duration_ms;
+        let concurrency = match inputs.direction {
+            Direction::Upload => identity.upload_concurrency,
+            Direction::Download => identity.download_concurrency,
+        };
 
         Self {
             schema_version: TELEMETRY_SCHEMA_VERSION,
@@ -205,6 +218,8 @@ impl CommonMetrics {
             ewma_throughput_bps: progress.total_transfer_bytes_completion_rate.map(finite).unwrap_or(0.0),
 
             peak_concurrency: identity.peak_concurrency,
+            concurrency_limit: concurrency.limit,
+            mean_concurrency: finite(concurrency.mean_in_flight),
         }
     }
 }
@@ -361,6 +376,7 @@ mod tests {
         "arch",
         "client_version",
         "compression_ratio",
+        "concurrency_limit",
         "cpu_count",
         "dedup_bytes",
         "dedup_chunks",
@@ -385,6 +401,7 @@ mod tests {
         "grant_xorb_upload_ms",
         "ingest_ms",
         "logical_throughput_bps",
+        "mean_concurrency",
         "memory_limit_bytes",
         "n_files",
         "new_bytes",
@@ -416,6 +433,7 @@ mod tests {
     const DOWNLOAD_KEYS: &[&str] = &[
         "arch",
         "client_version",
+        "concurrency_limit",
         "cpu_count",
         "direction",
         "duration_ms",
@@ -424,6 +442,7 @@ mod tests {
         "ewma_throughput_bps",
         "expansion_ratio",
         "logical_throughput_bps",
+        "mean_concurrency",
         "memory_limit_bytes",
         "n_files",
         "os",
@@ -457,6 +476,7 @@ mod tests {
         ("arch", Kind::Str),
         ("client_version", Kind::Str),
         ("compression_ratio", Kind::F64),
+        ("concurrency_limit", Kind::U64),
         ("cpu_count", Kind::U64),
         ("dedup_bytes", Kind::U64),
         ("dedup_chunks", Kind::U64),
@@ -482,6 +502,7 @@ mod tests {
         ("grant_xorb_upload_ms", Kind::U64),
         ("ingest_ms", Kind::U64),
         ("logical_throughput_bps", Kind::F64),
+        ("mean_concurrency", Kind::F64),
         ("memory_limit_bytes", Kind::U64),
         ("n_files", Kind::U64),
         ("new_bytes", Kind::U64),
@@ -517,6 +538,14 @@ mod tests {
             endpoint_host: "cas.example.com".into(),
             duration_ms: 4_000,
             peak_concurrency: 16,
+            upload_concurrency: ConcurrencySnapshot {
+                limit: 12,
+                mean_in_flight: 9.5,
+            },
+            download_concurrency: ConcurrencySnapshot {
+                limit: 48,
+                mean_in_flight: 30.25,
+            },
         }
     }
 
@@ -560,6 +589,8 @@ mod tests {
             logical_throughput_bps: 225.0,
             ewma_throughput_bps: 111.5,
             peak_concurrency: 16,
+            concurrency_limit: 12,
+            mean_concurrency: 9.5,
         }
     }
 
@@ -715,6 +746,7 @@ mod tests {
             TransferIdentity {
                 duration_ms: 0,
                 peak_concurrency: 0,
+                upload_concurrency: ConcurrencySnapshot::default(),
                 ..identity()
             },
             inputs(&empty),
@@ -776,6 +808,23 @@ mod tests {
         assert_eq!(doc["grant_unreachable_count"], 1);
         assert_eq!(doc["shard_cache_bytes"], 2_500_000);
         assert_eq!(doc["shard_cache_limit_bytes"], 16_000_000_000u64);
+    }
+
+    /// Each document reports the concurrency controller for its own direction.
+    #[test]
+    fn test_concurrency_follows_direction() {
+        let progress = progress();
+        let upload = CommonMetrics::new(identity(), inputs(&progress));
+        assert_eq!((upload.concurrency_limit, upload.mean_concurrency), (12, 9.5));
+
+        let download = CommonMetrics::new(
+            identity(),
+            CommonInputs {
+                direction: Direction::Download,
+                ..inputs(&progress)
+            },
+        );
+        assert_eq!((download.concurrency_limit, download.mean_concurrency), (48, 30.25));
     }
 
     /// Memory comes from the process-wide probe, so both directions carry the same reading.

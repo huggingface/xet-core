@@ -93,6 +93,9 @@ impl RemoteClient {
                 .unwrap(),
         );
 
+        let upload_concurrency_controller = upload_controller(&ctx, endpoint);
+        let download_concurrency_controller = download_controller(&ctx, endpoint);
+
         // Telemetry shares the authenticated client rather than building its own: a second
         // `build_auth_http_client` would create a second `AuthMiddleware` with its own
         // `TokenProvider`, giving telemetry an independent token-refresh cycle against the Hub.
@@ -104,6 +107,8 @@ impl RemoteClient {
             dry_run,
             authenticated_http_client.clone(),
             custom_headers.as_deref(),
+            &upload_concurrency_controller,
+            &download_concurrency_controller,
         );
 
         Arc::new(Self {
@@ -125,8 +130,8 @@ impl RemoteClient {
                 )
                 .unwrap(),
             ),
-            upload_concurrency_controller: upload_controller(&ctx, endpoint),
-            download_concurrency_controller: download_controller(&ctx, endpoint),
+            upload_concurrency_controller,
+            download_concurrency_controller,
             detected_reconstruction_api_version: AtomicU32::new(0),
             detected_shard_api_version: AtomicU32::new(0),
             #[cfg(not(target_family = "wasm"))]

@@ -26,6 +26,7 @@ use xet_data::file_reconstruction::ResumeMetadataWriter;
 use xet_data::processing::configurations::TranslatorConfig;
 use xet_data::processing::test_utils::TestEnvironment;
 use xet_data::processing::{FileDownloadOptions, FileDownloadSession, FileUploadSession, Sha256Policy, XetFileInfo};
+use xet_data::telemetry::TELEMETRY_SCHEMA_VERSION;
 use xet_runtime::config::XetConfig;
 use xet_runtime::core::XetContext;
 use xet_runtime::utils::EnvVarGuard;
@@ -36,6 +37,7 @@ const UPLOAD_KEYS: &[&str] = &[
     "arch",
     "client_version",
     "compression_ratio",
+    "concurrency_limit",
     "cpu_count",
     "dedup_bytes",
     "dedup_chunks",
@@ -60,6 +62,7 @@ const UPLOAD_KEYS: &[&str] = &[
     "grant_xorb_upload_ms",
     "ingest_ms",
     "logical_throughput_bps",
+    "mean_concurrency",
     "memory_limit_bytes",
     "n_files",
     "new_bytes",
@@ -179,6 +182,8 @@ async fn test_upload_emits_one_terminal_document() {
     assert_eq!(metrics["grant_fallback_count"], 0);
     assert_eq!(metrics["grant_unreachable_count"], 0);
     assert!(metrics["endpoint_host"].as_str().unwrap().starts_with("127.0.0.1"));
+    assert!(metrics["concurrency_limit"].as_u64().unwrap() >= 1);
+    assert!(metrics["mean_concurrency"].as_f64().unwrap() > 0.0, "the upload's requests held slots");
 }
 
 /// The shard cache size is measured when a session starts, so a second upload sees the shard the first one exported.
@@ -208,7 +213,7 @@ async fn test_upload_reports_shard_cache_and_memory() {
     for metrics in [first, second] {
         assert!(metrics["system_memory_bytes"].as_u64().unwrap() > 0);
         assert!(metrics["memory_limit_bytes"].is_u64());
-        assert_eq!(metrics["schema_version"], 4);
+        assert_eq!(metrics["schema_version"], TELEMETRY_SCHEMA_VERSION);
     }
 }
 
@@ -271,6 +276,8 @@ async fn test_download_emits_one_terminal_document() {
     assert!(metrics.get("expansion_ratio").is_some(), "download-only key missing");
     assert_eq!(metrics["resumed_file_count"], 0);
     assert_eq!(metrics["resume_fallback_count"], 0);
+    assert!(metrics["concurrency_limit"].as_u64().unwrap() >= 1);
+    assert!(metrics["mean_concurrency"].as_f64().unwrap() > 0.0, "the download's requests held slots");
     // Upload-only keys must not appear on a download document.
     assert!(metrics.get("dedup_ratio").is_none());
     assert!(metrics.get("ingest_ms").is_none());
