@@ -13,4 +13,4 @@ pub use error::{FileReconstructionError, Result};
 pub use file_reconstructor::FileReconstructor;
 pub use reconstruction_terms::{ChunkPosition, FileTerm, ReconstructionTermManager, XorbBlock, XorbBlockData};
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use seed_file::{SeedFile, SegmentSource, write_all_at};
+pub(crate) use seed_file::{GatedFile, SeedFile, SegmentSource};

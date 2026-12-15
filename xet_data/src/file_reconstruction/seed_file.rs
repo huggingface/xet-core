@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use tracing::{info, warn};
@@ -68,6 +68,47 @@ impl Segment {
             file_range: FileRange::new(start, end),
             source: SegmentSource::Download,
         }
+    }
+}
+
+/// The output file of a seeded download. Every write holds a lock and checks a closed flag, so
+/// once [`Self::close`] returns no further write lands, even from blocking work still running.
+pub(crate) struct GatedFile {
+    file: File,
+    closed: Arc<AtomicBool>,
+    write_lock: Mutex<()>,
+}
+
+impl GatedFile {
+    pub(crate) fn new(file: File) -> Self {
+        Self {
+            file,
+            closed: Arc::default(),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    pub(crate) fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// The flag set by [`Self::close`], for blocking work to stop early.
+    pub(crate) fn closed_flag(&self) -> Arc<AtomicBool> {
+        self.closed.clone()
+    }
+
+    /// Waits for a write in progress, then refuses every later write.
+    pub(crate) fn close(&self) {
+        let _guard = self.write_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.closed.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn write_all_at(&self, data: &[u8], offset: u64) -> std::io::Result<()> {
+        let _guard = self.write_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.closed.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("seeded download output is closed"));
+        }
+        write_all_at(&self.file, data, offset)
     }
 }
 
@@ -189,7 +230,7 @@ impl SeedFile {
     pub(crate) fn write_segments(
         &self,
         segments: &[Segment],
-        out: &File,
+        out: &GatedFile,
         progress: &ItemProgressUpdater,
     ) -> Result<(u64, Vec<FileRange>)> {
         let mut seed_bytes = 0;
@@ -209,7 +250,7 @@ impl SeedFile {
                 downloads.push(range);
                 continue;
             };
-            write_all_at(out, &data, range.start)?;
+            out.write_all_at(&data, range.start)?;
             seed_bytes += range.end - range.start;
             progress.report_bytes_completed(range.end - range.start);
         }
@@ -347,11 +388,7 @@ fn open_regular_file(path: &Path) -> Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
-        const O_NONBLOCK: i32 = 0x0004;
-        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd")))]
-        const O_NONBLOCK: i32 = 0o4000;
-        options.custom_flags(O_NONBLOCK);
+        options.custom_flags(libc::O_NONBLOCK);
     }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {
@@ -407,12 +444,12 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
 }
 
 #[cfg(unix)]
-pub(crate) fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(file, data, offset)
 }
 
 #[cfg(windows)]
-pub(crate) fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
     let mut done = 0;
     while done < data.len() {
         done += std::os::windows::fs::FileExt::seek_write(file, &data[done..], offset + done as u64)?;
@@ -509,7 +546,7 @@ mod tests {
     fn test_write_segments_returns_only_failed_seed_ranges() {
         let xorb = MerkleHash::random_from_seed(4);
         let seed = seed_with(&[(xorb, 0, 10)]);
-        let out = tempfile::tempfile().unwrap();
+        let out = GatedFile::new(tempfile::tempfile().unwrap());
         let progress = ItemProgressUpdater::new_standalone("out");
         let segments = [Segment::download(0, 20), Segment::seed(20, 30, xorb, 1, 2)];
 
@@ -520,16 +557,32 @@ mod tests {
     }
 
     #[test]
-    fn test_write_segments_stops_once_cancelled() {
+    fn test_closed_output_refuses_writes() {
+        let data: Vec<u8> = (0..10u8).collect();
         let xorb = MerkleHash::random_from_seed(5);
-        let seed = seed_with(&[(xorb, 0, 10)]);
-        seed.cancelled.store(true, Ordering::Relaxed);
+        let mut seed_file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut seed_file, &data).unwrap();
+        let out = GatedFile::new(tempfile::tempfile().unwrap());
+        let seed = SeedFile {
+            path: seed_file.path().to_path_buf(),
+            file: File::open(seed_file.path()).unwrap(),
+            chunks: [(
+                (xorb, 0),
+                SeedChunk {
+                    file_offset: 0,
+                    len: 10,
+                    hash: compute_data_hash(&data),
+                },
+            )]
+            .into(),
+            cancelled: out.closed_flag(),
+        };
         let progress = ItemProgressUpdater::new_standalone("out");
         let segments = [Segment::seed(0, 10, xorb, 0, 1)];
 
-        assert!(
-            seed.write_segments(&segments, &tempfile::tempfile().unwrap(), &progress)
-                .is_err()
-        );
+        out.close();
+        assert!(seed.write_segments(&segments, &out, &progress).is_err());
+        assert!(out.write_all_at(&data, 0).is_err());
+        assert_eq!(out.file().metadata().unwrap().len(), 0);
     }
 }

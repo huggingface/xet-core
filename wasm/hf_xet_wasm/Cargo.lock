@@ -3152,6 +3152,7 @@ dependencies = [
  "http",
  "itertools",
  "jiff",
+ "libc",
  "more-asserts",
  "rand",
  "same-file",

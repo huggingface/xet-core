@@ -118,22 +118,25 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_destination_must_not_be_the_seed() {
+    async fn test_seed_that_is_the_destination_is_ignored() {
         let s = setup().await;
         let session = FileDownloadSession::new(s.env.config.clone(), None).await.unwrap();
         let link = s.env.base_dir.join("link");
         std::os::unix::fs::symlink(&s.seed_path, &link).unwrap();
 
-        // Writing through a link to the seed is rejected, and the seed is left as it was, also
+        // A destination that is the seed downloads the whole file without reading the seed, also
         // when the seed cannot be read.
-        assert!(session.download_file_with_seed(&s.new_info, &link, &s.seed_path).await.is_err());
-        assert_eq!(fs::read(&s.seed_path).unwrap(), revisions().0);
+        let (_id, _n, from_seed) = session.download_file_with_seed(&s.new_info, &link, &s.seed_path).await.unwrap();
+        assert_eq!(from_seed, 0);
+        assert_eq!(fs::read(&s.seed_path).unwrap(), s.new);
 
         use std::os::unix::fs::PermissionsExt;
+        fs::write(&s.seed_path, revisions().0).unwrap();
         fs::set_permissions(&s.seed_path, fs::Permissions::from_mode(0o200)).unwrap();
-        assert!(session.download_file_with_seed(&s.new_info, &link, &s.seed_path).await.is_err());
+        let (_id, _n, from_seed) = session.download_file_with_seed(&s.new_info, &link, &s.seed_path).await.unwrap();
+        assert_eq!(from_seed, 0);
         fs::set_permissions(&s.seed_path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert_eq!(fs::read(&s.seed_path).unwrap(), revisions().0);
+        assert_eq!(fs::read(&s.seed_path).unwrap(), s.new);
     }
 
     #[cfg(unix)]

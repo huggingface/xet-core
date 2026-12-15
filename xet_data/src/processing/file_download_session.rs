@@ -29,7 +29,8 @@ use crate::error::{DataError, Result};
 use crate::file_reconstruction::{DownloadStream, FileReconstructor, UnorderedDownloadStream};
 #[cfg(not(target_family = "wasm"))]
 use crate::file_reconstruction::{
-    FileReconstructionError, ResumeMetadataError, ResumeMetadataReader, ResumeMetadataWriter, SeedFile, SegmentSource,
+    FileReconstructionError, GatedFile, ResumeMetadataError, ResumeMetadataReader, ResumeMetadataWriter, SeedFile,
+    SegmentSource,
 };
 use crate::progress_tracking::{GroupProgress, ItemProgressUpdater};
 
@@ -404,9 +405,9 @@ impl FileDownloadSession {
     /// are downloaded afterwards. When CAS does not know the seed or the seed cannot be read, the
     /// whole file is downloaded. A destination that is the seed itself is rejected.
     ///
-    /// The destination is written in place, through one handle; callers that need an atomic
-    /// replacement download to a temporary path and rename it. Once the returned future is
-    /// dropped, seed work stops at the next segment, so at most one segment write may still land.
+    /// When the seed may be the destination itself, it is ignored. The destination is written in
+    /// place, through one handle; callers that need an atomic replacement download to a temporary
+    /// path and rename it. No write lands once the returned future is dropped.
     ///
     /// Returns the id, the bytes written, and the bytes read from the seed.
     #[instrument(skip_all, name = "FileDownloadSession::download_file_with_seed", fields(hash = file_info.hash()))]
@@ -432,7 +433,7 @@ impl FileDownloadSession {
         // Open the destination once, without truncating it, and write every byte through this
         // handle, so that a change of the path during the download cannot redirect the writes.
         // Compare it with the seed before anything is written to it.
-        let (out, dest_is_seed) = {
+        let (out, dest_may_be_seed) = {
             let (write_path, seed_path) = (write_path.to_path_buf(), seed_path.to_path_buf());
             self.ctx
                 .runtime
@@ -445,29 +446,34 @@ impl FileDownloadSession {
                         .create(true)
                         .truncate(false)
                         .open(&write_path)?;
-                    let dest_is_seed = is_same_file_as_path(&out, &seed_path);
-                    Ok::<_, std::io::Error>((out, dest_is_seed))
+                    let dest_may_be_seed = may_be_same_file(&out, &seed_path);
+                    Ok::<_, std::io::Error>((out, dest_may_be_seed))
                 })
                 .await??
         };
-        if dest_is_seed {
-            return Err(dest_is_seed_error(write_path));
-        }
-        let out = Arc::new(out);
+        // Every write goes through this gate, so that once the download is dropped no write lands.
+        let out = Arc::new(GatedFile::new(out));
+        let _close_on_drop = CloseOnDrop(out.clone());
 
-        // Blocking seed work checks this flag, so it stops when the download is cancelled or fails.
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let _cancel_on_drop = CancelOnDrop(cancelled.clone());
-
-        let seed = match SeedFile::open(&self.ctx, self.client.as_ref(), seed_path, cancelled).await {
-            // The path check above misses a seed path that changed since; compare the open files.
-            Ok(Some(seed)) if seed.is_same_file(&out)? => return Err(dest_is_seed_error(write_path)),
-            Ok(seed) => seed,
-            Err(err @ FileReconstructionError::RuntimeError(_)) => return Err(err.into()),
-            Err(err) => {
-                tracing::warn!(seed = %seed_path.display(), error = %err, "Cannot use seed file; ignoring it");
-                None
-            },
+        // Reading the seed while writing the destination is only safe when they are different
+        // files. When they may be the same, download without the seed, as a plain download would.
+        let seed = if dest_may_be_seed {
+            tracing::warn!(seed = %seed_path.display(), "Seed file may be the destination; ignoring it");
+            None
+        } else {
+            match SeedFile::open(&self.ctx, self.client.as_ref(), seed_path, out.closed_flag()).await {
+                // The seed path may have changed since the check above; compare the open files.
+                Ok(Some(seed)) if !matches!(seed.is_same_file(out.file()), Ok(false)) => {
+                    tracing::warn!(seed = %seed_path.display(), "Seed file may be the destination; ignoring it");
+                    None
+                },
+                Ok(seed) => seed,
+                Err(err @ FileReconstructionError::RuntimeError(_)) => return Err(err.into()),
+                Err(err) => {
+                    tracing::warn!(seed = %seed_path.display(), error = %err, "Cannot use seed file; ignoring it");
+                    None
+                },
+            }
         };
         match seed {
             Some(seed) => self.download_with_seed(id, file_info, write_path, Arc::new(seed), &out).await,
@@ -482,7 +488,7 @@ impl FileDownloadSession {
         file_info: &XetFileInfo,
         write_path: &Path,
         seed: Arc<SeedFile>,
-        out: &Arc<File>,
+        out: &Arc<GatedFile>,
     ) -> Result<(u64, u64)> {
         let file_hash = file_info.merkle_hash()?;
         let reconstruction = self
@@ -500,7 +506,7 @@ impl FileDownloadSession {
             });
         }
         let segments = seed.plan(&reconstruction.terms);
-        out.set_len(file_size)?;
+        out.file().set_len(file_size)?;
 
         // One progress item for the whole file. Seed bytes count toward it directly; each
         // downloaded range reports through a part of it, which also counts its transfer bytes.
@@ -532,7 +538,7 @@ impl FileDownloadSession {
         id: UniqueId,
         file_info: &XetFileInfo,
         write_path: &Path,
-        out: &Arc<File>,
+        out: &Arc<GatedFile>,
     ) -> Result<u64> {
         let progress = self.progress.new_item(id, Arc::from(write_path.to_string_lossy().as_ref()));
         let reconstructor = self.setup_reconstructor(file_info, None, Some(progress))?;
@@ -549,7 +555,7 @@ impl FileDownloadSession {
                 actual: n_bytes,
             });
         }
-        out.set_len(n_bytes)?;
+        out.file().set_len(n_bytes)?;
         Ok(n_bytes)
     }
 
@@ -558,7 +564,7 @@ impl FileDownloadSession {
     async fn download_ranges(
         self: &Arc<Self>,
         file_info: &XetFileInfo,
-        out: &Arc<File>,
+        out: &Arc<GatedFile>,
         progress: &Arc<ItemProgressUpdater>,
         ranges: Vec<FileRange>,
     ) -> Result<()> {
@@ -804,9 +810,9 @@ fn merge_adjacent(ranges: Vec<FileRange>) -> Vec<FileRange> {
 
 /// Whether the open `file` may be the file at `path`, including through links. Compares file
 /// identity without reading `path`, so it also detects a seed that cannot be read. Only a missing
-/// `path` is known to be a different file.
+/// `path`, or one whose identity differs, is known to be a different file.
 #[cfg(not(target_family = "wasm"))]
-fn is_same_file_as_path(file: &File, path: &Path) -> bool {
+fn may_be_same_file(file: &File, path: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -835,33 +841,28 @@ fn is_same_file_as_path(file: &File, path: &Path) -> bool {
     }
 }
 
+/// Closes the gated output when dropped: it waits for a write in progress, then refuses new ones.
 #[cfg(not(target_family = "wasm"))]
-fn dest_is_seed_error(write_path: &Path) -> DataError {
-    DataError::ParameterError(format!("download destination {} is the seed file", write_path.display()))
-}
-
-/// Sets a flag when dropped, so that blocking work started for a download stops with it.
-#[cfg(not(target_family = "wasm"))]
-struct CancelOnDrop(Arc<AtomicBool>);
+struct CloseOnDrop(Arc<GatedFile>);
 
 #[cfg(not(target_family = "wasm"))]
-impl Drop for CancelOnDrop {
+impl Drop for CloseOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+        self.0.close();
     }
 }
 
 /// A `Write` at increasing positions of a shared file, from a start offset.
 #[cfg(not(target_family = "wasm"))]
 struct OffsetWriter {
-    out: Arc<File>,
+    out: Arc<GatedFile>,
     position: u64,
 }
 
 #[cfg(not(target_family = "wasm"))]
 impl Write for OffsetWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        crate::file_reconstruction::write_all_at(&self.out, buf, self.position)?;
+        self.out.write_all_at(buf, self.position)?;
         self.position += buf.len() as u64;
         Ok(buf.len())
     }

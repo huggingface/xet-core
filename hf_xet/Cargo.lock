@@ -4036,6 +4036,7 @@ dependencies = [
  "http",
  "itertools 0.14.0",
  "jiff",
+ "libc",
  "more-asserts",
  "pyo3",
  "rand",
