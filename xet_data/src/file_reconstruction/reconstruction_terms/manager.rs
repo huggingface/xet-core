@@ -20,6 +20,8 @@ use xet_runtime::core::XetContext;
 
 use super::super::FileReconstructionError;
 use super::super::error::Result;
+#[cfg(not(target_family = "wasm"))]
+use super::super::seed_file::SeedFile;
 use super::file_term::{FileTerm, retrieve_file_term_block};
 use crate::progress_tracking::ItemProgressUpdater;
 
@@ -43,6 +45,8 @@ pub struct ReconstructionTermManager {
     progress_updater: Option<Arc<ItemProgressUpdater>>,
     total_bytes_reported: u64,
     total_transfer_bytes_reported: u64,
+    #[cfg(not(target_family = "wasm"))]
+    seed: Option<Arc<SeedFile>>,
 }
 
 impl ReconstructionTermManager {
@@ -53,6 +57,7 @@ impl ReconstructionTermManager {
         file_hash: MerkleHash,
         file_byte_range: FileRange,
         progress_updater: Option<Arc<ItemProgressUpdater>>,
+        #[cfg(not(target_family = "wasm"))] seed: Option<Arc<SeedFile>>,
     ) -> Result<Self> {
         let completion_rate_estimator =
             ExpWeightedMovingAvg::new_count_decay(config.completion_rate_estimator_half_life);
@@ -74,6 +79,8 @@ impl ReconstructionTermManager {
             progress_updater,
             total_bytes_reported: 0,
             total_transfer_bytes_reported: 0,
+            #[cfg(not(target_family = "wasm"))]
+            seed,
         };
 
         // Start things by prefetching two smaller blocks to get things started.  This way,
@@ -291,9 +298,19 @@ impl ReconstructionTermManager {
         let client = self.client.clone();
         let file_hash = self.file_hash;
         let runtime = self.ctx.clone();
+        #[cfg(not(target_family = "wasm"))]
+        let seed = self.seed.clone();
 
         let jh = tokio::task::spawn(async move {
-            let result = retrieve_file_term_block(&runtime, client, file_hash, prefetch_block_range).await;
+            let result = retrieve_file_term_block(
+                &runtime,
+                client,
+                file_hash,
+                prefetch_block_range,
+                #[cfg(not(target_family = "wasm"))]
+                seed.as_ref(),
+            )
+            .await;
 
             // See if we're done with the file.
             if let Ok(Some((ref returned_range, transfer_bytes, ref file_terms))) = result {

@@ -28,7 +28,7 @@ use super::remote_client_interface::create_remote_client;
 use crate::error::{DataError, Result};
 use crate::file_reconstruction::{DownloadStream, FileReconstructor, UnorderedDownloadStream};
 #[cfg(not(target_family = "wasm"))]
-use crate::file_reconstruction::{ResumeMetadataError, ResumeMetadataReader, ResumeMetadataWriter};
+use crate::file_reconstruction::{ResumeMetadataError, ResumeMetadataReader, ResumeMetadataWriter, SeedFile};
 use crate::progress_tracking::{GroupProgress, ItemProgressUpdater};
 
 /// Manages the downloading of files from CAS storage.
@@ -363,6 +363,40 @@ impl FileDownloadSession {
             session.download_file_verify_resumed(&file_info, &write_path, resume, id).await
         });
         Ok((id, handle))
+    }
+
+    /// Downloads a complete file to `write_path`, reading the chunks it shares with `seed`
+    /// (an older revision of the file on disk, with xet hash `seed_hash`) from disk instead of
+    /// CAS. If the seed does not match `seed_hash`, the file is downloaded without it.
+    #[instrument(skip_all, name = "FileDownloadSession::download_file_with_seed", fields(hash = file_info.hash()))]
+    pub async fn download_file_with_seed(
+        &self,
+        file_info: &XetFileInfo,
+        write_path: &Path,
+        seed_path: &Path,
+        seed_hash: MerkleHash,
+    ) -> Result<(UniqueId, u64, u64)> {
+        self.check_not_finalized()?;
+        let id = UniqueId::new();
+        let seed = SeedFile::open(&self.ctx, self.client.clone(), seed_path, seed_hash).await?;
+
+        let name = Arc::from(write_path.to_string_lossy().as_ref());
+        let progress_updater = self.progress.new_item(id, name);
+        let mut reconstructor = self.setup_reconstructor(file_info, None, Some(progress_updater))?;
+        if let Some(seed) = &seed {
+            reconstructor = reconstructor.with_seed(seed.clone());
+        }
+        let n_bytes = reconstructor.reconstruct_to_file(write_path, None, Some(0), None).await?;
+
+        if let Some(expected_size) = file_info.file_size()
+            && n_bytes != expected_size
+        {
+            return Err(DataError::SizeMismatch {
+                expected: expected_size,
+                actual: n_bytes,
+            });
+        }
+        Ok((id, n_bytes, seed.map_or(0, |s| s.bytes_served())))
     }
 
     /// Downloads a complete file to the given path.

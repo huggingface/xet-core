@@ -11,10 +11,7 @@ mod tests {
     use xet_data::processing::configurations::TranslatorConfig;
     use xet_data::processing::data_client::clean_bytes;
     use xet_data::processing::test_utils::TestEnvironment;
-    use xet_data::processing::{
-        ChunkCache, FileDownloadSession, FileUploadSession, SeedChunkSource, Sha256Policy, XetFileInfo,
-        create_remote_client,
-    };
+    use xet_data::processing::{FileDownloadSession, FileUploadSession, Sha256Policy, XetFileInfo};
 
     /// Uploads `data` in its own session, so that each revision lands in its own xorbs.
     async fn upload_bytes(config: &Arc<TranslatorConfig>, data: &[u8]) -> XetFileInfo {
@@ -26,49 +23,107 @@ mod tests {
         xfi
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_seed_serves_unchanged_chunks() {
-        let env = TestEnvironment::new().await;
-        let mut old = vec![0u8; 8 * 1024 * 1024];
-        StdRng::seed_from_u64(7).fill_bytes(&mut old);
+    fn random_bytes(seed: u64, len: usize) -> Vec<u8> {
+        let mut data = vec![0u8; len];
+        StdRng::seed_from_u64(seed).fill_bytes(&mut data);
+        data
+    }
+
+    /// Old revision, and a new one with a longer header (shifts every later byte).
+    fn revisions() -> (Vec<u8>, Vec<u8>) {
+        let old = random_bytes(7, 8 * 1024 * 1024);
         let mut new = b"a slightly longer header".to_vec();
         new.extend_from_slice(&old[16..]);
+        (old, new)
+    }
 
+    struct Setup {
+        env: TestEnvironment,
+        new: Vec<u8>,
+        new_info: XetFileInfo,
+        seed_path: std::path::PathBuf,
+        seed_hash: MerkleHash,
+    }
+
+    async fn setup() -> Setup {
+        let env = TestEnvironment::new().await;
+        let (old, new) = revisions();
         let old_info = upload_bytes(&env.config, &old).await;
         let new_info = upload_bytes(&env.config, &new).await;
-
         let seed_path = env.base_dir.join("seed");
         fs::write(&seed_path, &old).unwrap();
-
-        let client = create_remote_client(&env.config, "seed-test", false).await.unwrap();
-        let old_hash = MerkleHash::from_hex(old_info.hash()).unwrap();
-        let seed = SeedChunkSource::new(&env.ctx, client.clone(), &seed_path, &old_hash)
-            .await
-            .unwrap();
-
-        let session = FileDownloadSession::from_client(&env.ctx, client, Some(seed.clone() as Arc<dyn ChunkCache>));
-        let out_path = env.base_dir.join("out");
-        session.download_file(&new_info, &out_path, false).await.unwrap();
-
-        assert_eq!(fs::read(&out_path).unwrap(), new);
-        assert!(seed.hit_bytes() > (new.len() as u64) * 9 / 10, "seed hit bytes {}", seed.hit_bytes());
-        assert!(seed.hit_bytes() < new.len() as u64);
+        let seed_hash = MerkleHash::from_hex(old_info.hash()).unwrap();
+        Setup {
+            env,
+            new,
+            new_info,
+            seed_path,
+            seed_hash,
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_seed_rejects_modified_file() {
-        let env = TestEnvironment::new().await;
-        let mut old = vec![0u8; 1024 * 1024];
-        StdRng::seed_from_u64(9).fill_bytes(&mut old);
+    async fn test_seed_serves_unchanged_terms() {
+        let s = setup().await;
+        let session = FileDownloadSession::new(s.env.config.clone(), None).await.unwrap();
+        let out_path = s.env.base_dir.join("out");
 
-        let old_info = upload_bytes(&env.config, &old).await;
+        let (_id, n, from_seed) = session
+            .download_file_with_seed(&s.new_info, &out_path, &s.seed_path, s.seed_hash)
+            .await
+            .unwrap();
 
-        old[1000] ^= 0xFF;
-        let seed_path = env.base_dir.join("seed");
-        fs::write(&seed_path, &old).unwrap();
+        assert_eq!(n, s.new.len() as u64);
+        assert_eq!(fs::read(&out_path).unwrap(), s.new);
+        assert!(from_seed > n * 9 / 10, "only {from_seed} of {n} bytes came from the seed");
+        assert!(from_seed < n);
+        // Transfer progress must only count what was actually downloaded.
+        let report = session.report();
+        assert_eq!(report.total_transfer_bytes, report.total_transfer_bytes_completed);
+        assert!(report.total_transfer_bytes < n / 10);
+    }
 
-        let client = create_remote_client(&env.config, "seed-test", false).await.unwrap();
-        let old_hash = MerkleHash::from_hex(old_info.hash()).unwrap();
-        assert!(SeedChunkSource::new(&env.ctx, client, &seed_path, &old_hash).await.is_err());
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_seed_with_wrong_hash_is_ignored() {
+        let s = setup().await;
+        fs::write(&s.seed_path, random_bytes(1, 1024 * 1024)).unwrap();
+        let session = FileDownloadSession::new(s.env.config.clone(), None).await.unwrap();
+        let out_path = s.env.base_dir.join("out");
+
+        let (_id, _n, from_seed) = session
+            .download_file_with_seed(&s.new_info, &out_path, &s.seed_path, s.seed_hash)
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(&out_path).unwrap(), s.new);
+        assert_eq!(from_seed, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_seed_changed_after_indexing_falls_back_to_cas() {
+        let s = setup().await;
+        let ctx = s.env.ctx.clone();
+        let client = xet_data::processing::create_remote_client(&s.env.config, "seed-test", false)
+            .await
+            .unwrap();
+        let seed = xet_data::file_reconstruction::SeedFile::open(&ctx, client.clone(), &s.seed_path, s.seed_hash)
+            .await
+            .unwrap()
+            .expect("seed matches");
+
+        // Change every byte in place after indexing: every seed read must fail its hash check.
+        let mut corrupted = fs::read(&s.seed_path).unwrap();
+        corrupted.iter_mut().for_each(|b| *b ^= 0xFF);
+        fs::write(&s.seed_path, &corrupted).unwrap();
+
+        let out_path = s.env.base_dir.join("out");
+        xet_data::file_reconstruction::FileReconstructor::new(&ctx, &client, s.new_info.merkle_hash().unwrap())
+            .with_seed(seed.clone())
+            .reconstruct_to_file(&out_path, None, Some(0), None)
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(&out_path).unwrap(), s.new);
+        assert_eq!(seed.bytes_served(), 0);
     }
 }
