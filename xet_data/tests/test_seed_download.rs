@@ -70,6 +70,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(n, s.new.len() as u64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&out_path), mode(&s.seed_path), "a new file takes the seed's permissions");
+        }
         // Seed and downloaded ranges report under the file's own id, as one item.
         let item = session.item_report(id).unwrap();
         assert_eq!((item.total_bytes, item.bytes_completed), (n, n));
@@ -125,6 +131,20 @@ mod tests {
         std::os::unix::fs::symlink(&s.seed_path, &link).unwrap();
 
         assert!(session.download_file_with_seed(&s.new_info, &link, &s.seed_path).await.is_err());
+        assert_eq!(fs::read(&s.seed_path).unwrap(), revisions().0);
+
+        // A seed that cannot be opened for reading cannot be told apart from the destination.
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&s.seed_path, fs::Permissions::from_mode(0o200)).unwrap();
+        if fs::File::open(&s.seed_path).is_err() {
+            assert!(
+                session
+                    .download_file_with_seed(&s.new_info, &s.seed_path, &s.seed_path)
+                    .await
+                    .is_err()
+            );
+        }
+        fs::set_permissions(&s.seed_path, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(fs::read(&s.seed_path).unwrap(), revisions().0);
     }
 

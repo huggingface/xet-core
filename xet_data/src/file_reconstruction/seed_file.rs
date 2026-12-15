@@ -240,9 +240,6 @@ impl SeedFile {
 
 /// Chunks a file with parallel partitions and returns the (hash, length) of each chunk, in
 /// file order. Produces the same chunks as a sequential pass (see `find_partitions`).
-///
-/// Each partition runs on the blocking pool under a permit of the file ingestion semaphore,
-/// which also bounds upload hashing, so concurrent seeds share one limit on threads and buffers.
 async fn chunk_file_parallel(
     ctx: &XetContext,
     path: &Path,
@@ -251,29 +248,43 @@ async fn chunk_file_parallel(
     const MIN_PARTITION_SIZE: usize = 64 * 1024 * 1024;
     const PARTITION_SCAN_BYTES: usize = 1024 * 1024;
 
-    let file = Arc::new(File::open(path)?);
-    let partitions = {
-        let file = file.clone();
+    let (file, partitions) = {
+        let path = path.to_path_buf();
+        let cancelled = cancelled.clone();
         ctx.runtime
             .spawn_blocking(move || {
-                let file_size = file.metadata()?.len() as usize;
+                let file = File::open(path)?;
+                let metadata = file.metadata()?;
+                if !metadata.is_file() {
+                    return Err(FileReconstructionError::InternalError("seed is not a regular file".to_string()));
+                }
+                let file_size = metadata.len() as usize;
                 let mut bounds = find_partitions(
-                    &mut &*file,
+                    &mut &file,
                     file_size,
                     *crate::deduplication::constants::TARGET_CHUNK_SIZE,
                     MIN_PARTITION_SIZE,
                     PARTITION_SCAN_BYTES,
                 )?;
+                check_cancelled(&cancelled)?;
                 bounds.push(file_size);
-                Ok::<_, std::io::Error>(bounds.windows(2).map(|b| (b[0] as u64, b[1] - b[0])).collect::<Vec<_>>())
+                let partitions: Vec<(u64, usize)> = bounds.windows(2).map(|b| (b[0] as u64, b[1] - b[0])).collect();
+                Ok((Arc::new(file), partitions))
             })
             .await??
     };
 
     let block_size = *ctx.config.data.ingestion_block_size as usize;
-    let semaphore = ctx.common.file_ingestion_semaphore.clone();
+    // Bound the workers by the file ingestion limit, which also bounds upload hashing, so that
+    // concurrent seeds share one limit on threads and buffers. A limit of 0 still makes progress.
+    let semaphore = if ctx.config.data.max_concurrent_file_ingestion == 0 {
+        Arc::new(tokio::sync::Semaphore::new(1))
+    } else {
+        ctx.common.file_ingestion_semaphore.clone()
+    };
     let mut parts = Vec::with_capacity(partitions.len());
     for (start, len) in partitions {
+        check_cancelled(cancelled)?;
         let permit =
             semaphore.clone().acquire_owned().await.map_err(|err| {
                 FileReconstructionError::InternalError(format!("file ingestion semaphore closed: {err}"))

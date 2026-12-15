@@ -427,7 +427,7 @@ impl FileDownloadSession {
     ) -> Result<(u64, u64)> {
         if is_same_file(write_path, seed_path) {
             return Err(DataError::ParameterError(format!(
-                "download destination {} is the seed file",
+                "download destination {} is, or cannot be told apart from, the seed file",
                 write_path.display()
             )));
         }
@@ -469,7 +469,12 @@ impl FileDownloadSession {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir)?;
-        let out = Arc::new(tempfile::NamedTempFile::new_in(dir)?);
+        let mut builder = tempfile::Builder::new();
+        // Keep the destination's permissions, or the seed's for a new file, as a plain write would.
+        if let Ok(metadata) = std::fs::metadata(write_path).or_else(|_| std::fs::metadata(seed_path)) {
+            builder.permissions(metadata.permissions());
+        }
+        let out = Arc::new(builder.tempfile_in(dir)?);
         out.as_file().set_len(file_size)?;
 
         // One progress item for the whole file. Seed bytes count toward it directly; each
@@ -759,10 +764,15 @@ fn merge_adjacent(ranges: Vec<FileRange>) -> Vec<FileRange> {
     merged
 }
 
-/// Whether `a` and `b` name the same existing file, including through symbolic or hard links.
+/// Whether `a` and `b` may name the same file, including through symbolic or hard links.
 #[cfg(not(target_family = "wasm"))]
 fn is_same_file(a: &Path, b: &Path) -> bool {
-    same_file::is_same_file(a, b).unwrap_or(false)
+    match (same_file::Handle::from_path(a), same_file::Handle::from_path(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        // Only a missing path is known not to be the other one: when an existing path cannot be
+        // opened, assume it may be the same file rather than risk writing over the seed.
+        (Ok(_), Err(err)) | (Err(err), Ok(_)) | (Err(err), Err(_)) => err.kind() != std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Sets a flag when dropped, so that blocking work started for a download stops with it.
