@@ -50,7 +50,9 @@ impl FileDownloadOptions {
 - `FileDownloadOptions::default()` is `resume = false`, `truncate = false`, with no explicit log path.
 - `resume_metadata_log_path` chooses where this download's resume metadata file lives. When it
   is not set, a `resume = true` download uses the default location described under "On-disk
-  artifacts". Parent directories of the path are created automatically. To resume, pass the same
+  artifacts". Parent directories of the path are created automatically. A relative path is made absolute
+  against the working directory when the download is queued, so a later change of working directory
+  does not move the log; an empty path is rejected with an I/O error at that point. To resume, pass the same
   path the interrupted attempt used. A log belongs to one download, so concurrent downloads must not
   share a path. The path is only read, written and deleted with `resume = true`; a `resume = false`
   download never touches it.

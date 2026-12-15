@@ -102,6 +102,16 @@ impl FileDownloadOptions {
         self.truncate = truncate;
         self
     }
+
+    /// Makes a relative resume metadata log path absolute against the current working directory.
+    ///
+    /// Called through [`resolve_download_paths`] when a download is queued.
+    pub fn with_absolute_paths(mut self) -> Result<Self> {
+        if let Some(path) = self.resume_metadata_log_path.take() {
+            self.resume_metadata_log_path = Some(std::path::absolute(path)?);
+        }
+        Ok(self)
+    }
 }
 
 /// Manages the downloading of files from CAS storage.
