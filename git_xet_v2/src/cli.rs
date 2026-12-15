@@ -20,10 +20,17 @@ pub enum Command {
     /// Clone a V2 repository and materialize its Xet files.
     Clone(CloneArgs),
     /// Download the Xet files of a local Git revision into the repository's cache, without checkout.
+    ///
+    /// In a repository whose .gitattributes files don't set filter=xet, runs `git lfs fetch [remote [revision]]`
+    /// instead.
     Fetch(FetchArgs),
     /// Reconstruct the files of indexed Xet pointers from local Xet data, without network access.
+    ///
+    /// In a repository whose .gitattributes files don't set filter=xet, runs `git lfs checkout [paths...]` instead.
     Checkout(CheckoutArgs),
     /// Fetch Xet content for the current checkout and materialize it; does not run git pull.
+    ///
+    /// In a repository whose .gitattributes files don't set filter=xet, runs `git lfs pull [remote]` instead.
     Pull(PullArgs),
     /// Internal required Git process filter.
     #[command(hide = true)]
@@ -43,28 +50,30 @@ pub struct CloneArgs {
 #[derive(Debug, Args)]
 pub struct FetchArgs {
     /// Git remote to use; defaults to the repository's selected remote.
-    remote: Option<String>,
+    pub remote: Option<String>,
     /// Local Git revision whose Xet files are cached; no Git refs are fetched.
     #[arg(default_value = "HEAD")]
-    revision: String,
+    pub revision: String,
 }
 
 #[derive(Debug, Args)]
 pub struct CheckoutArgs {
-    /// Also replace files that no longer hold their pointer, discarding their changes.
+    /// Also replace files that no longer hold their pointer, discarding their changes. Only applies to
+    /// Xet repositories.
     #[arg(long)]
-    force: bool,
+    pub force: bool,
     /// Limit checkout to these tracked files or directories; defaults to all eligible index entries.
-    paths: Vec<PathBuf>,
+    pub paths: Vec<PathBuf>,
 }
 
 #[derive(Debug, Args)]
 pub struct PullArgs {
     /// Git remote to use; defaults to the repository's selected remote.
-    remote: Option<String>,
-    /// Also replace files that no longer hold their pointer, discarding their changes.
+    pub remote: Option<String>,
+    /// Also replace files that no longer hold their pointer, discarding their changes. Only applies to
+    /// Xet repositories.
     #[arg(long)]
-    force: bool,
+    pub force: bool,
 }
 
 #[derive(Debug, Args)]
