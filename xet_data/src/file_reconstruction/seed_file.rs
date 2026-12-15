@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bytes::Bytes;
 use tracing::{info, warn};
 use xet_client::cas_client::Client;
+use xet_client::cas_types::{FileRange, XorbReconstructionTerm};
 use xet_core_structures::merklehash::{MerkleHash, compute_data_hash, file_hash};
 use xet_runtime::core::XetContext;
 
@@ -28,6 +29,39 @@ struct SeedChunk {
     hash: MerkleHash,
 }
 
+/// Where the bytes of one [`Segment`] come from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SegmentSource {
+    /// Chunks `[chunk_start, chunk_end)` of a xorb, read from the seed file.
+    Seed {
+        xorb_hash: MerkleHash,
+        chunk_start: u32,
+        chunk_end: u32,
+    },
+    /// Downloaded from CAS as a byte range of the file.
+    Download,
+}
+
+/// A contiguous byte range of the file being downloaded, and where its bytes come from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Segment {
+    pub file_range: FileRange,
+    pub source: SegmentSource,
+}
+
+impl Segment {
+    fn seed(start: u64, end: u64, xorb_hash: MerkleHash, chunk_start: u32, chunk_end: u32) -> Self {
+        Self {
+            file_range: FileRange::new(start, end),
+            source: SegmentSource::Seed {
+                xorb_hash,
+                chunk_start,
+                chunk_end,
+            },
+        }
+    }
+}
+
 /// An older revision of a file on disk, indexed by (xorb hash, chunk index).
 pub struct SeedFile {
     path: PathBuf,
@@ -37,29 +71,40 @@ pub struct SeedFile {
 }
 
 impl SeedFile {
-    /// Chunks `path` locally and checks that it hashes to `file_hash`. Returns `Ok(None)` if
-    /// the file on disk does not match, so the caller can download without a seed.
+    /// Chunks `path` locally and indexes its chunks with the file's reconstruction.
+    ///
+    /// When `expected_hash` is given, a file that does not hash to it is ignored. Without it,
+    /// the local hash is used: any file whose content CAS knows (for example a previous
+    /// revision of the same file) is a valid seed. Returns `Ok(None)` when the file cannot be
+    /// used, so the caller downloads without a seed.
     pub async fn open(
         ctx: &XetContext,
         client: Arc<dyn Client>,
         path: &Path,
-        expected_hash: MerkleHash,
+        expected_hash: Option<MerkleHash>,
     ) -> Result<Option<Arc<Self>>> {
-        let chunking = {
+        let local_chunks = {
             let ctx = ctx.clone();
             let path = path.to_path_buf();
-            ctx.runtime.clone().spawn_blocking(move || chunk_file_parallel(&ctx, &path))
+            ctx.runtime
+                .clone()
+                .spawn_blocking(move || chunk_file_parallel(&ctx, &path))
+                .await??
         };
-        let (local_chunks, reconstruction) = tokio::join!(chunking, client.get_reconstruction(&expected_hash, None));
-        let local_chunks = local_chunks??;
-
         let hashes: Vec<(MerkleHash, u64)> = local_chunks.iter().map(|(hash, len)| (*hash, *len as u64)).collect();
-        if file_hash(&hashes) != expected_hash {
+        let local_hash = file_hash(&hashes);
+        if expected_hash.is_some_and(|expected| expected != local_hash) {
             warn!(seed = %path.display(), "Seed file does not match its expected hash; ignoring it");
             return Ok(None);
         }
-        let Some(reconstruction) = reconstruction? else {
-            return Ok(None);
+
+        let reconstruction = match client.get_reconstruction(&local_hash, None).await {
+            Ok(Some(reconstruction)) => reconstruction,
+            Ok(None) => return Ok(None),
+            Err(err) => {
+                warn!(seed = %path.display(), error = %err, "No reconstruction for seed file; ignoring it");
+                return Ok(None);
+            },
         };
 
         let mut chunks = HashMap::with_capacity(local_chunks.len());
@@ -93,20 +138,15 @@ impl SeedFile {
         })))
     }
 
-    /// Whether every chunk of `[chunk_start, chunk_end)` of `xorb_hash` is in the seed.
-    pub(crate) fn contains(&self, xorb_hash: &MerkleHash, chunk_start: u32, chunk_end: u32) -> bool {
-        (chunk_start..chunk_end).all(|idx| self.chunks.contains_key(&(*xorb_hash, idx)))
-    }
-
     /// Reads chunks `[chunk_start, chunk_end)` of `xorb_hash` from the seed and checks each
-    /// chunk hash. Returns the data and the chunk lengths, or `None` if a chunk is missing
-    /// or does not match (the file changed on disk).
-    pub(crate) async fn read(
+    /// chunk hash. Returns `None` if a chunk is missing or does not match (the file changed
+    /// on disk).
+    pub async fn read(
         self: &Arc<Self>,
         xorb_hash: MerkleHash,
         chunk_start: u32,
         chunk_end: u32,
-    ) -> Result<Option<(Bytes, Vec<u32>)>> {
+    ) -> Result<Option<Bytes>> {
         let mut wanted = Vec::with_capacity((chunk_end - chunk_start) as usize);
         for idx in chunk_start..chunk_end {
             let Some(chunk) = self.chunks.get(&(xorb_hash, idx)) else {
@@ -117,15 +157,15 @@ impl SeedFile {
 
         let seed = self.clone();
         let data = tokio::task::spawn_blocking(move || seed.read_verified(&wanted)).await??;
-        if let Some((data, _)) = &data {
+        if let Some(data) = &data {
             self.bytes_served.fetch_add(data.len() as u64, Ordering::Relaxed);
         }
         Ok(data)
     }
 
-    fn read_verified(&self, wanted: &[SeedChunk]) -> Result<Option<(Bytes, Vec<u32>)>> {
+    fn read_verified(&self, wanted: &[SeedChunk]) -> Result<Option<Bytes>> {
         let (Some(first), Some(last)) = (wanted.first(), wanted.last()) else {
-            return Ok(Some((Bytes::new(), Vec::new())));
+            return Ok(Some(Bytes::new()));
         };
         // Chunks of one term are contiguous in the seed when the term was also contiguous in
         // the old revision; otherwise read them one run at a time.
@@ -153,7 +193,67 @@ impl SeedFile {
             pos = end;
         }
 
-        Ok(Some((Bytes::from(data), wanted.iter().map(|c| c.len).collect())))
+        Ok(Some(Bytes::from(data)))
+    }
+
+    /// Splits a file's reconstruction into byte ranges read from this seed and byte ranges to
+    /// download, at chunk granularity. Within each term, the leading and trailing chunks held
+    /// by the seed are read from it; the chunks between them are downloaded. Adjacent download
+    /// ranges are merged.
+    pub fn plan(&self, terms: &[XorbReconstructionTerm]) -> Vec<Segment> {
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut push = |segment: Segment| {
+            if segment.file_range.start == segment.file_range.end {
+                return;
+            }
+            if let (Some(last), SegmentSource::Download) = (segments.last_mut(), &segment.source)
+                && matches!(last.source, SegmentSource::Download)
+                && last.file_range.end == segment.file_range.start
+            {
+                last.file_range.end = segment.file_range.end;
+                return;
+            }
+            segments.push(segment);
+        };
+
+        let mut offset = 0u64;
+        for term in terms {
+            let xorb_hash: MerkleHash = term.hash.into();
+            let term_end = offset + term.unpacked_length as u64;
+            let known = |idx: u32| self.chunks.get(&(xorb_hash, idx)).map(|c| c.len as u64);
+
+            let (mut head_end, mut head_bytes) = (term.range.start, 0u64);
+            while head_end < term.range.end
+                && let Some(len) = known(head_end)
+            {
+                head_end += 1;
+                head_bytes += len;
+            }
+            if head_end == term.range.end && head_bytes == term.unpacked_length as u64 {
+                push(Segment::seed(offset, term_end, xorb_hash, term.range.start, term.range.end));
+                offset = term_end;
+                continue;
+            }
+
+            let (mut tail_start, mut tail_bytes) = (term.range.end, 0u64);
+            while tail_start > head_end
+                && let Some(len) = known(tail_start - 1)
+            {
+                tail_start -= 1;
+                tail_bytes += len;
+            }
+
+            let middle_start = offset + head_bytes;
+            let middle_end = term_end - tail_bytes;
+            push(Segment::seed(offset, middle_start, xorb_hash, term.range.start, head_end));
+            push(Segment {
+                file_range: FileRange::new(middle_start, middle_end),
+                source: SegmentSource::Download,
+            });
+            push(Segment::seed(middle_end, term_end, xorb_hash, tail_start, term.range.end));
+            offset = term_end;
+        }
+        segments
     }
 
     /// Total bytes served from the seed so far.
@@ -236,4 +336,67 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
         done += n;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use xet_client::cas_types::{ChunkRange, HexMerkleHash};
+
+    use super::*;
+
+    fn seed_with(chunks: &[(MerkleHash, u32, u32)]) -> SeedFile {
+        let mut map = HashMap::new();
+        let mut offset = 0;
+        for &(xorb, idx, len) in chunks {
+            map.insert(
+                (xorb, idx),
+                SeedChunk {
+                    file_offset: offset,
+                    len,
+                    hash: MerkleHash::default(),
+                },
+            );
+            offset += len as u64;
+        }
+        SeedFile {
+            path: PathBuf::new(),
+            file: Arc::new(tempfile::tempfile().unwrap()),
+            chunks: map,
+            bytes_served: AtomicU64::new(0),
+        }
+    }
+
+    fn term(xorb: MerkleHash, start: u32, end: u32, len: u32) -> XorbReconstructionTerm {
+        XorbReconstructionTerm {
+            hash: HexMerkleHash(xorb),
+            unpacked_length: len,
+            range: ChunkRange::new(start, end),
+        }
+    }
+
+    #[test]
+    fn test_plan_splits_terms_at_chunk_granularity() {
+        let a = MerkleHash::random_from_seed(1);
+        let b = MerkleHash::random_from_seed(2);
+        // Xorb a: chunks 0..4 of 10 bytes; the seed lacks chunk 2. Xorb b: unknown.
+        let seed = seed_with(&[(a, 0, 10), (a, 1, 10), (a, 3, 10)]);
+        let plan = seed.plan(&[term(a, 0, 4, 40), term(b, 0, 2, 20), term(a, 0, 2, 20)]);
+
+        let seed_seg = |start, end, chunk_start, chunk_end| Segment::seed(start, end, a, chunk_start, chunk_end);
+        let download = |start, end| Segment {
+            file_range: FileRange::new(start, end),
+            source: SegmentSource::Download,
+        };
+        assert_eq!(
+            plan,
+            vec![
+                seed_seg(0, 20, 0, 2),
+                // The missing chunk of the first term and the whole second term merge.
+                download(20, 30),
+                seed_seg(30, 40, 3, 4),
+                download(40, 60),
+                seed_seg(60, 80, 0, 2),
+            ]
+        );
+    }
 }

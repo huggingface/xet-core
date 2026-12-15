@@ -33,7 +33,7 @@ fn main() {
             } else {
                 let seed_hash = MerkleHash::from_hex(&args[5]).unwrap();
                 let (_id, n, from_seed) = session
-                    .download_file_with_seed(&info, out, Path::new(&args[4]), seed_hash)
+                    .download_file_with_seed(&info, out, Path::new(&args[4]), Some(seed_hash))
                     .await
                     .unwrap();
                 eprintln!(

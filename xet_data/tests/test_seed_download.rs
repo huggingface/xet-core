@@ -8,6 +8,7 @@ mod tests {
     use rand::rngs::StdRng;
     use rand::{Rng, SeedableRng};
     use xet_core_structures::merklehash::MerkleHash;
+    use xet_data::file_reconstruction::SegmentSource;
     use xet_data::processing::configurations::TranslatorConfig;
     use xet_data::processing::data_client::clean_bytes;
     use xet_data::processing::test_utils::TestEnvironment;
@@ -69,7 +70,7 @@ mod tests {
         let out_path = s.env.base_dir.join("out");
 
         let (_id, n, from_seed) = session
-            .download_file_with_seed(&s.new_info, &out_path, &s.seed_path, s.seed_hash)
+            .download_file_with_seed(&s.new_info, &out_path, &s.seed_path, Some(s.seed_hash))
             .await
             .unwrap();
 
@@ -84,6 +85,38 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_seed_without_known_hash() {
+        let s = setup().await;
+        let session = FileDownloadSession::new(s.env.config.clone(), None).await.unwrap();
+        let out_path = s.env.base_dir.join("out");
+
+        let (_id, n, from_seed) = session
+            .download_file_with_seed(&s.new_info, &out_path, &s.seed_path, None)
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(&out_path).unwrap(), s.new);
+        assert!(from_seed > n * 9 / 10);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_unknown_seed_is_ignored() {
+        let s = setup().await;
+        // Content CAS has never seen: no reconstruction, so the seed is skipped.
+        fs::write(&s.seed_path, random_bytes(2, 1024 * 1024)).unwrap();
+        let session = FileDownloadSession::new(s.env.config.clone(), None).await.unwrap();
+        let out_path = s.env.base_dir.join("out");
+
+        let (_id, _n, from_seed) = session
+            .download_file_with_seed(&s.new_info, &out_path, &s.seed_path, None)
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read(&out_path).unwrap(), s.new);
+        assert_eq!(from_seed, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_seed_with_wrong_hash_is_ignored() {
         let s = setup().await;
         fs::write(&s.seed_path, random_bytes(1, 1024 * 1024)).unwrap();
@@ -91,7 +124,7 @@ mod tests {
         let out_path = s.env.base_dir.join("out");
 
         let (_id, _n, from_seed) = session
-            .download_file_with_seed(&s.new_info, &out_path, &s.seed_path, s.seed_hash)
+            .download_file_with_seed(&s.new_info, &out_path, &s.seed_path, Some(s.seed_hash))
             .await
             .unwrap();
 
@@ -106,24 +139,33 @@ mod tests {
         let client = xet_data::processing::create_remote_client(&s.env.config, "seed-test", false)
             .await
             .unwrap();
-        let seed = xet_data::file_reconstruction::SeedFile::open(&ctx, client.clone(), &s.seed_path, s.seed_hash)
+        let seed = xet_data::file_reconstruction::SeedFile::open(&ctx, client.clone(), &s.seed_path, Some(s.seed_hash))
             .await
             .unwrap()
             .expect("seed matches");
+        let reconstruction = client
+            .get_reconstruction(&s.new_info.merkle_hash().unwrap(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        let segments = seed.plan(&reconstruction.terms);
+        let Some(SegmentSource::Seed {
+            xorb_hash,
+            chunk_start,
+            chunk_end,
+        }) = segments
+            .iter()
+            .map(|s| s.source.clone())
+            .find(|s| matches!(s, SegmentSource::Seed { .. }))
+        else {
+            panic!("no seed segment");
+        };
+        assert!(seed.read(xorb_hash, chunk_start, chunk_end).await.unwrap().is_some());
 
         // Change every byte in place after indexing: every seed read must fail its hash check.
         let mut corrupted = fs::read(&s.seed_path).unwrap();
         corrupted.iter_mut().for_each(|b| *b ^= 0xFF);
         fs::write(&s.seed_path, &corrupted).unwrap();
-
-        let out_path = s.env.base_dir.join("out");
-        xet_data::file_reconstruction::FileReconstructor::new(&ctx, &client, s.new_info.merkle_hash().unwrap())
-            .with_seed(seed.clone())
-            .reconstruct_to_file(&out_path, None, Some(0), None)
-            .await
-            .unwrap();
-
-        assert_eq!(fs::read(&out_path).unwrap(), s.new);
-        assert_eq!(seed.bytes_served(), 0);
+        assert!(seed.read(xorb_hash, chunk_start, chunk_end).await.unwrap().is_none());
     }
 }

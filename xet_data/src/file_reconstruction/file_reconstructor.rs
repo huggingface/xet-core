@@ -25,8 +25,6 @@ use super::data_writer::{DataWriter, DownloadStream, SequentialWriter, Unordered
 use super::error::{FileReconstructionError, Result};
 use super::reconstruction_terms::ReconstructionTermManager;
 use super::run_state::{RunError, RunState};
-#[cfg(not(target_family = "wasm"))]
-use super::seed_file::SeedFile;
 use crate::progress_tracking::ItemProgressUpdater;
 
 /// Reconstructs a file from its content-addressed chunks by downloading xorb blocks
@@ -43,10 +41,6 @@ pub struct FileReconstructor {
 
     /// Optional on-disk chunk cache for cross-file deduplication.
     chunk_cache: Option<Arc<dyn ChunkCache>>,
-
-    /// Optional older revision of this file on disk; terms it holds are read from it.
-    #[cfg(not(target_family = "wasm"))]
-    seed: Option<Arc<SeedFile>>,
 
     /// Custom buffer semaphore for testing or specialized use cases.
     custom_buffer_semaphore: Option<Arc<AdjustableSemaphore>>,
@@ -68,8 +62,6 @@ impl FileReconstructor {
             progress_updater: default_progress_updater(),
             config: Arc::new(ctx.config.reconstruction.clone()),
             chunk_cache: None,
-            #[cfg(not(target_family = "wasm"))]
-            seed: None,
             custom_buffer_semaphore: None,
             cancellation_token: CancellationToken::new(),
         }
@@ -101,15 +93,6 @@ impl FileReconstructor {
     pub fn with_chunk_cache(self, cache: Arc<dyn ChunkCache>) -> Self {
         Self {
             chunk_cache: Some(cache),
-            ..self
-        }
-    }
-
-    /// Reads the terms held by `seed` (an older revision of this file) from disk.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn with_seed(self, seed: Arc<SeedFile>) -> Self {
-        Self {
-            seed: Some(seed),
             ..self
         }
     }
@@ -319,8 +302,6 @@ impl FileReconstructor {
             byte_range,
             config,
             chunk_cache,
-            #[cfg(not(target_family = "wasm"))]
-            seed,
             custom_buffer_semaphore,
             ..
         } = self;
@@ -341,8 +322,6 @@ impl FileReconstructor {
             file_hash,
             requested_range,
             run_state.progress_updater().cloned(),
-            #[cfg(not(target_family = "wasm"))]
-            seed,
         )
         .await?;
 

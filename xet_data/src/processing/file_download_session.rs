@@ -20,6 +20,8 @@ use xet_client::chunk_cache::ChunkCache;
 #[cfg(not(target_family = "wasm"))]
 use xet_core_structures::merklehash::{MerkleHash, MerkleHashSubtree, compute_data_hash};
 use xet_runtime::core::XetContext;
+#[cfg(not(target_family = "wasm"))]
+use xet_runtime::core::par_utils::run_constrained;
 use xet_runtime::utils::UniqueId;
 
 use super::XetFileInfo;
@@ -28,7 +30,9 @@ use super::remote_client_interface::create_remote_client;
 use crate::error::{DataError, Result};
 use crate::file_reconstruction::{DownloadStream, FileReconstructor, UnorderedDownloadStream};
 #[cfg(not(target_family = "wasm"))]
-use crate::file_reconstruction::{ResumeMetadataError, ResumeMetadataReader, ResumeMetadataWriter, SeedFile};
+use crate::file_reconstruction::{
+    ResumeMetadataError, ResumeMetadataReader, ResumeMetadataWriter, SeedFile, SegmentSource,
+};
 use crate::progress_tracking::{GroupProgress, ItemProgressUpdater};
 
 /// Manages the downloading of files from CAS storage.
@@ -365,38 +369,100 @@ impl FileDownloadSession {
         Ok((id, handle))
     }
 
-    /// Downloads a complete file to `write_path`, reading the chunks it shares with `seed`
-    /// (an older revision of the file on disk, with xet hash `seed_hash`) from disk instead of
-    /// CAS. If the seed does not match `seed_hash`, the file is downloaded without it.
+    /// Downloads a complete file to `write_path`, reading the chunks it shares with an older
+    /// revision of the file on disk (`seed_path`) instead of CAS.
+    ///
+    /// The new file's reconstruction is split, chunk by chunk, into byte ranges held by the
+    /// seed and byte ranges that are not (see [`SeedFile::plan`]). Seed ranges are read from
+    /// disk and verified against their chunk hashes; the other ranges, and any seed range that
+    /// fails verification, are downloaded. When `seed_hash` is given and the seed does not
+    /// match it, or when CAS does not know the seed, the whole file is downloaded.
+    ///
+    /// Returns the id, the bytes written, and the bytes read from the seed.
     #[instrument(skip_all, name = "FileDownloadSession::download_file_with_seed", fields(hash = file_info.hash()))]
     pub async fn download_file_with_seed(
-        &self,
+        self: &Arc<Self>,
         file_info: &XetFileInfo,
         write_path: &Path,
         seed_path: &Path,
-        seed_hash: MerkleHash,
+        seed_hash: Option<MerkleHash>,
     ) -> Result<(UniqueId, u64, u64)> {
         self.check_not_finalized()?;
-        let id = UniqueId::new();
-        let seed = SeedFile::open(&self.ctx, self.client.clone(), seed_path, seed_hash).await?;
+        let Some(seed) = SeedFile::open(&self.ctx, self.client.clone(), seed_path, seed_hash).await? else {
+            let (id, n_bytes) = self.download_file(file_info, write_path, false).await?;
+            return Ok((id, n_bytes, 0));
+        };
 
-        let name = Arc::from(write_path.to_string_lossy().as_ref());
-        let progress_updater = self.progress.new_item(id, name);
-        let mut reconstructor = self.setup_reconstructor(file_info, None, Some(progress_updater))?;
-        if let Some(seed) = &seed {
-            reconstructor = reconstructor.with_seed(seed.clone());
-        }
-        let n_bytes = reconstructor.reconstruct_to_file(write_path, None, Some(0), None).await?;
-
+        let file_hash = file_info.merkle_hash()?;
+        let reconstruction = self
+            .client
+            .get_reconstruction(&file_hash, None)
+            .await?
+            .ok_or_else(|| DataError::InternalError(format!("no reconstruction for file {file_hash}")))?;
+        let file_size: u64 = reconstruction.terms.iter().map(|t| t.unpacked_length as u64).sum();
         if let Some(expected_size) = file_info.file_size()
-            && n_bytes != expected_size
+            && file_size != expected_size
         {
             return Err(DataError::SizeMismatch {
                 expected: expected_size,
-                actual: n_bytes,
+                actual: file_size,
             });
         }
-        Ok((id, n_bytes, seed.map_or(0, |s| s.bytes_served())))
+        let segments = seed.plan(&reconstruction.terms);
+
+        if let Some(parent) = write_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let out = Arc::new(File::create(write_path)?);
+        out.set_len(file_size)?;
+
+        // One progress item for the bytes read from the seed, and one per downloaded range, so
+        // that the group totals add up to the file size and to the bytes actually transferred.
+        let id = UniqueId::new();
+        let name: Arc<str> = Arc::from(write_path.to_string_lossy().as_ref());
+        let progress_updater = self.progress.new_item(id, name.clone());
+
+        let mut downloads = Vec::new();
+        let mut seed_bytes = 0;
+        for segment in segments {
+            if let SegmentSource::Seed {
+                xorb_hash,
+                chunk_start,
+                chunk_end,
+            } = segment.source
+                && let Some(data) = seed.read(xorb_hash, chunk_start, chunk_end).await?
+            {
+                let out = out.clone();
+                let start = segment.file_range.start;
+                self.ctx
+                    .runtime
+                    .spawn_blocking(move || write_all_at(&out, &data, start))
+                    .await??;
+                let len = segment.file_range.end - segment.file_range.start;
+                seed_bytes += len;
+                progress_updater.update_item_size(seed_bytes, false);
+                progress_updater.report_bytes_completed(len);
+                continue;
+            }
+            downloads.push(segment.file_range);
+        }
+
+        progress_updater.update_item_size(seed_bytes, true);
+
+        // The ranges left to download are small and scattered, so fetch them concurrently.
+        let range_downloads = merge_adjacent(downloads).into_iter().map(|range| {
+            let session = self.clone();
+            let file_info = file_info.clone();
+            let writer = OffsetWriter::new(out.clone(), range.start);
+            let range_progress = self.progress.new_item(UniqueId::new(), name.clone());
+            async move {
+                let reconstructor = session.setup_reconstructor(&file_info, Some(range), Some(range_progress))?;
+                Ok::<_, DataError>(reconstructor.reconstruct_to_writer(writer).await?)
+            }
+        });
+        run_constrained(range_downloads, SEED_RANGE_DOWNLOAD_CONCURRENCY).await?;
+
+        Ok((id, file_size, seed.bytes_served()))
     }
 
     /// Downloads a complete file to the given path.
@@ -590,6 +656,64 @@ impl FileDownloadSession {
         }
 
         Ok((total_bytes, n_bytes))
+    }
+}
+
+/// Number of byte ranges fetched at once when downloading the parts of a file missing from its seed.
+#[cfg(not(target_family = "wasm"))]
+const SEED_RANGE_DOWNLOAD_CONCURRENCY: usize = 16;
+
+/// Merges touching byte ranges, in order.
+#[cfg(not(target_family = "wasm"))]
+fn merge_adjacent(ranges: Vec<FileRange>) -> Vec<FileRange> {
+    let mut merged: Vec<FileRange> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if last.end == range.start => last.end = range.end,
+            _ => merged.push(range),
+        }
+    }
+    merged
+}
+
+#[cfg(unix)]
+fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, data, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    let mut done = 0;
+    while done < data.len() {
+        done += std::os::windows::fs::FileExt::seek_write(file, &data[done..], offset + done as u64)?;
+    }
+    Ok(())
+}
+
+/// A `Write` that writes at increasing positions of a shared file, from a start offset.
+#[cfg(not(target_family = "wasm"))]
+struct OffsetWriter {
+    file: Arc<File>,
+    position: u64,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl OffsetWriter {
+    fn new(file: Arc<File>, position: u64) -> Self {
+        Self { file, position }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Write for OffsetWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        write_all_at(&self.file, buf, self.position)?;
+        self.position += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

@@ -16,8 +16,6 @@ use xet_runtime::utils::UniqueId;
 use super::super::FileReconstructionError;
 use super::super::data_writer::DataFuture;
 use super::super::error::Result;
-#[cfg(not(target_family = "wasm"))]
-use super::super::seed_file::SeedFile;
 use super::retrieval_urls::TermBlockRetrievalURLs;
 use super::xorb_block::{ChunkPosition, XorbBlock, XorbBlockData, XorbReference};
 use crate::progress_tracking::ItemProgressUpdater;
@@ -42,14 +40,6 @@ pub struct FileTerm {
 
     // The retrieval URL information for this file term.
     pub url_info: Arc<TermBlockRetrievalURLs>,
-
-    // A local older revision of the file holding every chunk of this term, if any.
-    #[cfg(not(target_family = "wasm"))]
-    pub seed: Option<Arc<SeedFile>>,
-
-    // Whether the xorb block's transfer bytes are part of the expected transfer total. False
-    // when every term of the block is served from a seed file.
-    pub xorb_block_counted: bool,
 }
 
 impl FileTerm {
@@ -72,27 +62,6 @@ impl FileTerm {
             .map(|(_, chunk)| chunk.size as u32)
             .collect();
         (xorb_block_data.data.slice(start_byte_offset..end_byte_offset), chunk_lengths)
-    }
-
-    /// Reads this term from its seed file, if it has one and the seed still matches.
-    #[cfg(not(target_family = "wasm"))]
-    async fn read_from_seed(&self) -> Result<Option<(Bytes, Vec<u32>)>> {
-        let Some(seed) = &self.seed else {
-            return Ok(None);
-        };
-        let range = self.xorb_chunk_range;
-        let Some((data, mut chunk_lengths)) = seed.read(self.xorb_block.xorb_hash, range.start, range.end).await?
-        else {
-            return Ok(None);
-        };
-        // Same trimming as extract_bytes: drop the bytes before the term start, the shared
-        // first chunk, and anything past the term end.
-        let start = self.offset_into_first_range as usize;
-        let end = start + (self.byte_range.end - self.byte_range.start) as usize;
-        if self.offset_into_first_range > 0 {
-            chunk_lengths.remove(0);
-        }
-        Ok(Some((data.slice(start..end), chunk_lengths)))
     }
 
     /// Get a future that will retrieve and extract the data bytes for this file term.
@@ -119,12 +88,6 @@ impl FileTerm {
         let xorb_block = self.xorb_block.clone();
 
         let task = tokio::task::spawn(async move {
-            #[cfg(not(target_family = "wasm"))]
-            if let Some(data) = file_term.read_from_seed().await? {
-                return Ok(data);
-            }
-            // A block left out of the transfer total must not report transfer progress.
-            let progress_updater = progress_updater.filter(|_| file_term.xorb_block_counted);
             let xorb_block_data = xorb_block
                 .retrieve_data(ctx, client, url_info, progress_updater, chunk_cache)
                 .await?;
@@ -152,9 +115,6 @@ struct FileTermEntry {
     xorb_block_index: usize,
     /// Flattened index into the xorb block's `chunks` for this term's start chunk.
     xorb_block_start_index: usize,
-    /// The seed file holding every chunk of this term, if any.
-    #[cfg(not(target_family = "wasm"))]
-    seed: Option<Arc<SeedFile>>,
 }
 
 /// Retrieve file terms from the client for a given file hash and byte range.
@@ -167,7 +127,6 @@ pub async fn retrieve_file_term_block(
     client: Arc<dyn Client>,
     file_hash: MerkleHash,
     query_file_byte_range: FileRange,
-    #[cfg(not(target_family = "wasm"))] seed: Option<&Arc<SeedFile>>,
 ) -> Result<Option<(FileRange, u64, Vec<FileTerm>)>> {
     // get_reconstruction always returns V2 format (the client converts V1 internally).
     let Some(raw_reconstruction) = client.get_reconstruction(&file_hash, Some(query_file_byte_range)).await? else {
@@ -194,9 +153,6 @@ pub async fn retrieve_file_term_block(
     // Multiple terms may reference the same xorb block; this ensures we create
     // each block only once and share it across terms.
     let mut xorb_index_lookup = HashMap::<(MerkleHash, u32), usize>::new();
-
-    // Whether each xorb block is needed by at least one term not served from a seed file.
-    let mut needs_network = Vec::<bool>::new();
 
     // Track the current byte offset in the output file as we process terms sequentially.
     let mut cur_file_byte_offset = query_file_byte_range.start;
@@ -292,8 +248,6 @@ pub async fn retrieve_file_term_block(
             )));
         };
 
-        needs_network.resize(xorb_blocks.len(), false);
-
         // Only the first term can have a non-zero offset into its first chunk,
         // which happens when the query byte range starts mid-chunk.
         let offset_into_first_range = if local_term_index == 0 {
@@ -339,26 +293,12 @@ pub async fn retrieve_file_term_block(
             idx
         };
 
-        #[cfg(not(target_family = "wasm"))]
-        let term_seed = seed
-            .filter(|s| s.contains(&xorb_hash, term.range.start, term.range.end))
-            .cloned();
-        #[cfg(not(target_family = "wasm"))]
-        let served_from_seed = term_seed.is_some();
-        #[cfg(target_family = "wasm")]
-        let served_from_seed = false;
-        if !served_from_seed {
-            needs_network[xorb_block_index] = true;
-        }
-
         file_term_data.push(FileTermEntry {
             byte_range: FileRange::new(cur_file_byte_offset, cur_file_byte_offset + term_byte_size),
             xorb_chunk_range: term.range,
             offset_into_first_range,
             xorb_block_index,
             xorb_block_start_index,
-            #[cfg(not(target_family = "wasm"))]
-            seed: term_seed,
         });
 
         cur_file_byte_offset += term_byte_size;
@@ -392,12 +332,9 @@ pub async fn retrieve_file_term_block(
     );
 
     // Total compressed bytes that will be transferred across all xorb block downloads.
-    // Blocks whose terms all come from a seed file are never downloaded.
     let total_transfer_bytes: u64 = xorb_block_retrieval_urls
         .iter()
-        .zip(&needs_network)
-        .filter(|(_, needed)| **needed)
-        .flat_map(|((_, ranges), _)| ranges)
+        .flat_map(|(_, ranges)| ranges)
         .map(|r| r.length())
         .sum();
 
@@ -419,9 +356,6 @@ pub async fn retrieve_file_term_block(
             offset_into_first_range: entry.offset_into_first_range,
             xorb_block: xorb_blocks_arc[entry.xorb_block_index].clone(),
             url_info: url_info.clone(),
-            #[cfg(not(target_family = "wasm"))]
-            seed: entry.seed,
-            xorb_block_counted: needs_network[entry.xorb_block_index],
         })
         .collect();
 
@@ -493,7 +427,7 @@ mod tests {
         let dyn_client: Arc<dyn Client> = client.clone();
 
         let (returned_range, _, file_terms) =
-            retrieve_file_term_block(ctx, dyn_client.clone(), file_contents.file_hash, requested_range, None)
+            retrieve_file_term_block(ctx, dyn_client.clone(), file_contents.file_hash, requested_range)
                 .await
                 .expect("retrieve_file_term_block should succeed")
                 .expect("file_terms should not be None for valid range");
@@ -613,11 +547,10 @@ mod tests {
         let (runtime, client, file_contents) = setup_test_file(&[(1, (0, 2)), (1, (2, 4)), (1, (4, 6))]).await;
         let file_range = FileRange::new(0, file_contents.data.len() as u64);
         let dyn_client: Arc<dyn Client> = client.clone();
-        let (_, _, file_terms) =
-            retrieve_file_term_block(&runtime, dyn_client, file_contents.file_hash, file_range, None)
-                .await
-                .unwrap()
-                .unwrap();
+        let (_, _, file_terms) = retrieve_file_term_block(&runtime, dyn_client, file_contents.file_hash, file_range)
+            .await
+            .unwrap()
+            .unwrap();
         verify_xorb_block_references(&file_terms);
         assert_eq!(file_terms.len(), 3);
         let block = &file_terms[0].xorb_block;
@@ -629,7 +562,7 @@ mod tests {
         let file_range2 = FileRange::new(0, file_contents2.data.len() as u64);
         let dyn_client2: Arc<dyn Client> = client2.clone();
         let (_, _, file_terms2) =
-            retrieve_file_term_block(&runtime2, dyn_client2, file_contents2.file_hash, file_range2, None)
+            retrieve_file_term_block(&runtime2, dyn_client2, file_contents2.file_hash, file_range2)
                 .await
                 .unwrap()
                 .unwrap();
@@ -693,7 +626,7 @@ mod tests {
         let beyond_range = FileRange::new(file_len + 1000, file_len + 2000);
 
         let dyn_client: Arc<dyn Client> = client.clone();
-        let result = retrieve_file_term_block(&runtime, dyn_client, file_contents.file_hash, beyond_range, None).await;
+        let result = retrieve_file_term_block(&runtime, dyn_client, file_contents.file_hash, beyond_range).await;
 
         match result {
             Ok(None) => {},
@@ -747,11 +680,10 @@ mod tests {
         let file_range = FileRange::new(0, file_contents.data.len() as u64);
         let dyn_client: Arc<dyn Client> = client.clone();
 
-        let (_, _, file_terms) =
-            retrieve_file_term_block(&runtime, dyn_client, file_contents.file_hash, file_range, None)
-                .await
-                .unwrap()
-                .unwrap();
+        let (_, _, file_terms) = retrieve_file_term_block(&runtime, dyn_client, file_contents.file_hash, file_range)
+            .await
+            .unwrap()
+            .unwrap();
 
         // Get the first file term's xorb block to test URL retrieval
         let file_term = &file_terms[0];

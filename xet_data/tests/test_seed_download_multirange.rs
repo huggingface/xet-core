@@ -53,7 +53,12 @@ mod tests {
         let out_path = env.base_dir.join("out");
         let session = FileDownloadSession::new(env.config.clone(), None).await.unwrap();
         let (_id, n, from_seed) = session
-            .download_file_with_seed(&new_info, &out_path, &seed_path, MerkleHash::from_hex(old_info.hash()).unwrap())
+            .download_file_with_seed(
+                &new_info,
+                &out_path,
+                &seed_path,
+                Some(MerkleHash::from_hex(old_info.hash()).unwrap()),
+            )
             .await
             .unwrap();
 
