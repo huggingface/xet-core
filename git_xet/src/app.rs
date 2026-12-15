@@ -284,14 +284,9 @@ fn track_command(args: TrackArg) -> Result<()> {
     match repo_kind()? {
         RepoKind::Lfs => lfs::track(&args.args_to_git_lfs_track),
         RepoKind::Xet => {
-            let ignored = if args.args_to_git_lfs_track.is_empty() {
-                ""
-            } else {
-                " The given patterns were ignored."
-            };
             println!(
                 "This repository stores large files with Xet, which needs no patterns: {GIT_XET_PROGRAM} stores files \
-                 larger than {} MiB, and binary files larger than {} kB, with Xet automatically.{ignored}",
+                 larger than {} MiB, and binary files larger than {} kB, with Xet automatically.",
                 TEXT_LIMIT >> 20,
                 BINARY_LIMIT / 1000
             );

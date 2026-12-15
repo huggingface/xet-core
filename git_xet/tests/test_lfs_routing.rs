@@ -35,7 +35,6 @@ fn track_explains_that_xet_repositories_need_no_patterns() -> Result<()> {
     assert!(output.status.success());
     let stdout = String::from_utf8(output.stdout)?;
     assert!(stdout.contains("needs no patterns"), "{stdout}");
-    assert!(stdout.contains("The given patterns were ignored."), "{stdout}");
     assert_eq!(fs::read_to_string(repo.path().join(".gitattributes"))?, content);
     Ok(())
 }
