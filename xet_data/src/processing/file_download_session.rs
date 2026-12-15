@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(not(target_family = "wasm"))]
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tracing::instrument;
 use xet_client::cas_client::Client;
 use xet_client::cas_types::FileRange;
@@ -20,8 +20,6 @@ use xet_client::chunk_cache::ChunkCache;
 #[cfg(not(target_family = "wasm"))]
 use xet_core_structures::merklehash::{MerkleHash, MerkleHashSubtree, compute_data_hash};
 use xet_runtime::core::XetContext;
-#[cfg(not(target_family = "wasm"))]
-use xet_runtime::core::par_utils::run_constrained;
 use xet_runtime::utils::UniqueId;
 
 use super::XetFileInfo;
@@ -434,12 +432,11 @@ impl FileDownloadSession {
             )));
         }
 
-        let file_hash = file_info.merkle_hash()?;
-        let (seed, reconstruction) = tokio::join!(
-            SeedFile::open(&self.ctx, self.client.as_ref(), seed_path),
-            self.client.get_reconstruction(&file_hash, None)
-        );
-        let seed = match seed {
+        // Blocking seed work checks this flag, so it stops when the download is cancelled or fails.
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel_on_drop = CancelOnDrop(cancelled.clone());
+
+        let seed = match SeedFile::open(&self.ctx, self.client.as_ref(), seed_path, cancelled.clone()).await {
             Ok(Some(seed)) => Arc::new(seed),
             Ok(None) => return self.download_file_without_seed(id, file_info, write_path).await,
             Err(err @ FileReconstructionError::RuntimeError(_)) => return Err(err.into()),
@@ -448,7 +445,11 @@ impl FileDownloadSession {
                 return self.download_file_without_seed(id, file_info, write_path).await;
             },
         };
-        let reconstruction = reconstruction?
+        let file_hash = file_info.merkle_hash()?;
+        let reconstruction = self
+            .client
+            .get_reconstruction(&file_hash, None)
+            .await?
             .ok_or_else(|| DataError::InternalError(format!("no reconstruction for file {file_hash}")))?;
         let file_size: u64 = reconstruction.terms.iter().map(|t| t.unpacked_length as u64).sum();
         if let Some(expected_size) = file_info.file_size()
@@ -461,16 +462,20 @@ impl FileDownloadSession {
         }
         let segments = seed.plan(&reconstruction.terms);
 
-        if let Some(parent) = write_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let out = File::create(write_path)?;
-        out.set_len(file_size)?;
+        // Write to a temporary file next to the destination and rename it at the end, so that every
+        // write goes to one open file, and a failed or cancelled download leaves the destination as is.
+        let dir = write_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let out = Arc::new(tempfile::NamedTempFile::new_in(dir)?);
+        out.as_file().set_len(file_size)?;
 
-        // One progress item for the bytes read from the seed, and one per downloaded range, so
-        // that the group totals add up to the file size and to the bytes actually transferred.
-        let name: Arc<str> = Arc::from(write_path.to_string_lossy().as_ref());
-        let seed_progress = self.progress.new_item(id, name.clone());
+        // One progress item for the whole file. Seed bytes count toward it directly; each
+        // downloaded range reports through a part of it, which also counts its transfer bytes.
+        let progress = self.progress.new_item(id, Arc::from(write_path.to_string_lossy().as_ref()));
+        progress.update_item_size(file_size, true);
 
         let downloads: Vec<FileRange> = segments
             .iter()
@@ -478,17 +483,20 @@ impl FileDownloadSession {
             .map(|s| s.file_range)
             .collect();
         let seed_writes = {
-            let seed = seed.clone();
+            let (seed, out, progress) = (seed.clone(), out.clone(), progress.clone());
             self.ctx
                 .runtime
-                .spawn_blocking(move || seed.write_segments(&segments, &out, &seed_progress))
+                .spawn_blocking(move || seed.write_segments(&segments, out.as_file(), &progress))
         };
         let (seed_writes, downloaded) =
-            tokio::join!(seed_writes, self.download_ranges(file_info, write_path, &name, downloads));
+            tokio::join!(seed_writes, self.download_ranges(file_info, &out, &progress, downloads));
         let (seed_bytes, changed) = seed_writes??;
         downloaded?;
-        self.download_ranges(file_info, write_path, &name, changed).await?;
+        self.download_ranges(file_info, &out, &progress, changed).await?;
 
+        let out = Arc::into_inner(out)
+            .ok_or_else(|| DataError::InternalError("seeded download output still in use".to_string()))?;
+        out.persist(write_path).map_err(|err| DataError::IOError(err.error))?;
         Ok((file_size, seed_bytes))
     }
 
@@ -502,36 +510,42 @@ impl FileDownloadSession {
         Ok((n_bytes, 0))
     }
 
-    /// Downloads byte ranges of a file into `write_path`, which already has the file's length,
-    /// a few at a time. Touching ranges are fetched together.
+    /// Downloads byte ranges of a file into `out`, which already has the file's length, at most
+    /// [`SEED_RANGE_DOWNLOAD_CONCURRENCY`] at a time. Touching ranges are fetched together.
     async fn download_ranges(
         self: &Arc<Self>,
         file_info: &XetFileInfo,
-        write_path: &Path,
-        name: &Arc<str>,
+        out: &Arc<tempfile::NamedTempFile>,
+        progress: &Arc<ItemProgressUpdater>,
         ranges: Vec<FileRange>,
     ) -> Result<()> {
-        let downloads = merge_adjacent(ranges).into_iter().map(|range| {
-            let session = self.clone();
-            let file_info = file_info.clone();
-            let write_path = write_path.to_path_buf();
-            let progress = self.progress.new_item(UniqueId::new(), name.clone());
-            async move {
-                let reconstructor = session.setup_reconstructor(&file_info, Some(range), Some(progress))?;
-                let n_bytes = reconstructor.reconstruct_to_file(&write_path, None, None, None).await?;
-                if n_bytes != range.end - range.start {
-                    return Err(DataError::InternalError(format!(
-                        "range {}..{} of {} downloaded {n_bytes} bytes",
-                        range.start,
-                        range.end,
-                        file_info.hash()
-                    )));
-                }
-                Ok(())
+        let mut pending = merge_adjacent(ranges).into_iter();
+        let mut running = JoinSet::new();
+        loop {
+            while running.len() < SEED_RANGE_DOWNLOAD_CONCURRENCY
+                && let Some(range) = pending.next()
+            {
+                let reconstructor = self.setup_reconstructor(file_info, Some(range), Some(progress.new_part()))?;
+                let writer = OffsetWriter {
+                    out: out.clone(),
+                    position: range.start,
+                };
+                running.spawn(async move {
+                    let n_bytes = reconstructor.reconstruct_to_writer(writer).await?;
+                    if n_bytes != range.end - range.start {
+                        return Err(DataError::InternalError(format!(
+                            "range {}..{} downloaded {n_bytes} bytes",
+                            range.start, range.end
+                        )));
+                    }
+                    Ok(())
+                });
             }
-        });
-        run_constrained(downloads, SEED_RANGE_DOWNLOAD_CONCURRENCY).await?;
-        Ok(())
+            let Some(done) = running.join_next().await else {
+                return Ok(());
+            };
+            done??;
+        }
     }
 
     /// Downloads a complete file to the given path.
@@ -745,21 +759,40 @@ fn merge_adjacent(ranges: Vec<FileRange>) -> Vec<FileRange> {
     merged
 }
 
-/// Whether `a` and `b` name the same existing file, including through links.
+/// Whether `a` and `b` name the same existing file, including through symbolic or hard links.
 #[cfg(not(target_family = "wasm"))]
 fn is_same_file(a: &Path, b: &Path) -> bool {
-    let (Ok(a_meta), Ok(b_meta)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        a_meta.dev() == b_meta.dev() && a_meta.ino() == b_meta.ino()
+    same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+/// Sets a flag when dropped, so that blocking work started for a download stops with it.
+#[cfg(not(target_family = "wasm"))]
+struct CancelOnDrop(Arc<AtomicBool>);
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (a_meta, b_meta);
-        matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// A `Write` at increasing positions of a shared file, from a start offset.
+#[cfg(not(target_family = "wasm"))]
+struct OffsetWriter {
+    out: Arc<tempfile::NamedTempFile>,
+    position: u64,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl Write for OffsetWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        crate::file_reconstruction::write_all_at(self.out.as_file(), buf, self.position)?;
+        self.position += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

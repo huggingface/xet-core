@@ -7,9 +7,9 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use bytes::Bytes;
 use tracing::{info, warn};
@@ -75,6 +75,7 @@ pub(crate) struct SeedFile {
     path: PathBuf,
     file: File,
     chunks: HashMap<(MerkleHash, u32), SeedChunk>,
+    cancelled: Arc<AtomicBool>,
 }
 
 impl SeedFile {
@@ -82,15 +83,16 @@ impl SeedFile {
     /// hash. Any file whose content CAS knows (for example a previous revision of the same file)
     /// is a valid seed. Returns `Ok(None)` when CAS does not know the file, so the caller
     /// downloads without a seed.
-    pub(crate) async fn open(ctx: &XetContext, client: &dyn Client, path: &Path) -> Result<Option<Self>> {
-        let local_chunks = {
-            let ctx = ctx.clone();
-            let path = path.to_path_buf();
-            ctx.runtime
-                .clone()
-                .spawn_blocking(move || chunk_file_parallel(&ctx, &path))
-                .await??
-        };
+    ///
+    /// Chunking stops with an error once `cancelled` is set; the same flag stops
+    /// [`Self::write_segments`].
+    pub(crate) async fn open(
+        ctx: &XetContext,
+        client: &dyn Client,
+        path: &Path,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<Option<Self>> {
+        let local_chunks = chunk_file_parallel(ctx, path, &cancelled).await?;
         let hashes: Vec<(MerkleHash, u64)> = local_chunks.iter().map(|(hash, len)| (*hash, *len as u64)).collect();
         let local_hash = file_hash(&hashes);
 
@@ -130,6 +132,7 @@ impl SeedFile {
             path: path.to_path_buf(),
             file: File::open(path)?,
             chunks,
+            cancelled,
         }))
     }
 
@@ -173,8 +176,9 @@ impl SeedFile {
     }
 
     /// Writes the seed segments of `segments` to `out` at their file offsets, and reports them
-    /// to `progress`. Download segments are skipped. Returns the bytes written and the ranges of
-    /// the seed segments whose chunks changed on disk since indexing, which must be downloaded.
+    /// as completed to `progress`, whose size must already include them. Download segments are skipped. Returns the
+    /// bytes written and the ranges of the seed segments whose chunks changed on disk since indexing, which must be
+    /// downloaded.
     pub(crate) fn write_segments(
         &self,
         segments: &[Segment],
@@ -184,6 +188,7 @@ impl SeedFile {
         let mut seed_bytes = 0;
         let mut downloads = Vec::new();
         for segment in segments {
+            check_cancelled(&self.cancelled)?;
             let range = segment.file_range;
             let SegmentSource::Seed {
                 xorb_hash,
@@ -199,15 +204,13 @@ impl SeedFile {
             };
             write_all_at(out, &data, range.start)?;
             seed_bytes += range.end - range.start;
-            progress.update_item_size(seed_bytes, false);
             progress.report_bytes_completed(range.end - range.start);
         }
-        progress.update_item_size(seed_bytes, true);
         Ok((seed_bytes, downloads))
     }
 
     /// Reads chunks `[chunk_start, chunk_end)` of `xorb_hash` from the seed and checks each
-    /// chunk hash. Returns `None` if a chunk is not indexed, or if the file changed on disk.
+    /// chunk hash. Returns `None` if a chunk is not indexed, cannot be read, or changed on disk.
     fn read_verified(&self, xorb_hash: MerkleHash, chunk_start: u32, chunk_end: u32) -> Result<Option<Bytes>> {
         let mut wanted = Vec::with_capacity((chunk_end - chunk_start) as usize);
         for idx in chunk_start..chunk_end {
@@ -221,82 +224,77 @@ impl SeedFile {
         let mut pos = 0;
         for chunk in &wanted {
             let buf = &mut data[pos..pos + chunk.len as usize];
-            match read_exact_at(&self.file, buf, chunk.file_offset) {
-                Ok(()) => {},
-                Err(err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(self.changed_on_disk()),
-                Err(err) => return Err(err.into()),
+            if let Err(err) = read_exact_at(&self.file, buf, chunk.file_offset) {
+                warn!(seed = %self.path.display(), error = %err, "Cannot read seed file; falling back to CAS");
+                return Ok(None);
             }
             if compute_data_hash(buf) != chunk.hash {
-                return Ok(self.changed_on_disk());
+                warn!(seed = %self.path.display(), "Seed file changed on disk; falling back to CAS");
+                return Ok(None);
             }
             pos += chunk.len as usize;
         }
         Ok(Some(Bytes::from(data)))
     }
-
-    fn changed_on_disk<T>(&self) -> Option<T> {
-        warn!(seed = %self.path.display(), "Seed file changed on disk; falling back to CAS");
-        None
-    }
 }
 
 /// Chunks a file with parallel partitions and returns the (hash, length) of each chunk, in
 /// file order. Produces the same chunks as a sequential pass (see `find_partitions`).
-fn chunk_file_parallel(ctx: &XetContext, path: &Path) -> Result<Vec<(MerkleHash, u32)>> {
+///
+/// Each partition runs on the blocking pool under a permit of the file ingestion semaphore,
+/// which also bounds upload hashing, so concurrent seeds share one limit on threads and buffers.
+async fn chunk_file_parallel(
+    ctx: &XetContext,
+    path: &Path,
+    cancelled: &Arc<AtomicBool>,
+) -> Result<Vec<(MerkleHash, u32)>> {
     const MIN_PARTITION_SIZE: usize = 64 * 1024 * 1024;
     const PARTITION_SCAN_BYTES: usize = 1024 * 1024;
 
-    let file = File::open(path)?;
-    let file_size = file.metadata()?.len() as usize;
-    let mut bounds = find_partitions(
-        &mut &file,
-        file_size,
-        *crate::deduplication::constants::TARGET_CHUNK_SIZE,
-        MIN_PARTITION_SIZE,
-        PARTITION_SCAN_BYTES,
-    )?;
-    bounds.push(file_size);
-    let partitions: Vec<(u64, usize)> = bounds.windows(2).map(|b| (b[0] as u64, b[1] - b[0])).collect();
-
-    // A bounded set of workers takes partitions in turn, so a large seed does not start one
-    // thread and one buffer per partition.
-    let n_workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(partitions.len());
-    let block_size = *ctx.config.data.ingestion_block_size as usize;
-    let next = AtomicUsize::new(0);
-    let mut results: Vec<Option<Vec<(MerkleHash, u32)>>> = vec![None; partitions.len()];
-    std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..n_workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut buffer = vec![0u8; block_size];
-                    let mut done = Vec::new();
-                    loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(start, len)) = partitions.get(idx) else {
-                            return Ok(done);
-                        };
-                        done.push((idx, chunk_range(ctx, &file, &mut buffer, start, len)?));
-                    }
-                })
+    let file = Arc::new(File::open(path)?);
+    let partitions = {
+        let file = file.clone();
+        ctx.runtime
+            .spawn_blocking(move || {
+                let file_size = file.metadata()?.len() as usize;
+                let mut bounds = find_partitions(
+                    &mut &*file,
+                    file_size,
+                    *crate::deduplication::constants::TARGET_CHUNK_SIZE,
+                    MIN_PARTITION_SIZE,
+                    PARTITION_SCAN_BYTES,
+                )?;
+                bounds.push(file_size);
+                Ok::<_, std::io::Error>(bounds.windows(2).map(|b| (b[0] as u64, b[1] - b[0])).collect::<Vec<_>>())
             })
-            .collect();
-        for worker in workers {
-            let done: Result<Vec<_>> = worker
-                .join()
-                .map_err(|_| FileReconstructionError::InternalError("seed chunking thread panicked".to_string()))?;
-            for (idx, chunks) in done? {
-                results[idx] = Some(chunks);
-            }
-        }
-        Ok::<_, FileReconstructionError>(())
-    })?;
-    Ok(results.into_iter().flatten().flatten().collect())
+            .await??
+    };
+
+    let block_size = *ctx.config.data.ingestion_block_size as usize;
+    let semaphore = ctx.common.file_ingestion_semaphore.clone();
+    let mut parts = Vec::with_capacity(partitions.len());
+    for (start, len) in partitions {
+        let permit =
+            semaphore.clone().acquire_owned().await.map_err(|err| {
+                FileReconstructionError::InternalError(format!("file ingestion semaphore closed: {err}"))
+            })?;
+        let (task_ctx, file, cancelled) = (ctx.clone(), file.clone(), cancelled.clone());
+        parts.push(ctx.runtime.spawn_blocking(move || {
+            let _permit = permit;
+            let mut buffer = vec![0u8; block_size];
+            chunk_range(&task_ctx, &cancelled, &file, &mut buffer, start, len)
+        }));
+    }
+    let mut chunks = Vec::new();
+    for part in parts {
+        chunks.extend(part.await??);
+    }
+    Ok(chunks)
 }
 
 fn chunk_range(
     ctx: &XetContext,
+    cancelled: &AtomicBool,
     file: &File,
     buffer: &mut [u8],
     start: u64,
@@ -307,6 +305,7 @@ fn chunk_range(
     let mut done = 0;
     while done < len {
         ctx.check_sigint_shutdown()?;
+        check_cancelled(cancelled)?;
         let n = buffer.len().min(len - done);
         read_exact_at(file, &mut buffer[..n], start + done as u64)?;
         done += n;
@@ -318,6 +317,13 @@ fn chunk_range(
         chunks.push((chunk.hash, chunk.data.len() as u32));
     }
     Ok(chunks)
+}
+
+fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(FileReconstructionError::InternalError("seeded download cancelled".to_string()));
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -339,12 +345,12 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
 }
 
 #[cfg(unix)]
-fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
     std::os::unix::fs::FileExt::write_all_at(file, data, offset)
 }
 
 #[cfg(windows)]
-fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+pub(crate) fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
     let mut done = 0;
     while done < data.len() {
         done += std::os::windows::fs::FileExt::seek_write(file, &data[done..], offset + done as u64)?;
@@ -376,6 +382,7 @@ mod tests {
             path: PathBuf::new(),
             file: tempfile::tempfile().unwrap(),
             chunks: map,
+            cancelled: Arc::default(),
         }
     }
 
@@ -423,6 +430,7 @@ mod tests {
             path: file.path().to_path_buf(),
             file: File::open(file.path()).unwrap(),
             chunks: (0..3).map(|idx| ((xorb, idx as u32), chunk(idx))).collect(),
+            cancelled: Arc::default(),
         };
         assert_eq!(seed.read_verified(xorb, 0, 3).unwrap().unwrap(), data);
         assert!(seed.read_verified(xorb, 2, 4).unwrap().is_none(), "chunk 3 is not indexed");
@@ -447,5 +455,19 @@ mod tests {
         let (seed_bytes, failed) = seed.write_segments(&segments, &out, &progress).unwrap();
         assert_eq!(seed_bytes, 0);
         assert_eq!(failed, vec![FileRange::new(20, 30)]);
+    }
+
+    #[test]
+    fn test_write_segments_stops_once_cancelled() {
+        let xorb = MerkleHash::random_from_seed(5);
+        let seed = seed_with(&[(xorb, 0, 10)]);
+        seed.cancelled.store(true, Ordering::Relaxed);
+        let progress = ItemProgressUpdater::new_standalone("out");
+        let segments = [Segment::seed(0, 10, xorb, 0, 1)];
+
+        assert!(
+            seed.write_segments(&segments, &tempfile::tempfile().unwrap(), &progress)
+                .is_err()
+        );
     }
 }

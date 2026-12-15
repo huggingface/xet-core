@@ -113,6 +113,7 @@ impl GroupProgress {
         Arc::new(ItemProgressUpdater {
             item,
             group: self.clone(),
+            parent: None,
         })
     }
 
@@ -123,6 +124,7 @@ impl GroupProgress {
         Some(Arc::new(ItemProgressUpdater {
             item,
             group: self.clone(),
+            parent: None,
         }))
     }
 
@@ -563,6 +565,9 @@ impl UploadGroupProgress {
 pub struct ItemProgressUpdater {
     item: Arc<ItemProgress>,
     group: Arc<GroupProgress>,
+    /// Set for an updater of one part of an item (see [`Self::new_part`]): completions and
+    /// transfer bytes also count toward this item, whose total size already includes the part.
+    parent: Option<Arc<ItemProgress>>,
 }
 
 impl ItemProgressUpdater {
@@ -572,7 +577,25 @@ impl ItemProgressUpdater {
     pub fn new_standalone(name: &str) -> Arc<Self> {
         let group = Arc::new(GroupProgress::new());
         let item = Arc::new(ItemProgress::new(UniqueId::new(), Arc::from(name)));
-        Arc::new(Self { item, group })
+        Arc::new(Self {
+            item,
+            group,
+            parent: None,
+        })
+    }
+
+    /// Creates an updater for one part of this item, such as a byte range downloaded on its own.
+    ///
+    /// The part tracks its own size, so a reconstructor can finalize and check it, but it is not
+    /// registered as a separate item: its completions and transfer bytes count toward this item
+    /// and the group. This item's size must already include the part.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn new_part(&self) -> Arc<Self> {
+        Arc::new(Self {
+            item: Arc::new(ItemProgress::new(UniqueId::new(), self.item.name.clone())),
+            group: self.group.clone(),
+            parent: Some(self.item.clone()),
+        })
     }
 
     // === Size updates (use fetch_update for full atomicity) ===
@@ -592,7 +615,9 @@ impl ItemProgressUpdater {
             .item
             .total_bytes
             .fetch_update(Ordering::Release, Ordering::Acquire, |old| if total > old { Some(total) } else { None });
-        if let Ok(old) = result {
+        if let Ok(old) = result
+            && self.parent.is_none()
+        {
             self.group.total_bytes.fetch_add(total - old, Ordering::Release);
         }
     }
@@ -605,6 +630,9 @@ impl ItemProgressUpdater {
             .fetch_update(Ordering::Release, Ordering::Acquire, |old| if total > old { Some(total) } else { None });
         if let Ok(old) = result {
             self.group.total_transfer_bytes.fetch_add(total - old, Ordering::Release);
+            if let Some(parent) = &self.parent {
+                parent.transfer_bytes.fetch_add(total - old, Ordering::Release);
+            }
         }
     }
 
@@ -616,6 +644,9 @@ impl ItemProgressUpdater {
             return;
         }
         self.group.total_bytes_completed.fetch_add(increment, Ordering::Release);
+        if let Some(parent) = &self.parent {
+            parent.bytes_completed.fetch_add(increment, Ordering::Release);
+        }
         let new_completed = self.item.bytes_completed.fetch_add(increment, Ordering::Release) + increment;
         debug_assert_le!(
             new_completed,
@@ -635,6 +666,9 @@ impl ItemProgressUpdater {
         self.group
             .total_transfer_bytes_completed
             .fetch_add(increment, Ordering::Release);
+        if let Some(parent) = &self.parent {
+            parent.transfer_bytes_completed.fetch_add(increment, Ordering::Release);
+        }
         let new_completed = self.item.transfer_bytes_completed.fetch_add(increment, Ordering::Release) + increment;
         debug_assert_le!(
             new_completed,

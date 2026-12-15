@@ -64,12 +64,16 @@ mod tests {
         let session = FileDownloadSession::new(s.env.config.clone(), None).await.unwrap();
         let out_path = s.env.base_dir.join("out");
 
-        let (_id, n, from_seed) = session
+        let (id, n, from_seed) = session
             .download_file_with_seed(&s.new_info, &out_path, &s.seed_path)
             .await
             .unwrap();
 
         assert_eq!(n, s.new.len() as u64);
+        // Seed and downloaded ranges report under the file's own id, as one item.
+        let item = session.item_report(id).unwrap();
+        assert_eq!((item.total_bytes, item.bytes_completed), (n, n));
+        assert_eq!(session.n_items(), 1);
         assert_eq!(fs::read(&out_path).unwrap(), s.new);
         assert!(from_seed > n * 9 / 10, "only {from_seed} of {n} bytes came from the seed");
         assert!(from_seed < n);
@@ -122,5 +126,22 @@ mod tests {
 
         assert!(session.download_file_with_seed(&s.new_info, &link, &s.seed_path).await.is_err());
         assert_eq!(fs::read(&s.seed_path).unwrap(), revisions().0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_failed_download_keeps_the_destination() {
+        let s = setup().await;
+        let session = FileDownloadSession::new(s.env.config.clone(), None).await.unwrap();
+        let out_dir = s.env.base_dir.join("downloads");
+        fs::create_dir(&out_dir).unwrap();
+        let out_path = out_dir.join("out");
+        fs::write(&out_path, b"previous content").unwrap();
+
+        // A wrong size fails after the seed is indexed, before anything is written.
+        let wrong = XetFileInfo::new(s.new_info.hash().to_string(), s.new.len() as u64 + 1);
+        assert!(session.download_file_with_seed(&wrong, &out_path, &s.seed_path).await.is_err());
+
+        assert_eq!(fs::read(&out_path).unwrap(), b"previous content");
+        assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 1, "no temporary file is left behind");
     }
 }

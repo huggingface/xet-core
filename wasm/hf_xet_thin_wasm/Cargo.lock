@@ -3166,6 +3166,7 @@ dependencies = [
  "jiff",
  "more-asserts",
  "rand",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",
