@@ -109,10 +109,13 @@ fn install_impl(location: ConfigLocation, concurrency: Option<u32>) -> Result<()
     // but ignoring errors in case users intend to install and configure manually:
     // - if git-xet is installed from brew, git-lfs should be installed automatically and this configures git-lfs;
     // - if git-xet is installed using the install.sh script, user may opt out of the automatic git-lfs installation.
+    // "--skip-repo" keeps git-lfs from writing its hooks into the current repository: in a Xet repository, its
+    // pre-push hook would take the place of the one that uploads Xet files. Git LFS repositories still get the
+    // hooks from git-lfs commands such as "git lfs track" and "git lfs pull".
     if run_git_captured_with_input_and_output(&wd, "config", ["--get", "filter.lfs.process"])?
         .wait_with_output()
         .is_err()
-        && run_git_captured(&wd, "lfs", ["install"]).is_err()
+        && run_git_captured(&wd, "lfs", ["install", "--skip-repo"]).is_err()
     {
         eprintln!("WARNING: git-lfs is not properly installed, please install git-lfs for {GIT_XET_PROGRAM} to work.");
     }
@@ -318,6 +321,27 @@ pub mod tests {
         let repo = GitRepo::open(test_repo.path())?;
         assert_eq!(repo.config()?.get_bool("lfs.customtransfer.xet.concurrent")?, true);
         assert_eq!(get_lfs_env(&env_list, "ConcurrentTransfers")?.unwrap(), "16");
+
+        Ok(())
+    }
+
+    // git-lfs's pre-push hook would take the place of the one that uploads Xet files.
+    #[test]
+    #[serial(env_var_write_read)]
+    fn test_install_writes_no_hooks_into_the_current_repo() -> Result<()> {
+        if !super::git_lfs_available() {
+            return Ok(());
+        }
+        let test_repo = TestRepo::new("main")?;
+        let _cwd = CwdGuard::set(test_repo.path())?;
+        global(None)?;
+
+        // git-lfs is configured, but the repository has no hooks.
+        let (process, _err) =
+            run_git_captured_with_input_and_output(test_repo.path(), "config", ["--get", "filter.lfs.process"])?
+                .wait_with_output()?;
+        assert_eq!(String::from_utf8(process)?.trim(), "git-lfs filter-process");
+        assert!(!test_repo.path().join(".git/hooks/pre-push").exists());
 
         Ok(())
     }
