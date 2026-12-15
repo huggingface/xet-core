@@ -118,19 +118,28 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_destination_must_not_be_the_seed() {
+    async fn test_seed_that_is_the_destination_is_ignored() {
         let s = setup().await;
         let session = FileDownloadSession::new(s.env.config.clone(), None).await.unwrap();
         let link = s.env.base_dir.join("link");
         std::os::unix::fs::symlink(&s.seed_path, &link).unwrap();
 
-        assert!(session.download_file_with_seed(&s.new_info, &link, &s.seed_path).await.is_err());
-        assert_eq!(fs::read(&s.seed_path).unwrap(), revisions().0);
+        // Writing through a link to the seed downloads the whole file without reading the seed.
+        let (_id, _n, from_seed) = session.download_file_with_seed(&s.new_info, &link, &s.seed_path).await.unwrap();
+        assert_eq!(from_seed, 0);
+        assert_eq!(fs::read(&s.seed_path).unwrap(), s.new);
+    }
 
-        // A seed that cannot be read is ignored, and the destination is still written.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_unreadable_seed_is_ignored() {
         use std::os::unix::fs::PermissionsExt;
+
+        let s = setup().await;
+        let session = FileDownloadSession::new(s.env.config.clone(), None).await.unwrap();
         fs::set_permissions(&s.seed_path, fs::Permissions::from_mode(0o200)).unwrap();
         let out_path = s.env.base_dir.join("out");
+
         let (_id, _n, from_seed) = session
             .download_file_with_seed(&s.new_info, &out_path, &s.seed_path)
             .await
@@ -144,32 +153,16 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_failed_download_keeps_the_destination() {
+    async fn test_shorter_download_truncates_the_destination() {
         let s = setup().await;
         let session = FileDownloadSession::new(s.env.config.clone(), None).await.unwrap();
-        let out_dir = s.env.base_dir.join("downloads");
-        fs::create_dir(&out_dir).unwrap();
-        let out_path = out_dir.join("out");
-        fs::write(&out_path, b"previous content").unwrap();
+        let out_path = s.env.base_dir.join("out");
+        fs::write(&out_path, vec![7u8; s.new.len() * 2]).unwrap();
 
-        // A wrong size fails after the seed is indexed, before anything is written.
-        let wrong = XetFileInfo::new(s.new_info.hash().to_string(), s.new.len() as u64 + 1);
-        assert!(session.download_file_with_seed(&wrong, &out_path, &s.seed_path).await.is_err());
-
-        assert_eq!(fs::read(&out_path).unwrap(), b"previous content");
-
-        // A successful download replaces the destination and keeps its permissions.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&out_path, fs::Permissions::from_mode(0o640)).unwrap();
-            session
-                .download_file_with_seed(&s.new_info, &out_path, &s.seed_path)
-                .await
-                .unwrap();
-            assert_eq!(fs::read(&out_path).unwrap(), s.new);
-            assert_eq!(fs::metadata(&out_path).unwrap().permissions().mode() & 0o777, 0o640);
-        }
-        assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 1, "no temporary file is left behind");
+        session
+            .download_file_with_seed(&s.new_info, &out_path, &s.seed_path)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&out_path).unwrap(), s.new);
     }
 }

@@ -93,7 +93,7 @@ impl SeedFile {
         path: &Path,
         cancelled: Arc<AtomicBool>,
     ) -> Result<Option<Self>> {
-        let local_chunks = chunk_file_parallel(ctx, path, &cancelled).await?;
+        let (file, local_chunks) = chunk_file_parallel(ctx, path, &cancelled).await?;
         let hashes: Vec<(MerkleHash, u64)> = local_chunks.iter().map(|(hash, len)| (*hash, *len as u64)).collect();
         let local_hash = file_hash(&hashes);
 
@@ -131,10 +131,16 @@ impl SeedFile {
 
         Ok(Some(Self {
             path: path.to_path_buf(),
-            file: File::open(path)?,
+            file,
             chunks,
             cancelled,
         }))
+    }
+
+    /// Whether `other` is an open handle to this seed file, including through links.
+    pub(crate) fn is_same_file(&self, other: &File) -> bool {
+        let handle = |file: &File| file.try_clone().and_then(same_file::Handle::from_file);
+        matches!((handle(&self.file), handle(other)), (Ok(seed), Ok(other)) if seed == other)
     }
 
     /// Splits a file's reconstruction into byte ranges read from this seed and byte ranges to
@@ -245,7 +251,7 @@ async fn chunk_file_parallel(
     ctx: &XetContext,
     path: &Path,
     cancelled: &Arc<AtomicBool>,
-) -> Result<Vec<(MerkleHash, u32)>> {
+) -> Result<(File, Vec<(MerkleHash, u32)>)> {
     const MIN_PARTITION_SIZE: usize = 64 * 1024 * 1024;
     const PARTITION_SCAN_BYTES: usize = 1024 * 1024;
 
@@ -254,12 +260,12 @@ async fn chunk_file_parallel(
         let cancelled = cancelled.clone();
         ctx.runtime
             .spawn_blocking(move || {
-                let file = File::open(path)?;
-                let metadata = file.metadata()?;
-                if !metadata.is_file() {
+                // Check the type before opening: opening a named pipe blocks until it has a writer.
+                if !std::fs::metadata(&path)?.is_file() {
                     return Err(FileReconstructionError::InternalError("seed is not a regular file".to_string()));
                 }
-                let file_size = metadata.len() as usize;
+                let file = File::open(path)?;
+                let file_size = file.metadata()?.len() as usize;
                 let mut bounds = find_partitions(
                     &mut CancellableReader {
                         file: &file,
@@ -305,7 +311,9 @@ async fn chunk_file_parallel(
     for part in parts {
         chunks.extend(part.await??);
     }
-    Ok(chunks)
+    let file = Arc::into_inner(file)
+        .ok_or_else(|| FileReconstructionError::InternalError("seed file still in use".to_string()))?;
+    Ok((file, chunks))
 }
 
 fn chunk_range(
