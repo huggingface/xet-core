@@ -125,16 +125,17 @@ let handle = group.start_download_file(info, dest, options).await?;
 Builds that deny warnings, such as this workspace's `strict` feature, fail on calls to the
 deprecated methods until they are migrated. Every caller in this repository has been migrated.
 
-### Python: `start_download_file` gained optional `resume` and `resume_metadata_log_path` arguments
+### Python: `start_download_file` gained optional `resume`, `resume_metadata_log_path` and `truncate` arguments
 
 ```python
-group.start_download_file(file_info, dest_path, resume=False, resume_metadata_log_path=None)
+group.start_download_file(file_info, dest_path, resume=False, resume_metadata_log_path=None, truncate=False)
 ```
 
 `resume` defaults to `False`, so existing calls are unaffected. `resume=True` behaves as described above.
 `resume_metadata_log_path` (a `str` or `os.PathLike`) is the Python counterpart of
 `FileDownloadOptions::resume_metadata_log_path`; `None` uses the default location.
-`FileDownloadOptions::truncate` is not exposed in Python.
+`truncate` is the counterpart of `FileDownloadOptions::truncate`: with `resume=True` it restarts the
+download from scratch while still recording, and it has no effect with `resume=False`.
 Because metadata is only recorded for `resume=True`, callers such as `huggingface_hub` must pass
 `resume=True` on the first attempt too, not only when retrying, for an interrupted download to be
 resumable.
