@@ -231,9 +231,10 @@ impl XetFileDownloadGroup {
     /// Queue a file for download to `dest_path`, reading the chunks it shares with `seed_path`
     /// from disk instead of downloading them.
     ///
-    /// `seed_path` is typically an older revision of the same file. It is read only, never
-    /// modified, and each chunk read from it is verified against its hash. If CAS does not
-    /// know the seed's content, or the seed changes on disk, the missing parts are downloaded.
+    /// `seed_path` is typically an older revision of the same file. Each chunk read from it is
+    /// verified against its hash. If CAS does not know the seed's content, or the seed changes on
+    /// disk, the missing parts are downloaded. When `dest_path` is the seed itself, the seed is
+    /// not used and is replaced by the new file once the download completes.
     pub async fn start_download_file_with_seed(
         &self,
         file_info: XetFileInfo,
@@ -535,6 +536,9 @@ impl XetFileDownloadGroupInner {
                 // leave the file download task detached in the runtime.
                 _ = token.cancelled() => {
                     download_join_handle.abort();
+                    // Wait for the task to stop, so that no write to the destination is still
+                    // pending when the handle reports the cancellation.
+                    let _ = (&mut download_join_handle).await;
                     Err(XetError::UserCancelled("download task cancelled by user".to_string()))
                 }
                 join_result = &mut download_join_handle => {

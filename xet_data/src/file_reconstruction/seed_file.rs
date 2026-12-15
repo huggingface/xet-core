@@ -9,8 +9,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use tracing::{info, warn};
@@ -71,12 +71,11 @@ impl Segment {
     }
 }
 
-/// The output file of a seeded download. Every write holds a lock and checks a closed flag, so
-/// once [`Self::close`] returns no further write lands, even from blocking work still running.
+/// The output file of a seeded download. Every write checks a closed flag, so that once
+/// [`Self::close`] is called no new write starts, even from blocking work still running.
 pub(crate) struct GatedFile {
     file: File,
     closed: Arc<AtomicBool>,
-    write_lock: Mutex<()>,
 }
 
 impl GatedFile {
@@ -84,7 +83,6 @@ impl GatedFile {
         Self {
             file,
             closed: Arc::default(),
-            write_lock: Mutex::new(()),
         }
     }
 
@@ -97,14 +95,13 @@ impl GatedFile {
         self.closed.clone()
     }
 
-    /// Waits for a write in progress, then refuses every later write.
+    /// Refuses every later write. Does not wait: it runs on async workers when a download is
+    /// dropped. A write already past its check completes, writing the same bytes it would have.
     pub(crate) fn close(&self) {
-        let _guard = self.write_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.closed.store(true, Ordering::Release);
     }
 
     pub(crate) fn write_all_at(&self, data: &[u8], offset: u64) -> std::io::Result<()> {
-        let _guard = self.write_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if self.closed.load(Ordering::Acquire) {
             return Err(std::io::Error::other("seeded download output is closed"));
         }

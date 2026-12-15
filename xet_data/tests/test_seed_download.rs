@@ -124,8 +124,8 @@ mod tests {
         let link = s.env.base_dir.join("link");
         std::os::unix::fs::symlink(&s.seed_path, &link).unwrap();
 
-        // A destination that is the seed downloads the whole file without reading the seed, also
-        // when the seed cannot be read.
+        // A destination that is the seed downloads the whole file without reading the seed, and
+        // replaces the seed only once complete, also when the seed cannot be read.
         let (_id, _n, from_seed) = session.download_file_with_seed(&s.new_info, &link, &s.seed_path).await.unwrap();
         assert_eq!(from_seed, 0);
         assert_eq!(fs::read(&s.seed_path).unwrap(), s.new);
