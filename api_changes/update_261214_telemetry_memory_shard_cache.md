@@ -5,7 +5,8 @@
 
 ## What changed
 
-Telemetry documents gained four keys, and `TELEMETRY_SCHEMA_VERSION` is now `3`.
+Telemetry documents gained four keys, and `TELEMETRY_SCHEMA_VERSION` is now `4`. Version 3 is left to
+the resumed-download keys in #1109.
 
 | Key | Documents | Value |
 |---|---|---|

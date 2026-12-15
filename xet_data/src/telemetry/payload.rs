@@ -28,7 +28,7 @@ use crate::deduplication::DeduplicationMetrics;
 use crate::progress_tracking::GroupProgressReport;
 
 /// Bumped when keys are added. Query-side branching hangs off this; it is not a wire version.
-pub const TELEMETRY_SCHEMA_VERSION: u64 = 3;
+pub const TELEMETRY_SCHEMA_VERSION: u64 = 4;
 
 /// Divides, guaranteeing a finite `f64`.
 ///

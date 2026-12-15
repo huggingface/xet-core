@@ -208,7 +208,7 @@ async fn test_upload_reports_shard_cache_and_memory() {
     for metrics in [first, second] {
         assert!(metrics["system_memory_bytes"].as_u64().unwrap() > 0);
         assert!(metrics["memory_limit_bytes"].is_u64());
-        assert_eq!(metrics["schema_version"], 3);
+        assert_eq!(metrics["schema_version"], 4);
     }
 }
 
