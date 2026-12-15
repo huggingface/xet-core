@@ -8,7 +8,8 @@
 ## What changed
 
 File downloads can resume from a partial local file. The `hf-xet` API gains new methods that take a
-`resume` flag, and the old methods are deprecated without changing their signatures.
+`FileDownloadOptions` value, which carries the `resume` flag, an optional resume metadata log
+path and a `truncate` flag, and the old methods are deprecated without changing their signatures.
 
 Resume is driven by a **resume metadata file**: a small file, written alongside a `resume = true`
 download, that records the length of every chunk already written to disk. The metadata file is what makes a resumed
@@ -19,20 +20,51 @@ built from. See "On-disk artifacts" below.
 ### New: `XetFileDownloadGroup::start_download_file` / `start_download_file_blocking`
 
 ```rust
-pub async fn start_download_file(&self, file_info: XetFileInfo, dest_path: PathBuf, resume: bool)
+pub async fn start_download_file(&self, file_info: XetFileInfo, dest_path: PathBuf, options: FileDownloadOptions)
     -> Result<XetFileDownload, XetError>;
-pub fn start_download_file_blocking(&self, file_info: XetFileInfo, dest_path: PathBuf, resume: bool)
+pub fn start_download_file_blocking(&self, file_info: XetFileInfo, dest_path: PathBuf, options: FileDownloadOptions)
     -> Result<XetFileDownload, XetError>;
 ```
 
-The same as `download_file_to_path` / `download_file_to_path_blocking` plus `resume`. Like them, they
+The same as `download_file_to_path` / `download_file_to_path_blocking` plus `options`. Like them, they
 return a `XetFileDownload` handle immediately; the download runs in the background and `finish`
 waits for it. The name matches the Python method, `XetFileDownloadGroup.start_download_file`.
 
+### New: `FileDownloadOptions`
+
+Defined in `xet_data::processing` and re-exported as `xet::xet_session::FileDownloadOptions`
+(non-wasm only). Fields are private; build it from the default with its builder methods:
+
+```rust
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileDownloadOptions { /* private */ }
+
+impl FileDownloadOptions {
+    pub fn new() -> Self; // == FileDownloadOptions::default()
+    pub fn resume(self, resume: bool) -> Self;
+    pub fn resume_metadata_log_path(self, path: impl Into<PathBuf>) -> Self;
+    pub fn truncate(self, truncate: bool) -> Self;
+}
+```
+
+- `FileDownloadOptions::default()` is `resume = false`, `truncate = false`, with no explicit log path.
+- `resume_metadata_log_path` chooses where this download's resume metadata file lives. When it
+  is not set, a `resume = true` download uses the default location described under "On-disk
+  artifacts". Parent directories of the path are created automatically. To resume, pass the same
+  path the interrupted attempt used. A log belongs to one download, so concurrent downloads must not
+  share a path. The path is only read, written and deleted with `resume = true`; a `resume = false`
+  download never touches it.
+- `truncate(true)` restarts a `resume = true` download from scratch: `dest_path` is truncated to zero
+  and the metadata file is reset, discarding whatever an earlier attempt recorded, and the file is
+  downloaded in full. Unlike `resume = false`, the new attempt records every chunk it writes, so it
+  can be resumed if it is interrupted. Because every byte is rewritten, the post-resume hash
+  verification is skipped. `truncate` has no effect with `resume = false`, which always truncates
+  `dest_path` and records nothing.
+
 With `resume = false`, `dest_path` is truncated to zero and rewritten, exactly as before. No
 metadata is recorded, so a `resume = false` download that is interrupted cannot be resumed later;
-the next `resume = true` call for it starts from zero. Any metadata left over from an earlier
-attempt is still deleted once the download completes.
+the next `resume = true` call for it starts from zero. Metadata left over from an earlier
+`resume = true` attempt is neither read nor deleted.
 
 With `resume = true`:
 
@@ -51,8 +83,9 @@ With `resume = true`:
 - After a resume that actually appended bytes, the file's xet hash is recomputed from the
   metadata's chunk lengths and compared with `file_info`. On a mismatch, on a `ResumeMetadataError`
   raised while hashing, or if `file_info` carries a size and the file's size differs from it, a
-  warning is logged and the file is downloaded again from scratch. That re-download does not record
-  metadata, so if it is interrupted the next attempt starts from zero. The check reads and hashes
+  warning is logged and the file is downloaded again from scratch, as if `truncate(true)` had been
+  set. That re-download resets the metadata and records its chunks, so it can be resumed if it is
+  interrupted. The check reads and hashes
   every byte of the file, so a resume costs a full local read. It reads up to 1024 recorded chunks
   per read, so its memory use is bounded by `1024 × MAX_CHUNK_SIZE` (128 MiB) regardless of file
   size.
@@ -61,7 +94,7 @@ With `resume = true`:
 ### Deprecated: `download_file_to_path` / `download_file_to_path_blocking`
 
 Signatures and behavior are unchanged; both carry `#[deprecated(since = "1.9.0")]`. They are
-equivalent to the new methods with `resume = false`.
+equivalent to the new methods with `FileDownloadOptions::default()`.
 
 Migration:
 
@@ -71,23 +104,37 @@ let handle = group.download_file_to_path(info, dest).await?;
 let handle = group.download_file_to_path_blocking(info, dest)?;
 
 // After: same behavior
-let handle = group.start_download_file(info, dest, false).await?;
-let handle = group.start_download_file_blocking(info, dest, false)?;
+let handle = group.start_download_file(info, dest, FileDownloadOptions::default()).await?;
+let handle = group.start_download_file_blocking(info, dest, FileDownloadOptions::default())?;
 
 // After: resume a partial file
-let handle = group.start_download_file(info, dest, true).await?;
+let options = FileDownloadOptions::new().resume(true);
+let handle = group.start_download_file(info, dest, options).await?;
+
+// After: resume, keeping the resume metadata log at a caller-chosen path
+let options = FileDownloadOptions::new()
+    .resume(true)
+    .resume_metadata_log_path("out/file.bin.resume");
+let handle = group.start_download_file(info, dest, options).await?;
+
+// After: discard the partial file and start over, still resumable if interrupted
+let options = FileDownloadOptions::new().resume(true).truncate(true);
+let handle = group.start_download_file(info, dest, options).await?;
 ```
 
 Builds that deny warnings, such as this workspace's `strict` feature, fail on calls to the
 deprecated methods until they are migrated. Every caller in this repository has been migrated.
 
-### Python: `start_download_file` gained an optional `resume` argument
+### Python: `start_download_file` gained optional `resume` and `resume_metadata_log_path` arguments
 
 ```python
-group.start_download_file(file_info, dest_path, resume=False)
+group.start_download_file(file_info, dest_path, resume=False, resume_metadata_log_path=None)
 ```
 
-Defaults to `False`, so existing calls are unaffected. `resume=True` behaves as described above.
+`resume` defaults to `False`, so existing calls are unaffected. `resume=True` behaves as described above.
+`resume_metadata_log_path` (a `str` or `os.PathLike`) is the Python counterpart of
+`FileDownloadOptions::resume_metadata_log_path`; `None` uses the default location.
+`FileDownloadOptions::truncate` is not exposed in Python.
 Because metadata is only recorded for `resume=True`, callers such as `huggingface_hub` must pass
 `resume=True` on the first attempt too, not only when retrying, for an interrupted download to be
 resumable.
@@ -176,14 +223,14 @@ a consumer that must be exact should read absolute values rather than accumulate
 
 ### `FileDownloadSession`
 
-`download_file` and `download_file_background` take a third argument, `resume: bool`. Pass `false`
-for the previous behavior; the return value is unchanged.
+`download_file` and `download_file_background` take a third argument, `options: FileDownloadOptions`.
+Pass `FileDownloadOptions::default()` for the previous behavior; the return value is unchanged.
 
 ```rust
 // Before
 let (id, n_bytes) = session.download_file(&file_info, &path).await?;
 // After
-let (id, n_bytes) = session.download_file(&file_info, &path, false).await?;
+let (id, n_bytes) = session.download_file(&file_info, &path, FileDownloadOptions::default()).await?;
 ```
 
 ### `DataError` gained a variant
@@ -269,7 +316,8 @@ An open-ended range starting at `offset`. `FileRange::from_offset(0)` is equival
 
 ## On-disk artifacts
 
-Resume metadata is created only by `resume = true` downloads. It lives in a `resume_metadata` directory inside the parent of
+Resume metadata is created only by `resume = true` downloads. Unless
+`FileDownloadOptions::resume_metadata_log_path` names another file, it lives in a `resume_metadata` directory inside the parent of
 `shard_cache_directory`, which makes it a sibling of the `shard-cache` directory in every session
 layout. One file per download:
 
@@ -287,7 +335,7 @@ Format: `b"XET_RESUME_METADATA"` + a version byte (`1`) + the raw 32-byte xet ha
 native-endian `u32` chunk lengths. The header is validated on open; a mismatch truncates the file and
 starts over.
 
-A metadata file is deleted once its download completes — including the case where verification failed and
+A metadata file is deleted once its `resume = true` download completes — including the case where verification failed and
 the file was refetched. It is intentionally left behind when a download fails or is interrupted,
 which is what makes the next attempt resumable. Deleting these files by hand is safe: it only
 forces the next `resume = true` download of that file to start from zero.

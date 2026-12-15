@@ -3,8 +3,8 @@ use std::sync::{Arc, RwLock};
 
 use pyo3::prelude::*;
 use xet_pkg::xet_session::{
-    GroupProgressReport, ItemProgressReport, UniqueId, XetDownloadGroupReport, XetFileDownload, XetFileDownloadGroup,
-    XetFileInfo, XetSession, XetTaskState,
+    FileDownloadOptions, GroupProgressReport, ItemProgressReport, UniqueId, XetDownloadGroupReport, XetFileDownload,
+    XetFileDownloadGroup, XetFileInfo, XetSession, XetTaskState,
 };
 
 use crate::background_progress::BackgroundProgress;
@@ -177,7 +177,7 @@ impl PyXetFileDownloadGroup {
         let inner = self.inner.clone();
         let handle = py.detach(|| {
             inner
-                .start_download_file_blocking(file_info, path, resume)
+                .start_download_file_blocking(file_info, path, FileDownloadOptions::new().resume(resume))
                 .map_err(convert_xet_error)
         })?;
         if let Some(ref handles) = self.download_handles {

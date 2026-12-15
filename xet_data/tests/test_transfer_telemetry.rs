@@ -25,7 +25,7 @@ use xet_data::deduplication::Chunker;
 use xet_data::file_reconstruction::ResumeMetadataWriter;
 use xet_data::processing::configurations::TranslatorConfig;
 use xet_data::processing::test_utils::TestEnvironment;
-use xet_data::processing::{FileDownloadSession, FileUploadSession, Sha256Policy, XetFileInfo};
+use xet_data::processing::{FileDownloadOptions, FileDownloadSession, FileUploadSession, Sha256Policy, XetFileInfo};
 use xet_runtime::config::XetConfig;
 use xet_runtime::core::XetContext;
 use xet_runtime::utils::EnvVarGuard;
@@ -211,7 +211,10 @@ async fn test_download_emits_one_terminal_document() {
 
     let download = FileDownloadSession::new(env.config.clone(), None).await.unwrap();
     let out = env.base_dir.join("out.bin");
-    download.download_file(&xfi, &out, false).await.unwrap();
+    download
+        .download_file(&xfi, &out, FileDownloadOptions::default())
+        .await
+        .unwrap();
     download.finalize().await.unwrap();
 
     assert_eq!(std::fs::read(&out).unwrap(), data);
@@ -336,7 +339,10 @@ async fn test_transfer_id_separates_directions() {
     upload.finalize().await.unwrap();
 
     let download = FileDownloadSession::new(env.config.clone(), None).await.unwrap();
-    download.download_file(&xfi, &env.base_dir.join("o.bin"), false).await.unwrap();
+    download
+        .download_file(&xfi, &env.base_dir.join("o.bin"), FileDownloadOptions::default())
+        .await
+        .unwrap();
     download.finalize().await.unwrap();
 
     let docs = env.telemetry_docs();

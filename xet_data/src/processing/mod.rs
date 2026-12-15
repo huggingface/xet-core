@@ -14,6 +14,8 @@ mod xet_file;
 
 // Reexport this one for now
 pub use file_cleaner::{Sha256Policy, SingleFileCleaner};
+#[cfg(not(target_family = "wasm"))]
+pub use file_download_session::FileDownloadOptions;
 pub use file_download_session::FileDownloadSession;
 pub use file_upload_session::{DeduplicationSource, FileUploadSession, UploadShardCachePolicy};
 pub use range_upload::{DirtyInput, upload_ranges};

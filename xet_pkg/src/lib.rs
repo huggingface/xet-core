@@ -13,7 +13,7 @@
 //! build upload commits or download groups:
 //!
 //! ```rust,no_run
-//! use xet::xet_session::{Sha256Policy, XetFileInfo, XetSessionBuilder};
+//! use xet::xet_session::{FileDownloadOptions, Sha256Policy, XetFileInfo, XetSessionBuilder};
 //!
 //! # fn example() -> Result<(), xet::xet_session::SessionError> {
 //! let session = XetSessionBuilder::new().build()?;
@@ -33,7 +33,11 @@
 //!     .new_file_download_group()?
 //!     .with_token_info("read-token", 1_700_000_000)
 //!     .build_blocking()?;
-//! group.start_download_file_blocking(meta.xet_info.clone(), "out/file.bin".into(), false)?;
+//! group.start_download_file_blocking(
+//!     meta.xet_info.clone(),
+//!     "out/file.bin".into(),
+//!     FileDownloadOptions::default(),
+//! )?;
 //! group.finish_blocking()?;
 //! # Ok(())
 //! # }

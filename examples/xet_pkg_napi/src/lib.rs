@@ -14,7 +14,7 @@
 
 use napi::{Error as NapiError, Status};
 use napi_derive::napi;
-use xet::xet_session::{HeaderMap, HeaderValue, XetFileInfo, XetSessionBuilder, header};
+use xet::xet_session::{FileDownloadOptions, HeaderMap, HeaderValue, XetFileInfo, XetSessionBuilder, header};
 
 fn to_napi_err<E: std::fmt::Display>(e: E) -> NapiError {
     NapiError::new(Status::GenericFailure, e.to_string())
@@ -93,7 +93,7 @@ pub fn download_file(opts: DownloadFileOptions) -> Result<DownloadFileResult, Na
 
     let dest_path = std::path::PathBuf::from(&opts.dest_path);
     group
-        .start_download_file_blocking(file_info, dest_path.clone(), false)
+        .start_download_file_blocking(file_info, dest_path.clone(), FileDownloadOptions::default())
         .map_err(to_napi_err)?;
     let report = group.finish_blocking().map_err(to_napi_err)?;
 
