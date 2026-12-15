@@ -10,8 +10,8 @@ use crate::errors::Result;
 use crate::lfs_agent_protocol::lfs_protocol_loop;
 
 mod install;
+mod lfs;
 mod uninstall;
-mod v1;
 mod xet_agent;
 
 #[derive(Subcommand, Debug)]
@@ -270,11 +270,11 @@ async fn transfer_command() -> Result<()> {
 /// Runs a native command in a Xet repository, or the matching `git lfs` command in any other.
 fn xet_command(command: git_xet_v2::Command) -> Result<()> {
     use git_xet_v2::Command as Xet;
-    let is_v1 = || -> Result<bool> { Ok(repo_kind()? == RepoKind::V1) };
+    let is_lfs = || -> Result<bool> { Ok(repo_kind()? == RepoKind::Lfs) };
     match command {
-        Xet::Fetch(args) if is_v1()? => v1::fetch(&args),
-        Xet::Pull(args) if is_v1()? => v1::pull(&args),
-        Xet::Checkout(args) if is_v1()? => v1::checkout(&args),
+        Xet::Fetch(args) if is_lfs()? => lfs::fetch(&args),
+        Xet::Pull(args) if is_lfs()? => lfs::pull(&args),
+        Xet::Checkout(args) if is_lfs()? => lfs::checkout(&args),
         // These commands create their own runtimes.
         command => Ok(command.run()?),
     }
@@ -282,8 +282,8 @@ fn xet_command(command: git_xet_v2::Command) -> Result<()> {
 
 fn track_command(args: TrackArg) -> Result<()> {
     match repo_kind()? {
-        RepoKind::V1 => v1::track(&args.args_to_git_lfs_track),
-        RepoKind::V2 => {
+        RepoKind::Lfs => lfs::track(&args.args_to_git_lfs_track),
+        RepoKind::Xet => {
             let ignored = if args.args_to_git_lfs_track.is_empty() {
                 ""
             } else {

@@ -16,9 +16,9 @@ const ATTRIBUTES_FILE: &[u8] = b".gitattributes";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepoKind {
     /// Git LFS: no `.gitattributes` file sets `filter=xet`.
-    V1,
+    Lfs,
     /// Xet pointers: a `.gitattributes` file, at the root or in a subdirectory, sets `filter=xet`.
-    V2,
+    Xet,
 }
 
 impl RepoKind {
@@ -30,10 +30,10 @@ impl RepoKind {
         })?;
         for blob in attribute_blobs(&repo)? {
             if sets_xet_filter(repo.find_blob(blob)?.content()) {
-                return Ok(RepoKind::V2);
+                return Ok(RepoKind::Xet);
             }
         }
-        Ok(RepoKind::V1)
+        Ok(RepoKind::Lfs)
     }
 }
 
@@ -145,14 +145,14 @@ mod tests {
     fn detects_kind_from_committed_attributes() -> Result<()> {
         let repo = TestRepo::new("main")?;
         // An unborn branch with an empty index.
-        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::V1);
+        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::Lfs);
         commit_attributes(&repo, "a.txt", "a\n")?;
-        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::V1);
+        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::Lfs);
         commit_attributes(&repo, ".gitattributes", "*.bin filter=lfs -text\n")?;
-        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::V1);
+        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::Lfs);
         commit_attributes(&repo, "sub/.gitattributes", "* filter=xet -text\n")?;
-        assert_eq!(RepoKind::detect(&repo.path().join("sub"))?, RepoKind::V2);
-        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::V2);
+        assert_eq!(RepoKind::detect(&repo.path().join("sub"))?, RepoKind::Xet);
+        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::Xet);
         Ok(())
     }
 
@@ -163,13 +163,13 @@ mod tests {
         commit_attributes(&repo, ".gitattributes", "* filter=xet -text\n")?;
         // An unstaged change doesn't count.
         fs::write(repo.path().join(".gitattributes"), "*.bin filter=lfs\n")?;
-        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::V2);
+        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::Xet);
         // Once staged, the change counts.
         run_git_captured(repo.path(), "add", [".gitattributes"])?;
-        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::V1);
+        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::Lfs);
         // The local attributes file doesn't count.
         fs::write(repo.path().join(".git/info/attributes"), "* filter=xet\n")?;
-        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::V1);
+        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::Lfs);
         Ok(())
     }
 
@@ -179,7 +179,7 @@ mod tests {
         let repo = TestRepo::new("main")?;
         commit_attributes(&repo, "sub/.gitattributes", "* filter=xet -text\n")?;
         run_git_captured(repo.path(), "read-tree", ["--empty"])?;
-        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::V2);
+        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::Xet);
         Ok(())
     }
 

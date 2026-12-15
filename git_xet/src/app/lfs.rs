@@ -1,4 +1,4 @@
-//! Commands in V1 repositories, every repository whose large files are not stored with Xet, including one
+//! Commands in Git LFS repositories, every repository whose large files are not stored with Xet, including one
 //! that tracks nothing yet: each runs the matching `git lfs` command. `--force` only applies to Xet
 //! repositories and is ignored.
 use std::ffi::OsString;
