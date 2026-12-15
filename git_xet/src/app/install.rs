@@ -114,7 +114,7 @@ fn install_impl(location: ConfigLocation, concurrency: Option<u32>) -> Result<()
         .is_err()
         && run_git_captured(&wd, "lfs", ["install"]).is_err()
     {
-        eprintln!("WARNING: git-lfs is not properly installed, please install git-lfs for git-xet to work.");
+        eprintln!("WARNING: git-lfs is not properly installed, please install git-lfs for {GIT_XET_PROGRAM} to work.");
     }
 
     Ok(())

@@ -234,6 +234,7 @@ pub type Result<T> = std::result::Result<T, DataError>;
 - Focus on correctness, compatibility, data integrity, lifecycle, resource limits, and coverage.
 - Explain concrete impacts; distinguish confirmed defects from questions and optional `nit:` suggestions.
 - Describe the problem, resulting behavior, validation, and affected configuration. Include examples/measurements where useful; flag breaking changes, coordination needs, and limitations.
+- For every bug-related issue or PR, state in its description whether the bug was hit while using xet-core in a real-life situation (briefly describe the use case) or found through static code analysis (reading the code or running an AI agent or analysis tool on it). If a static-analysis finding was later reproduced, still say it was originally found through static analysis. Don't open issues or PRs that come only from static analysis: they must come from a real failure in a real use case (see [CONTRIBUTING.md](CONTRIBUTING.md#did-you-find-the-bug-through-static-analysis)).
 
 ## Debugging
 

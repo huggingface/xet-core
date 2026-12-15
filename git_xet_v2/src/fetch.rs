@@ -11,6 +11,7 @@ use tokio::task::JoinSet;
 use xet_data::processing::{FileDownloadSession, XetFileInfo};
 use xet_runtime::core::XetContext;
 
+use crate::constants::GIT_XET_PROGRAM;
 use crate::file_cache::FileCache;
 use crate::{GitXetError, MAX_POINTER_SIZE, Result, XetPointer};
 
@@ -54,7 +55,7 @@ pub(crate) fn pointers_at(wd: &Path, revision: &str) -> Result<Vec<XetPointer>> 
     walked?;
     if !invalid.is_empty() {
         return Err(GitXetError::NotSupported(format!(
-            "{revision} contains pointers git-xet cannot fetch:\n{}",
+            "{revision} contains pointers {GIT_XET_PROGRAM} cannot fetch:\n{}",
             invalid.join("\n")
         )));
     }
@@ -90,7 +91,7 @@ pub(crate) async fn fetch_files(
         tasks.spawn(async move {
             let _permit = permit;
             let info = XetFileInfo::new(pointer.hash.as_str().to_owned(), pointer.size);
-            session.download_file(&info, &temp).await?;
+            session.download_file(&info, &temp, false).await?;
             Ok::<_, GitXetError>((pointer, temp))
         });
         while let Some(result) = tasks.try_join_next() {

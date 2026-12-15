@@ -16,32 +16,37 @@ mod xet_agent;
 #[non_exhaustive]
 enum Command {
     /// Register git-xet as the "xet" Git filter and as a Git LFS custom transfer agent.
-    #[clap(long_about = r#"Perform the following actions to register Git-Xet:
+    #[clap(
+        long_about = r#"Perform the following actions to register Git-Xet in the global Git config, or
+the config selected by "--system" or "--local":
 
-Set up the required "xet" process filter under "filter.xet" in global Git
-config with the below values
+Set up the required "xet" process filter under "filter.xet" with the below
+values
     process = git-xet filter-process --smudge-passthrough
     required = true
 
-Set up the "xet" transfer agent under the name "lfs.customtransfer.xet" in
-global Git config with the below values
+Set up the "xet" transfer agent under the name "lfs.customtransfer.xet" with
+the below values
     path = git-xet
     args = transfer
     concurrent = <according to value from option "--concurrency" (default true)>
 
-If "--concurrency" is specified, set "lfs.concurrenttransfers" in the global
-Git config to this number."#)]
+If "--concurrency" is specified, set "lfs.concurrenttransfers" to this number."#
+    )]
     Install(InstallArg),
 
     /// Remove git-xet's "xet" Git filter and Git LFS custom transfer agent configuration.
-    #[clap(long_about = r#"Perform the following actions to unregister Git-Xet:
+    #[clap(
+        long_about = r#"Perform the following actions to unregister Git-Xet from the global Git config,
+or the config selected by "--system", "--local" or "--all":
 
-Remove "filter.xet" entirely from the global Git config. With "--local", also
-remove the pre-push hook git-xet installed.
+Remove "filter.xet" entirely. With "--local", also remove the pre-push hook
+git-xet installed.
 
-Remove "lfs.customtransfer.xet" entirely from the global Git config.
+Remove "lfs.customtransfer.xet" entirely.
 
-Remove "lfs.concurrenttransfers" from the global Git config."#)]
+Remove "lfs.concurrenttransfers"."#
+    )]
     Uninstall(UninstallArg),
 
     /// Run this program as a LFS custom transfer agent. This is not meant
@@ -232,7 +237,8 @@ fn uninstall_command(args: UninstallArg) -> Result<()> {
         return Ok(());
     }
 
-    // Both removals are attempted, even if the first fails; the V2 filter removal's error is reported first.
+    // Remove both the "xet" filter and the LFS transfer agent, even if the first fails; the filter's error is
+    // reported first. A scope without git-xet's configuration is not an error.
     let (v2_ret, v1_ret, scope) = if args.system {
         (git_xet_v2::uninstall::system(), uninstall::system(), "system config")
     } else if args.local {

@@ -55,7 +55,7 @@ impl InstallOutcome {
         }
         Some(format!(
             "{notice} To upload staged files when you push, add `{HOOK_COMMAND}` to it right after the `#!` line, \
-             before any other command. If the rest of the hook also reads standard input, see the git-xet README."
+             before any other command. If the rest of the hook also reads standard input, see the {GIT_XET_PROGRAM} README."
         ))
     }
 }

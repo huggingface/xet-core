@@ -52,7 +52,7 @@ fn install_impl(location: ConfigLocation) -> Result<()> {
     let process = git_get_all_config_values(&wd, loc_profile, PROCESS_KEY)?;
     if process.iter().any(|value| value != PROCESS.as_bytes()) {
         return Err(GitXetError::InvalidGitConfig(format!(
-            "{PROCESS_KEY} conflicts with git-xet in {loc_profile} config; preserve or remove that setting before installing"
+            "{PROCESS_KEY} conflicts with {GIT_XET_PROGRAM} in {loc_profile} config; preserve or remove that setting before installing"
         )));
     }
 
