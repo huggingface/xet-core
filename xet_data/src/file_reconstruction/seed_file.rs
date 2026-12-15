@@ -173,8 +173,8 @@ impl SeedFile {
     }
 
     /// Writes the seed segments of `segments` to `out` at their file offsets, and reports them
-    /// to `progress`. Returns the bytes written and the file ranges left to download: the
-    /// download segments, and the seed segments whose chunks changed on disk since indexing.
+    /// to `progress`. Download segments are skipped. Returns the bytes written and the ranges of
+    /// the seed segments whose chunks changed on disk since indexing, which must be downloaded.
     pub(crate) fn write_segments(
         &self,
         segments: &[Segment],
@@ -185,20 +185,22 @@ impl SeedFile {
         let mut downloads = Vec::new();
         for segment in segments {
             let range = segment.file_range;
-            if let SegmentSource::Seed {
+            let SegmentSource::Seed {
                 xorb_hash,
                 chunk_start,
                 chunk_end,
             } = segment.source
-                && let Some(data) = self.read_verified(xorb_hash, chunk_start, chunk_end)?
-            {
-                write_all_at(out, &data, range.start)?;
-                seed_bytes += range.end - range.start;
-                progress.update_item_size(seed_bytes, false);
-                progress.report_bytes_completed(range.end - range.start);
-            } else {
+            else {
+                continue;
+            };
+            let Some(data) = self.read_verified(xorb_hash, chunk_start, chunk_end)? else {
                 downloads.push(range);
-            }
+                continue;
+            };
+            write_all_at(out, &data, range.start)?;
+            seed_bytes += range.end - range.start;
+            progress.update_item_size(seed_bytes, false);
+            progress.report_bytes_completed(range.end - range.start);
         }
         progress.update_item_size(seed_bytes, true);
         Ok((seed_bytes, downloads))
@@ -431,5 +433,19 @@ mod tests {
         assert!(seed.read_verified(xorb, 0, 1).unwrap().is_some());
         file.as_file().set_len(25).unwrap();
         assert!(seed.read_verified(xorb, 2, 3).unwrap().is_none());
+    }
+
+    #[test]
+    fn test_write_segments_returns_only_failed_seed_ranges() {
+        let xorb = MerkleHash::random_from_seed(4);
+        let seed = seed_with(&[(xorb, 0, 10)]);
+        let out = tempfile::tempfile().unwrap();
+        let progress = ItemProgressUpdater::new_standalone("out");
+        let segments = [Segment::download(0, 20), Segment::seed(20, 30, xorb, 1, 2)];
+
+        // The download segment is the caller's; only the seed segment that cannot be read comes back.
+        let (seed_bytes, failed) = seed.write_segments(&segments, &out, &progress).unwrap();
+        assert_eq!(seed_bytes, 0);
+        assert_eq!(failed, vec![FileRange::new(20, 30)]);
     }
 }

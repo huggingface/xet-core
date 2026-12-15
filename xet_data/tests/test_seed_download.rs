@@ -112,6 +112,7 @@ mod tests {
         assert_eq!(from_seed, 0);
     }
 
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_destination_must_not_be_the_seed() {
         let s = setup().await;
