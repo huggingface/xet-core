@@ -466,6 +466,9 @@ impl FileDownloadSession {
             // was written yet, so stop rather than overwrite the seed.
             Err(FileReconstructionError::SeedIsDestination) => return Err(dest_is_seed_error(write_path)),
             Err(err @ FileReconstructionError::RuntimeError(_)) => return Err(err.into()),
+            // The seed could not be opened; it may have become the destination since the check
+            // above without being readable, so check again before writing in place.
+            Err(_) if may_be_same_file(out.file(), seed_path) => return Err(dest_is_seed_error(write_path)),
             Err(err) => {
                 tracing::warn!(seed = %seed_path.display(), error = %err, "Cannot use seed file; ignoring it");
                 None
@@ -805,8 +808,8 @@ fn merge_adjacent(ranges: Vec<FileRange>) -> Vec<FileRange> {
 }
 
 /// Whether the open `file` may be the file at `path`, including through links. Compares file
-/// identity without reading `path`, so it also detects a seed that cannot be read. Only a missing
-/// `path`, or one whose identity differs, is known to be a different file.
+/// identity without reading `path`, so it also detects a seed that cannot be read. Only a path
+/// that names no file, or one whose identity differs, is known to be a different file.
 #[cfg(not(target_family = "wasm"))]
 fn may_be_same_file(file: &File, path: &Path) -> bool {
     #[cfg(unix)]
@@ -814,7 +817,7 @@ fn may_be_same_file(file: &File, path: &Path) -> bool {
         use std::os::unix::fs::MetadataExt;
         match (file.metadata(), std::fs::metadata(path)) {
             (Ok(file), Ok(path)) => file.dev() == path.dev() && file.ino() == path.ino(),
-            (_, Err(err)) => err.kind() != std::io::ErrorKind::NotFound,
+            (_, Err(err)) => !names_no_file(&err),
             (Err(_), Ok(_)) => true,
         }
     }
@@ -832,9 +835,15 @@ fn may_be_same_file(file: &File, path: &Path) -> bool {
                 let handle = |file: &File| file.try_clone().and_then(same_file::Handle::from_file);
                 !matches!((handle(file), handle(&other)), (Ok(a), Ok(b)) if a != b)
             },
-            Err(err) => err.kind() != std::io::ErrorKind::NotFound,
+            Err(err) => !names_no_file(&err),
         }
     }
+}
+
+/// Whether a lookup of a path failed because the path names no file at all.
+#[cfg(not(target_family = "wasm"))]
+fn names_no_file(err: &std::io::Error) -> bool {
+    matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory)
 }
 
 #[cfg(not(target_family = "wasm"))]

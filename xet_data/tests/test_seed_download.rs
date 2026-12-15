@@ -191,4 +191,19 @@ mod tests {
         assert_eq!(from_seed, 0);
         assert_eq!(fs::read(&out_path).unwrap(), s.new);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_seed_path_under_a_file_is_ignored() {
+        let s = setup().await;
+        let session = FileDownloadSession::new(s.env.config.clone(), None).await.unwrap();
+        let out_path = s.env.base_dir.join("out");
+
+        // The seed path goes through a regular file, so it names no file and cannot be the output.
+        let (_id, _n, from_seed) = session
+            .download_file_with_seed(&s.new_info, &out_path, &s.seed_path.join("child"))
+            .await
+            .unwrap();
+        assert_eq!(from_seed, 0);
+        assert_eq!(fs::read(&out_path).unwrap(), s.new);
+    }
 }
