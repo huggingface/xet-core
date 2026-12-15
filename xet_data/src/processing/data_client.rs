@@ -112,9 +112,16 @@ pub async fn clean_file(
 /// - Generate cache keys for local file operations
 #[cfg(not(target_family = "wasm"))]
 fn hash_single_file(ctx: XetContext, filename: String, buffer_size: usize) -> Result<XetFileInfo> {
-    let mut reader = File::open(&filename)?;
-    let filesize = reader.metadata()?.len();
+    let filesize = std::fs::metadata(&filename)?.len();
+    let chunk_hashes = chunk_file_hashes(&ctx, Path::new(&filename), buffer_size)?;
+    let file_hash = xet_core_structures::merklehash::file_hash(&chunk_hashes);
+    Ok(XetFileInfo::new(file_hash.hex(), filesize))
+}
 
+/// Chunks a local file and returns the (hash, length) of each chunk, in file order.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn chunk_file_hashes(ctx: &XetContext, path: &Path, buffer_size: usize) -> Result<Vec<(MerkleHash, u64)>> {
+    let mut reader = File::open(path)?;
     let mut buffer = vec![0u8; buffer_size];
     let mut chunker = Chunker::default();
     let mut chunk_hashes: Vec<(MerkleHash, u64)> = Vec::new();
@@ -140,8 +147,7 @@ fn hash_single_file(ctx: XetContext, filename: String, buffer_size: usize) -> Re
         chunk_hashes.push((final_chunk.hash, final_chunk.data.len() as u64));
     }
 
-    let file_hash = xet_core_structures::merklehash::file_hash(&chunk_hashes);
-    Ok(XetFileInfo::new(file_hash.hex(), filesize))
+    Ok(chunk_hashes)
 }
 
 /// Computes xet hashes for multiple files in parallel without uploading.
