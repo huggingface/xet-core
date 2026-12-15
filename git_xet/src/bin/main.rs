@@ -1,9 +1,9 @@
 use std::process::ExitCode;
 
-use git_xet::app::XetAgentApp;
+use git_xet::app::GitXetApp;
 
 fn main() -> ExitCode {
-    let app = XetAgentApp::parse_args();
+    let app = GitXetApp::parse_args();
     match app.run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

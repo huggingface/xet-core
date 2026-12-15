@@ -35,11 +35,11 @@ is skipped without being written, so `--all` works for non-root users whose syst
 isn't writable; `--all` also skips the local scope outside a repository. Other failures,
 such as a locked or unwritable config file that has a registration, are reported. `--all` still attempts every scope and returns the first error.
 
-`git xet install --local` also installs the repository's `pre-push` hook, which uploads
-staged data when you push; `git xet uninstall --local` removes it. Because hooks
-belong to a repository, git-xet also installs the hook the first time it stores a file as
-a Xet pointer, so a global installation needs no extra step. Neither command modifies
-attributes or diff/merge configuration.
+The repository's `pre-push` hook uploads staged data when you push. Only repositories that
+store Xet pointers need it, so `git xet install` does not install it: git-xet installs it the
+first time it stores a file as a Xet pointer, and `git xet clone` installs it in the clones it
+sets up. `git xet uninstall --local` removes it. Neither command modifies attributes or
+diff/merge configuration.
 
 An existing `pre-push` hook is left unchanged, and git-xet prints its path. To upload
 staged data when you push, edit that file (usually `.git/hooks/pre-push`; run
@@ -114,7 +114,7 @@ Run `git-xet --help`, or put the binary on PATH and use `git xet --help`.
 
 | Command | Contract for subsequent implementation PRs |
 | --- | --- |
-| `install [--local \| --system]` | Register the required `xet` filter and the Git LFS transfer agent; default scope is global. `--local` also installs the pre-push hook. |
+| `install [--local \| --system]` | Register the required `xet` filter and the Git LFS transfer agent; default scope is global. |
 | `uninstall [--local \| --system \| --all]` | Remove the xet filter section and the Git LFS transfer agent configuration; default scope is global. `--local` also removes the pre-push hook. |
 | `clone <git-clone-args...>` | Run `git clone`; for a repository that uses the `xet` filter, also register the filter and pre-push hook locally and download and reconstruct its Xet files as `pull` does. |
 | `fetch [remote] [revision]` | Download the Xet files of a local revision (default HEAD) into the repository's cache, skipping files already cached; do not fetch Git refs or change the worktree. |
@@ -133,7 +133,7 @@ pointer files unchanged even without a global installation. Git starts the filte
 only for a repository whose attributes use it, and the filter reports that
 worktree's location; this includes submodules checked out with
 `--recurse-submodules`. Clone then sets up each reported worktree: it registers the
-filter and the pre-push hook there, as `git xet install --local` does, and downloads
+filter there, as `git xet install --local` does, installs the pre-push hook, and downloads
 and reconstructs its Xet files as `pull` does. If that fails, the pointer checkout
 stays in place and clone lists the worktrees to retry with `git xet install --local`
 and `git xet pull`. A repository that does not use the filter,

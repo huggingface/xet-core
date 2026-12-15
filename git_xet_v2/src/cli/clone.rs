@@ -7,8 +7,8 @@
 //! repository whose attributes use it, and the filter then reports that worktree's location. This
 //! includes submodules checked out with `--recurse-submodules`, which may use the filter whether or
 //! not the clone itself does. Once `git clone` succeeds, clone sets up each reported worktree by
-//! running `git xet install --local`, which registers the filter and the pre-push hook, and
-//! `git xet pull` there. A repository that does not use the filter, or a clone that checks nothing
+//! registering the filter there as `git xet install --local` does, installing the pre-push hook, and
+//! running `git xet pull`. A repository that does not use the filter, or a clone that checks nothing
 //! out (such as `--no-checkout` or `--bare`), is left as `git clone` made it. A failed set-up leaves
 //! a pointer checkout, and clone lists the worktrees still to set up.
 use std::ffi::{OsStr, OsString};
@@ -58,6 +58,7 @@ pub(super) fn run(git_args: &[OsString]) -> Result<()> {
         let set_up = std::env::set_current_dir(&worktree)
             .map_err(GitXetError::from)
             .and_then(|()| install::local())
+            .and_then(|()| install::hook())
             .and_then(|()| pull::run(None, false));
         if let Err(error) = set_up {
             eprintln!("{GIT_XET_PROGRAM}: {}: {error}", worktree.display());

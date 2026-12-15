@@ -98,6 +98,18 @@ impl Command {
         clone.git_args = args[start..].to_vec();
     }
 
+    /// The command's name on the command line.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Command::Clone(_) => "clone",
+            Command::Fetch(_) => "fetch",
+            Command::Checkout(_) => "checkout",
+            Command::Pull(_) => "pull",
+            Command::FilterProcess(_) => "filter-process",
+            Command::PrePush(_) => "pre-push",
+        }
+    }
+
     /// Executes the command.
     pub fn run(self) -> Result<()> {
         match self {
@@ -131,6 +143,21 @@ mod tests {
     fn cli_definition_is_valid() {
         use clap::CommandFactory;
         TestApp::command().debug_assert();
+    }
+
+    #[test]
+    fn name_matches_command_line() {
+        for (name, rest) in [
+            ("clone", &["url"][..]),
+            ("fetch", &[]),
+            ("checkout", &[]),
+            ("pull", &[]),
+            ("filter-process", &[]),
+            ("pre-push", &["origin", "url"]),
+        ] {
+            let app = TestApp::try_parse_from(args(&[&["git-xet", name][..], rest].concat())).unwrap();
+            assert_eq!(app.command.name(), name);
+        }
     }
 
     #[test]

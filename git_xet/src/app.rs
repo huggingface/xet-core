@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use xet_agent::XetAgent;
 
-use crate::constants::{CURRENT_VERSION, GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM};
+use crate::constants::{CURRENT_VERSION, GIT_XET_PROGRAM};
 use crate::errors::Result;
 use crate::lfs_agent_protocol::lfs_protocol_loop;
 
@@ -15,16 +15,13 @@ mod xet_agent;
 #[derive(Subcommand, Debug)]
 #[non_exhaustive]
 enum Command {
-    /// Install this program as the "xet" Git filter and a LFS custom transfer agent; --local also installs
-    /// the pre-push hook.
+    /// Register git-xet as the "xet" Git filter and as a Git LFS custom transfer agent.
     #[clap(long_about = r#"Perform the following actions to register Git-Xet:
 
 Set up the required "xet" process filter under "filter.xet" in global Git
 config with the below values
     process = git-xet filter-process --smudge-passthrough
     required = true
-With "--local", also install the repository's pre-push hook, which uploads
-Xet data when you push. An existing pre-push hook is left unchanged.
 
 Set up the "xet" transfer agent under the name "lfs.customtransfer.xet" in
 global Git config with the below values
@@ -36,7 +33,7 @@ If "--concurrency" is specified, set "lfs.concurrenttransfers" in the global
 Git config to this number."#)]
     Install(InstallArg),
 
-    /// Remove the "xet" Git filter and the custom transfer agent configuration for this program.
+    /// Remove git-xet's "xet" Git filter and Git LFS custom transfer agent configuration.
     #[clap(long_about = r#"Perform the following actions to unregister Git-Xet:
 
 Remove "filter.xet" entirely from the global Git config. With "--local", also
@@ -49,6 +46,7 @@ Remove "lfs.concurrenttransfers" from the global Git config."#)]
 
     /// Run this program as a LFS custom transfer agent. This is not meant
     /// to be used directly by users, but instead to be invoked by git-lfs.
+    #[command(hide = true)]
     Transfer,
 
     /// Start tracking the given patterns(s) through Git LFS. This directly
@@ -76,10 +74,6 @@ struct InstallArg {
     #[clap(long)]
     local: bool,
 
-    /// The path to the repository. This argument only applies when "--local" is specified.
-    #[clap(long)]
-    path: Option<PathBuf>,
-
     /// The number of concurrent LFS uploads/downloads. Default 8.
     #[clap(long)]
     concurrency: Option<u32>,
@@ -101,10 +95,6 @@ struct UninstallArg {
     /// from the local repository's git config, instead of the global git config (~/.gitconfig).
     #[clap(long)]
     local: bool,
-
-    /// The path to the repository. This argument only applies when "--local" is specified.
-    #[clap(long)]
-    path: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -149,8 +139,8 @@ struct CliOverrides {
 /// For more details, see https://github.com/git-lfs/git-lfs/blob/main/docs/api/batch.md and
 /// https://github.com/git-lfs/git-lfs/blob/main/docs/custom-transfers.md.
 #[derive(Parser, Debug)]
-#[clap(name = GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM, version = CURRENT_VERSION, propagate_version = true, verbatim_doc_comment)]
-pub struct XetAgentApp {
+#[clap(name = GIT_XET_PROGRAM, version = CURRENT_VERSION, propagate_version = true, verbatim_doc_comment)]
+pub struct GitXetApp {
     #[clap(flatten)]
     overrides: CliOverrides,
 
@@ -158,7 +148,7 @@ pub struct XetAgentApp {
     command: Command,
 }
 
-impl XetAgentApp {
+impl GitXetApp {
     /// Parses process arguments, printing Clap help/version or usage errors as appropriate.
     pub fn parse_args() -> Self {
         Self::try_parse_args_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
@@ -199,7 +189,7 @@ impl Command {
             Command::Uninstall(_) => "uninstall",
             Command::Transfer => "transfer",
             Command::Track(_) => "track",
-            Command::Xet(_) => "xet",
+            Command::Xet(command) => command.name(),
             #[cfg(feature = "git-xet-for-integration-test")]
             Command::RunAny(_) => "runany",
         }
@@ -222,19 +212,15 @@ fn install_command(args: InstallArg) -> Result<()> {
     if args.system {
         git_xet_v2::install::system()?;
         install::system(args.concurrency)?;
-        println!("{} installed to system config!", GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM);
+        println!("{} installed to system config!", GIT_XET_PROGRAM);
     } else if args.local {
-        // The filter set-up works on the repository Git selects for the current directory.
-        if let Some(path) = &args.path {
-            std::env::set_current_dir(path)?;
-        }
         git_xet_v2::install::local()?;
-        install::local(None, args.concurrency)?;
-        println!("{} installed to local repository config!", GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM);
+        install::local(args.concurrency)?;
+        println!("{} installed to local repository config!", GIT_XET_PROGRAM);
     } else {
         git_xet_v2::install::global()?;
         install::global(args.concurrency)?;
-        println!("{} installed to global config!", GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM);
+        println!("{} installed to global config!", GIT_XET_PROGRAM);
     }
 
     Ok(())
@@ -246,32 +232,19 @@ fn uninstall_command(args: UninstallArg) -> Result<()> {
         return Ok(());
     }
 
-    // Each step is attempted even if the filter's removal fails, and the first error is returned.
-    if args.system {
-        let filter = git_xet_v2::uninstall::system();
-        uninstall::system()?;
-        filter?;
-        println!("{} uninstalled from system config!", GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM);
+    // Both removals are attempted, even if the first fails; the V2 filter removal's error is reported first.
+    let (v2_ret, v1_ret, scope) = if args.system {
+        (git_xet_v2::uninstall::system(), uninstall::system(), "system config")
     } else if args.local {
-        // The filter removal works on the repository Git selects for the current directory.
-        if let Some(path) = &args.path {
-            std::env::set_current_dir(path)?;
-        }
-        let filter = git_xet_v2::uninstall::local();
-        uninstall::local(None)?;
-        filter?;
-        println!("{} uninstalled from local repository config!", GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM);
+        (git_xet_v2::uninstall::local(), uninstall::local(), "local repository config")
     } else if args.all {
-        let filter = git_xet_v2::uninstall::all();
-        uninstall::all()?;
-        filter?;
-        println!("{} uninstalled from all config!", GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM);
+        (git_xet_v2::uninstall::all(), uninstall::all(), "all config")
     } else {
-        let filter = git_xet_v2::uninstall::global();
-        uninstall::global()?;
-        filter?;
-        println!("{} uninstalled from global config!", GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM);
-    }
+        (git_xet_v2::uninstall::global(), uninstall::global(), "global config")
+    };
+    v2_ret?;
+    v1_ret?;
+    println!("{GIT_XET_PROGRAM} uninstalled from {scope}!");
 
     Ok(())
 }
@@ -313,9 +286,11 @@ mod tests {
         v.iter().map(OsString::from).collect()
     }
 
+    // Clap checks the command definition at run time, and only for the subcommand being run. This checks the whole
+    // tree, such as duplicate names from the flattened git_xet_v2 commands or duplicate flags, which compile fine.
     #[test]
     fn cli_definition_is_valid() {
-        XetAgentApp::command().debug_assert();
+        GitXetApp::command().debug_assert();
     }
 
     // Git receives clone's arguments unchanged, including an initial `--`, after any git-xet options.
@@ -326,7 +301,7 @@ mod tests {
             &["git-xet", "-vv", "--log", "clone", "clone"],
         ] {
             for tail in [&["--", "-weird", "dir"][..], &["--depth", "1", "url", "dir"]] {
-                let app = XetAgentApp::try_parse_args_from(args(&[head, tail].concat())).unwrap();
+                let app = GitXetApp::try_parse_args_from(args(&[head, tail].concat())).unwrap();
                 let Command::Xet(command) = app.command else {
                     panic!("expected clone")
                 };

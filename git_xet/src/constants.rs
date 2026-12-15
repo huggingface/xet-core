@@ -1,6 +1,6 @@
 // Naming convention
 pub const GIT_LFS_CUSTOM_TRANSFER_AGENT_NAME: &str = "xet";
-pub const GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM: &str = "git-xet";
+pub use git_xet_v2::GIT_XET_PROGRAM;
 
 // The current version of executable
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");

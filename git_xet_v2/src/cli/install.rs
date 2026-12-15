@@ -38,8 +38,7 @@ pub fn global() -> Result<()> {
     install_impl(ConfigLocation::Global)
 }
 
-/// Registers the required `xet` filter in the Git config of the repository Git selects for the current directory. Also
-/// installs the repository's pre-push hook.
+/// Registers the required `xet` filter in the Git config of the repository Git selects for the current directory.
 pub fn local() -> Result<()> {
     install_impl(ConfigLocation::Local)
 }
@@ -63,13 +62,15 @@ fn install_impl(location: ConfigLocation) -> Result<()> {
         run_git_captured(&wd, "config", [loc_profile, PROCESS_KEY, PROCESS])?;
     }
 
-    // Hooks are per repository. The filter also installs the hook when it first stages a file.
-    if matches!(location, ConfigLocation::Local)
-        && let Some(notice) = ensure_installed(&wd)?.foreign_hook_notice()
-    {
+    Ok(())
+}
+
+/// Installs the pre-push hook of the repository Git selects for the current directory. Only Xet pointer repositories
+/// need it, so `install` leaves it to `clone` and to the filter, which installs it when it first stages a file.
+pub(super) fn hook() -> Result<()> {
+    if let Some(notice) = ensure_installed(&std::env::current_dir()?)?.foreign_hook_notice() {
         println!("{GIT_XET_PROGRAM}: {notice}");
     }
-
     Ok(())
 }
 
@@ -111,6 +112,8 @@ mod tests {
         let before = fs::read(repo.common_dir()?.join("config"))?;
         local()?;
         assert_eq!(fs::read(repo.common_dir()?.join("config"))?, before);
+        // Only Xet pointer repositories need the hook, so install leaves it to clone and the filter.
+        assert!(!repo.common_dir()?.join("hooks/pre-push").exists());
         Ok(())
     }
 
