@@ -60,6 +60,7 @@ const UPLOAD_KEYS: &[&str] = &[
     "grant_xorb_upload_ms",
     "ingest_ms",
     "logical_throughput_bps",
+    "memory_limit_bytes",
     "n_files",
     "new_bytes",
     "new_chunks",
@@ -69,9 +70,12 @@ const UPLOAD_KEYS: &[&str] = &[
     "schema_version",
     "seq",
     "shard_bytes_uploaded",
+    "shard_cache_bytes",
+    "shard_cache_limit_bytes",
     "shard_validation_entries",
     "shards_completed",
     "shards_total",
+    "system_memory_bytes",
     "terminal",
     "throughput_bps",
     "total_bytes",
@@ -175,6 +179,37 @@ async fn test_upload_emits_one_terminal_document() {
     assert_eq!(metrics["grant_fallback_count"], 0);
     assert_eq!(metrics["grant_unreachable_count"], 0);
     assert!(metrics["endpoint_host"].as_str().unwrap().starts_with("127.0.0.1"));
+}
+
+/// The shard cache size is measured when a session starts, so a second upload sees the shard the first one exported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
+async fn test_upload_reports_shard_cache_and_memory() {
+    let env = TestEnvironment::new().await;
+
+    let first = FileUploadSession::new(env.config.clone()).await.unwrap();
+    upload_bytes(&first, "a.bin", &vec![0xAB; 64 * 1024]).await;
+    first.finalize().await.unwrap();
+
+    let second = FileUploadSession::new(env.config.clone()).await.unwrap();
+    upload_bytes(&second, "b.bin", &vec![0xCD; 32 * 1024]).await;
+    second.finalize().await.unwrap();
+
+    let docs = env.telemetry_docs();
+    assert_eq!(docs.len(), 2, "expected one terminal document per session, got {docs:#?}");
+    let (first, second) = (&docs[0]["metrics"], &docs[1]["metrics"]);
+
+    assert_eq!(first["shard_cache_bytes"], 0, "the cache starts empty");
+    assert!(second["shard_cache_bytes"].as_u64().unwrap() > 0, "the first upload's shard is now cached");
+    let limit = env.config.ctx.config.shard.cache_size_limit.as_u64();
+    assert_eq!(first["shard_cache_limit_bytes"], limit);
+    assert_eq!(second["shard_cache_limit_bytes"], limit);
+
+    for metrics in [first, second] {
+        assert!(metrics["system_memory_bytes"].as_u64().unwrap() > 0);
+        assert!(metrics["memory_limit_bytes"].is_u64());
+        assert_eq!(metrics["schema_version"], 3);
+    }
 }
 
 /// With the grant API off, every xorb falls back to `POST /v1/xorbs` and is counted there.
