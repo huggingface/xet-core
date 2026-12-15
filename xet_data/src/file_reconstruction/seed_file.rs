@@ -137,12 +137,6 @@ impl SeedFile {
         }))
     }
 
-    /// Whether `other` is an open handle to this seed file, including through links.
-    pub(crate) fn is_same_file(&self, other: &File) -> bool {
-        let handle = |file: &File| file.try_clone().and_then(same_file::Handle::from_file);
-        matches!((handle(&self.file), handle(other)), (Ok(seed), Ok(other)) if seed == other)
-    }
-
     /// Splits a file's reconstruction into byte ranges read from this seed and byte ranges to
     /// download, at chunk granularity. Within each term, the leading and trailing chunks held
     /// by the seed are read from it; the chunks between them are downloaded.

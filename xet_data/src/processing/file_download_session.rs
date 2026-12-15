@@ -401,8 +401,12 @@ impl FileDownloadSession {
     /// The new file's reconstruction is split, chunk by chunk, into byte ranges held by the
     /// seed and byte ranges that are not. Seed ranges are read from disk and verified against
     /// their chunk hashes while the other ranges download. Seed ranges that fail verification
-    /// are downloaded afterwards. When CAS does not know the seed, the seed cannot be read, or
-    /// it is the destination itself, the whole file is downloaded.
+    /// are downloaded afterwards. When CAS does not know the seed or the seed cannot be read, the
+    /// whole file is downloaded. A destination that is the seed itself is rejected.
+    ///
+    /// The destination is written in place, through one handle; callers that need an atomic
+    /// replacement download to a temporary path and rename it. Once the returned future is
+    /// dropped, seed work stops at the next segment, so at most one segment write may still land.
     ///
     /// Returns the id, the bytes written, and the bytes read from the seed.
     #[instrument(skip_all, name = "FileDownloadSession::download_file_with_seed", fields(hash = file_info.hash()))]
@@ -427,22 +431,31 @@ impl FileDownloadSession {
     ) -> Result<(u64, u64)> {
         // Open the destination once, without truncating it, and write every byte through this
         // handle, so that a change of the path during the download cannot redirect the writes.
-        let out = {
-            let write_path = write_path.to_path_buf();
+        // Compare it with the seed before anything is written to it.
+        let (out, dest_is_seed) = {
+            let (write_path, seed_path) = (write_path.to_path_buf(), seed_path.to_path_buf());
             self.ctx
                 .runtime
                 .spawn_blocking(move || {
                     if let Some(parent) = write_path.parent() {
                         std::fs::create_dir_all(parent)?;
                     }
-                    std::fs::OpenOptions::new()
+                    let out = std::fs::OpenOptions::new()
                         .write(true)
                         .create(true)
                         .truncate(false)
-                        .open(&write_path)
+                        .open(&write_path)?;
+                    let dest_is_seed = is_same_file_as_path(&out, &seed_path);
+                    Ok::<_, std::io::Error>((out, dest_is_seed))
                 })
                 .await??
         };
+        if dest_is_seed {
+            return Err(DataError::ParameterError(format!(
+                "download destination {} is the seed file",
+                write_path.display()
+            )));
+        }
         let out = Arc::new(out);
 
         // Blocking seed work checks this flag, so it stops when the download is cancelled or fails.
@@ -450,10 +463,6 @@ impl FileDownloadSession {
         let _cancel_on_drop = CancelOnDrop(cancelled.clone());
 
         let seed = match SeedFile::open(&self.ctx, self.client.as_ref(), seed_path, cancelled).await {
-            Ok(Some(seed)) if seed.is_same_file(&out) => {
-                tracing::warn!(seed = %seed_path.display(), "Seed file is the destination; ignoring it");
-                None
-            },
             Ok(seed) => seed,
             Err(err @ FileReconstructionError::RuntimeError(_)) => return Err(err.into()),
             Err(err) => {
@@ -533,6 +542,14 @@ impl FileDownloadSession {
             position: 0,
         };
         let n_bytes = reconstructor.reconstruct_to_writer(writer).await?;
+        if let Some(expected_size) = file_info.file_size()
+            && n_bytes != expected_size
+        {
+            return Err(DataError::SizeMismatch {
+                expected: expected_size,
+                actual: n_bytes,
+            });
+        }
         out.set_len(n_bytes)?;
         Ok(n_bytes)
     }
@@ -784,6 +801,28 @@ fn merge_adjacent(ranges: Vec<FileRange>) -> Vec<FileRange> {
         }
     }
     merged
+}
+
+/// Whether the open `file` is the file at `path`, including through links. Compares metadata
+/// without opening `path`, so it also detects a seed that cannot be read.
+#[cfg(not(target_family = "wasm"))]
+fn is_same_file_as_path(file: &File, path: &Path) -> bool {
+    let (Ok(file_meta), Ok(path_meta)) = (file.metadata(), std::fs::metadata(path)) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        file_meta.dev() == path_meta.dev() && file_meta.ino() == path_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file_meta, path_meta);
+        match (file.try_clone().and_then(same_file::Handle::from_file), same_file::Handle::from_path(path)) {
+            (Ok(file), Ok(path)) => file == path,
+            _ => false,
+        }
+    }
 }
 
 /// Sets a flag when dropped, so that blocking work started for a download stops with it.
