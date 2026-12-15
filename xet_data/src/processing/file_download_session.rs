@@ -425,26 +425,71 @@ impl FileDownloadSession {
         write_path: &Path,
         seed_path: &Path,
     ) -> Result<(u64, u64)> {
-        if is_same_file(write_path, seed_path) {
+        let (dest_is_seed, dest_permissions) = {
+            let (write_path, seed_path) = (write_path.to_path_buf(), seed_path.to_path_buf());
+            self.ctx
+                .runtime
+                .spawn_blocking(move || {
+                    let dest_is_seed = matches!(
+                        (same_file::Handle::from_path(&write_path), same_file::Handle::from_path(&seed_path)),
+                        (Ok(dest), Ok(seed)) if dest == seed
+                    );
+                    (dest_is_seed, std::fs::metadata(&write_path).ok().map(|m| m.permissions()))
+                })
+                .await?
+        };
+        if dest_is_seed {
             return Err(DataError::ParameterError(format!(
-                "download destination {} is, or cannot be told apart from, the seed file",
+                "download destination {} is the seed file",
                 write_path.display()
             )));
         }
+
+        // Every path below writes to a temporary file next to the destination, then renames it over
+        // the destination at the end. So the seed is never written to, even if the destination path
+        // changes to point to it, and a failed or cancelled download leaves the destination as is.
+        let dir = write_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        std::fs::create_dir_all(dir)?;
+        let out = Arc::new(tempfile::NamedTempFile::new_in(dir)?);
 
         // Blocking seed work checks this flag, so it stops when the download is cancelled or fails.
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel_on_drop = CancelOnDrop(cancelled.clone());
 
-        let seed = match SeedFile::open(&self.ctx, self.client.as_ref(), seed_path, cancelled.clone()).await {
-            Ok(Some(seed)) => Arc::new(seed),
-            Ok(None) => return self.download_file_without_seed(id, file_info, write_path).await,
+        let (file_size, seed_bytes) = match SeedFile::open(&self.ctx, self.client.as_ref(), seed_path, cancelled).await
+        {
+            Ok(Some(seed)) => self.download_with_seed(id, file_info, write_path, Arc::new(seed), &out).await?,
+            Ok(None) => (self.download_file_without_seed(id, file_info, &out).await?, 0),
             Err(err @ FileReconstructionError::RuntimeError(_)) => return Err(err.into()),
             Err(err) => {
                 tracing::warn!(seed = %seed_path.display(), error = %err, "Cannot use seed file; ignoring it");
-                return self.download_file_without_seed(id, file_info, write_path).await;
+                (self.download_file_without_seed(id, file_info, &out).await?, 0)
             },
         };
+
+        let out = Arc::into_inner(out)
+            .ok_or_else(|| DataError::InternalError("seeded download output still in use".to_string()))?;
+        // Apply the destination's permissions only once every byte is written, so that a widely
+        // writable mode never applies to a file that is still being filled.
+        if let Some(permissions) = dest_permissions {
+            out.as_file().set_permissions(permissions)?;
+        }
+        out.persist(write_path).map_err(|err| DataError::IOError(err.error))?;
+        Ok((file_size, seed_bytes))
+    }
+
+    /// Fills `out` with the file, reading the chunks held by `seed` and downloading the rest.
+    async fn download_with_seed(
+        self: &Arc<Self>,
+        id: UniqueId,
+        file_info: &XetFileInfo,
+        write_path: &Path,
+        seed: Arc<SeedFile>,
+        out: &Arc<tempfile::NamedTempFile>,
+    ) -> Result<(u64, u64)> {
         let file_hash = file_info.merkle_hash()?;
         let reconstruction = self
             .client
@@ -461,20 +506,6 @@ impl FileDownloadSession {
             });
         }
         let segments = seed.plan(&reconstruction.terms);
-
-        // Write to a temporary file next to the destination and rename it at the end, so that every
-        // write goes to one open file, and a failed or cancelled download leaves the destination as is.
-        let dir = write_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        std::fs::create_dir_all(dir)?;
-        let mut builder = tempfile::Builder::new();
-        // Keep the destination's permissions, or the seed's for a new file, as a plain write would.
-        if let Ok(metadata) = std::fs::metadata(write_path).or_else(|_| std::fs::metadata(seed_path)) {
-            builder.permissions(metadata.permissions());
-        }
-        let out = Arc::new(builder.tempfile_in(dir)?);
         out.as_file().set_len(file_size)?;
 
         // One progress item for the whole file. Seed bytes count toward it directly; each
@@ -494,25 +525,21 @@ impl FileDownloadSession {
                 .spawn_blocking(move || seed.write_segments(&segments, out.as_file(), &progress))
         };
         let (seed_writes, downloaded) =
-            tokio::join!(seed_writes, self.download_ranges(file_info, &out, &progress, downloads));
+            tokio::join!(seed_writes, self.download_ranges(file_info, out, &progress, downloads));
         let (seed_bytes, changed) = seed_writes??;
         downloaded?;
-        self.download_ranges(file_info, &out, &progress, changed).await?;
-
-        let out = Arc::into_inner(out)
-            .ok_or_else(|| DataError::InternalError("seeded download output still in use".to_string()))?;
-        out.persist(write_path).map_err(|err| DataError::IOError(err.error))?;
+        self.download_ranges(file_info, out, &progress, changed).await?;
         Ok((file_size, seed_bytes))
     }
 
+    /// Downloads the whole file into `out`, as a plain download would to its destination.
     async fn download_file_without_seed(
         &self,
         id: UniqueId,
         file_info: &XetFileInfo,
-        write_path: &Path,
-    ) -> Result<(u64, u64)> {
-        let n_bytes = self.download_file_verify_resumed(file_info, write_path, false, id).await?;
-        Ok((n_bytes, 0))
+        out: &tempfile::NamedTempFile,
+    ) -> Result<u64> {
+        self.download_file_verify_resumed(file_info, out.path(), false, id).await
     }
 
     /// Downloads byte ranges of a file into `out`, which already has the file's length, at most
@@ -762,17 +789,6 @@ fn merge_adjacent(ranges: Vec<FileRange>) -> Vec<FileRange> {
         }
     }
     merged
-}
-
-/// Whether `a` and `b` may name the same file, including through symbolic or hard links.
-#[cfg(not(target_family = "wasm"))]
-fn is_same_file(a: &Path, b: &Path) -> bool {
-    match (same_file::Handle::from_path(a), same_file::Handle::from_path(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        // Only a missing path is known not to be the other one: when an existing path cannot be
-        // opened, assume it may be the same file rather than risk writing over the seed.
-        (Ok(_), Err(err)) | (Err(err), Ok(_)) | (Err(err), Err(_)) => err.kind() != std::io::ErrorKind::NotFound,
-    }
 }
 
 /// Sets a flag when dropped, so that blocking work started for a download stops with it.

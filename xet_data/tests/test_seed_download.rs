@@ -70,12 +70,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(n, s.new.len() as u64);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = |path: &std::path::Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode(&out_path), mode(&s.seed_path), "a new file takes the seed's permissions");
-        }
         // Seed and downloaded ranges report under the file's own id, as one item.
         let item = session.item_report(id).unwrap();
         assert_eq!((item.total_bytes, item.bytes_completed), (n, n));
@@ -133,16 +127,17 @@ mod tests {
         assert!(session.download_file_with_seed(&s.new_info, &link, &s.seed_path).await.is_err());
         assert_eq!(fs::read(&s.seed_path).unwrap(), revisions().0);
 
-        // A seed that cannot be opened for reading cannot be told apart from the destination.
+        // A seed that cannot be read is ignored, and the destination is still written.
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&s.seed_path, fs::Permissions::from_mode(0o200)).unwrap();
+        let out_path = s.env.base_dir.join("out");
+        let (_id, _n, from_seed) = session
+            .download_file_with_seed(&s.new_info, &out_path, &s.seed_path)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&out_path).unwrap(), s.new);
         if fs::File::open(&s.seed_path).is_err() {
-            assert!(
-                session
-                    .download_file_with_seed(&s.new_info, &s.seed_path, &s.seed_path)
-                    .await
-                    .is_err()
-            );
+            assert_eq!(from_seed, 0);
         }
         fs::set_permissions(&s.seed_path, fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(fs::read(&s.seed_path).unwrap(), revisions().0);
@@ -162,6 +157,19 @@ mod tests {
         assert!(session.download_file_with_seed(&wrong, &out_path, &s.seed_path).await.is_err());
 
         assert_eq!(fs::read(&out_path).unwrap(), b"previous content");
+
+        // A successful download replaces the destination and keeps its permissions.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&out_path, fs::Permissions::from_mode(0o640)).unwrap();
+            session
+                .download_file_with_seed(&s.new_info, &out_path, &s.seed_path)
+                .await
+                .unwrap();
+            assert_eq!(fs::read(&out_path).unwrap(), s.new);
+            assert_eq!(fs::metadata(&out_path).unwrap().permissions().mode() & 0o777, 0o640);
+        }
         assert_eq!(fs::read_dir(&out_dir).unwrap().count(), 1, "no temporary file is left behind");
     }
 }

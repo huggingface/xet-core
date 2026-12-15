@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -260,7 +261,10 @@ async fn chunk_file_parallel(
                 }
                 let file_size = metadata.len() as usize;
                 let mut bounds = find_partitions(
-                    &mut &file,
+                    &mut CancellableReader {
+                        file: &file,
+                        cancelled: &cancelled,
+                    },
                     file_size,
                     *crate::deduplication::constants::TARGET_CHUNK_SIZE,
                     MIN_PARTITION_SIZE,
@@ -276,12 +280,13 @@ async fn chunk_file_parallel(
 
     let block_size = *ctx.config.data.ingestion_block_size as usize;
     // Bound the workers by the file ingestion limit, which also bounds upload hashing, so that
-    // concurrent seeds share one limit on threads and buffers. A limit of 0 still makes progress.
-    let semaphore = if ctx.config.data.max_concurrent_file_ingestion == 0 {
-        Arc::new(tokio::sync::Semaphore::new(1))
-    } else {
-        ctx.common.file_ingestion_semaphore.clone()
-    };
+    // concurrent seeds share one limit on threads and buffers.
+    if ctx.config.data.max_concurrent_file_ingestion == 0 {
+        return Err(FileReconstructionError::ConfigurationError(
+            "max_concurrent_file_ingestion is 0; cannot index a seed file".to_string(),
+        ));
+    }
+    let semaphore = ctx.common.file_ingestion_semaphore.clone();
     let mut parts = Vec::with_capacity(partitions.len());
     for (start, len) in partitions {
         check_cancelled(cancelled)?;
@@ -328,6 +333,27 @@ fn chunk_range(
         chunks.push((chunk.hash, chunk.data.len() as u32));
     }
     Ok(chunks)
+}
+
+/// A reader of a file that fails once `cancelled` is set, so that a long scan stops with the download.
+struct CancellableReader<'a> {
+    file: &'a File,
+    cancelled: &'a AtomicBool,
+}
+
+impl Read for CancellableReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("seeded download cancelled"));
+        }
+        self.file.read(buf)
+    }
+}
+
+impl Seek for CancellableReader<'_> {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(pos)
+    }
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
