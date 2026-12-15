@@ -72,7 +72,8 @@ impl Segment {
 }
 
 /// The output file of a seeded download. Every write checks a closed flag, so that once
-/// [`Self::close`] is called no new write starts, even from blocking work still running.
+/// [`Self::close`] is called no new write starts, even from blocking work still running. A write
+/// already started still completes, like the writer thread of a plain download.
 pub(crate) struct GatedFile {
     file: File,
     closed: Arc<AtomicBool>,
@@ -96,7 +97,7 @@ impl GatedFile {
     }
 
     /// Refuses every later write. Does not wait: it runs on async workers when a download is
-    /// dropped. A write already past its check completes, writing the same bytes it would have.
+    /// dropped.
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::Release);
     }
@@ -125,13 +126,16 @@ impl SeedFile {
     ///
     /// Chunking stops with an error once `cancelled` is set; the same flag stops
     /// [`Self::write_segments`].
+    ///
+    /// Fails with [`FileReconstructionError::SeedIsDestination`] when the opened seed is `out`.
     pub(crate) async fn open(
         ctx: &XetContext,
         client: &dyn Client,
         path: &Path,
-        cancelled: Arc<AtomicBool>,
+        out: &Arc<GatedFile>,
     ) -> Result<Option<Self>> {
-        let (file, local_chunks) = chunk_file_parallel(ctx, path, &cancelled).await?;
+        let cancelled = out.closed_flag();
+        let (file, local_chunks) = chunk_file_parallel(ctx, path, out).await?;
         let hashes: Vec<(MerkleHash, u64)> = local_chunks.iter().map(|(hash, len)| (*hash, *len as u64)).collect();
         let local_hash = file_hash(&hashes);
 
@@ -173,12 +177,6 @@ impl SeedFile {
             chunks,
             cancelled,
         }))
-    }
-
-    /// Whether `other` is an open handle to this seed file, including through links.
-    pub(crate) fn is_same_file(&self, other: &File) -> std::io::Result<bool> {
-        let handle = |file: &File| file.try_clone().and_then(same_file::Handle::from_file);
-        Ok(handle(&self.file)? == handle(other)?)
     }
 
     /// Splits a file's reconstruction into byte ranges read from this seed and byte ranges to
@@ -288,17 +286,23 @@ impl SeedFile {
 async fn chunk_file_parallel(
     ctx: &XetContext,
     path: &Path,
-    cancelled: &Arc<AtomicBool>,
+    out: &Arc<GatedFile>,
 ) -> Result<(File, Vec<(MerkleHash, u32)>)> {
     const MIN_PARTITION_SIZE: usize = 64 * 1024 * 1024;
     const PARTITION_SCAN_BYTES: usize = 1024 * 1024;
 
+    let cancelled = &out.closed_flag();
     let (file, partitions) = {
         let path = path.to_path_buf();
-        let cancelled = cancelled.clone();
+        let (cancelled, out) = (cancelled.clone(), out.clone());
         ctx.runtime
             .spawn_blocking(move || {
                 let file = open_regular_file(&path)?;
+                // Compare the file actually opened, so that a path that changed since an earlier
+                // check is still caught before anything is written.
+                if !matches!(is_same_open_file(&file, out.file()), Ok(false)) {
+                    return Err(FileReconstructionError::SeedIsDestination);
+                }
                 let file_size = file.metadata()?.len() as usize;
                 let mut bounds = find_partitions(
                     &mut CancellableReader {
@@ -413,6 +417,12 @@ impl Seek for CancellableReader<'_> {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
         self.file.seek(pos)
     }
+}
+
+/// Whether two open handles refer to the same file, including through links.
+fn is_same_open_file(a: &File, b: &File) -> std::io::Result<bool> {
+    let handle = |file: &File| file.try_clone().and_then(same_file::Handle::from_file);
+    Ok(handle(a)? == handle(b)?)
 }
 
 fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {

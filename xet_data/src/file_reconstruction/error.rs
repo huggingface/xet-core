@@ -35,6 +35,9 @@ pub enum FileReconstructionError {
 
     #[error("Runtime Error: {0}")]
     RuntimeError(Arc<xet_runtime::RuntimeError>),
+
+    #[error("The download destination is the seed file")]
+    SeedIsDestination,
 }
 
 pub type Result<T> = std::result::Result<T, FileReconstructionError>;

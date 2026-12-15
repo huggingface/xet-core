@@ -406,9 +406,9 @@ impl FileDownloadSession {
     /// whole file is downloaded.
     ///
     /// The destination is written in place, through one handle; callers that need an atomic
-    /// replacement download to a temporary path and rename it. When the destination may be the
-    /// seed itself, the seed is ignored and the file is downloaded to a new file that replaces
-    /// the destination once complete. No write lands once the returned future is dropped.
+    /// replacement download to a temporary path and rename it. The seed is never written to: a
+    /// destination that is, or cannot be told apart from, the seed is rejected before any write.
+    /// No write starts once the returned future is dropped.
     ///
     /// Returns the id, the bytes written, and the bytes read from the seed.
     #[instrument(skip_all, name = "FileDownloadSession::download_file_with_seed", fields(hash = file_info.hash()))]
@@ -453,30 +453,18 @@ impl FileDownloadSession {
                 .await??
         };
         if dest_may_be_seed {
-            // Writing in place would destroy the seed while the download may still fail, so
-            // download to a new file next to it and replace the destination once it is complete.
-            drop(out);
-            tracing::warn!(seed = %seed_path.display(), "Seed file may be the destination; ignoring it");
-            // Replace the file the destination resolves to, so that a link to it stays a link.
-            let target = std::fs::canonicalize(write_path)?;
-            let staged = tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new(".")))?;
-            let n_bytes = self.download_file_verify_resumed(file_info, staged.path(), false, id).await?;
-            staged.persist(&target).map_err(|err| DataError::IOError(err.error))?;
-            return Ok((n_bytes, 0));
+            return Err(dest_is_seed_error(write_path));
         }
 
         // Every write goes through this gate, so that once the download is dropped no write lands.
         let out = Arc::new(GatedFile::new(out));
         let _close_on_drop = CloseOnDrop(out.clone());
 
-        let seed = match SeedFile::open(&self.ctx, self.client.as_ref(), seed_path, out.closed_flag()).await {
-            Ok(Some(seed)) => match seed.is_same_file(out.file()) {
-                Ok(false) => Some(seed),
-                // The seed path changed since the check above and now names the destination; the
-                // destination is still untouched, so stop rather than overwrite the seed in place.
-                _ => return Err(dest_is_seed_error(write_path)),
-            },
-            Ok(None) => None,
+        let seed = match SeedFile::open(&self.ctx, self.client.as_ref(), seed_path, &out).await {
+            Ok(seed) => seed,
+            // The seed path changed since the check above and now names the destination; nothing
+            // was written yet, so stop rather than overwrite the seed.
+            Err(FileReconstructionError::SeedIsDestination) => return Err(dest_is_seed_error(write_path)),
             Err(err @ FileReconstructionError::RuntimeError(_)) => return Err(err.into()),
             Err(err) => {
                 tracing::warn!(seed = %seed_path.display(), error = %err, "Cannot use seed file; ignoring it");
@@ -851,7 +839,10 @@ fn may_be_same_file(file: &File, path: &Path) -> bool {
 
 #[cfg(not(target_family = "wasm"))]
 fn dest_is_seed_error(write_path: &Path) -> DataError {
-    DataError::ParameterError(format!("download destination {} became the seed file", write_path.display()))
+    DataError::ParameterError(format!(
+        "download destination {} is, or cannot be told apart from, the seed file",
+        write_path.display()
+    ))
 }
 
 /// Closes the gated output when dropped, so that it refuses every later write.

@@ -233,8 +233,8 @@ impl XetFileDownloadGroup {
     ///
     /// `seed_path` is typically an older revision of the same file. Each chunk read from it is
     /// verified against its hash. If CAS does not know the seed's content, or the seed changes on
-    /// disk, the missing parts are downloaded. When `dest_path` is the seed itself, the seed is
-    /// not used and is replaced by the new file once the download completes.
+    /// disk, the missing parts are downloaded. The seed is never modified: the download fails if
+    /// `dest_path` is the seed itself.
     pub async fn start_download_file_with_seed(
         &self,
         file_info: XetFileInfo,
