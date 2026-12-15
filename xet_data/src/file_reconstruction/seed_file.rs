@@ -7,9 +7,9 @@
 
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use tracing::{info, warn};
@@ -20,6 +20,7 @@ use xet_runtime::core::XetContext;
 
 use super::error::{FileReconstructionError, Result};
 use crate::deduplication::{Chunker, find_partitions};
+use crate::progress_tracking::ItemProgressUpdater;
 
 /// Position and hash of one chunk in the seed file.
 #[derive(Clone, Copy)]
@@ -31,7 +32,7 @@ struct SeedChunk {
 
 /// Where the bytes of one [`Segment`] come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SegmentSource {
+pub(crate) enum SegmentSource {
     /// Chunks `[chunk_start, chunk_end)` of a xorb, read from the seed file.
     Seed {
         xorb_hash: MerkleHash,
@@ -44,9 +45,9 @@ pub enum SegmentSource {
 
 /// A contiguous byte range of the file being downloaded, and where its bytes come from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Segment {
-    pub file_range: FileRange,
-    pub source: SegmentSource,
+pub(crate) struct Segment {
+    pub(crate) file_range: FileRange,
+    pub(crate) source: SegmentSource,
 }
 
 impl Segment {
@@ -60,29 +61,28 @@ impl Segment {
             },
         }
     }
+
+    fn download(start: u64, end: u64) -> Self {
+        Self {
+            file_range: FileRange::new(start, end),
+            source: SegmentSource::Download,
+        }
+    }
 }
 
 /// An older revision of a file on disk, indexed by (xorb hash, chunk index).
-pub struct SeedFile {
+pub(crate) struct SeedFile {
     path: PathBuf,
-    file: Arc<File>,
+    file: File,
     chunks: HashMap<(MerkleHash, u32), SeedChunk>,
-    bytes_served: AtomicU64,
 }
 
 impl SeedFile {
-    /// Chunks `path` locally and indexes its chunks with the file's reconstruction.
-    ///
-    /// When `expected_hash` is given, a file that does not hash to it is ignored. Without it,
-    /// the local hash is used: any file whose content CAS knows (for example a previous
-    /// revision of the same file) is a valid seed. Returns `Ok(None)` when the file cannot be
-    /// used, so the caller downloads without a seed.
-    pub async fn open(
-        ctx: &XetContext,
-        client: Arc<dyn Client>,
-        path: &Path,
-        expected_hash: Option<MerkleHash>,
-    ) -> Result<Option<Arc<Self>>> {
+    /// Chunks `path` locally and indexes its chunks with the reconstruction CAS holds for its
+    /// hash. Any file whose content CAS knows (for example a previous revision of the same file)
+    /// is a valid seed. Returns `Ok(None)` when CAS does not know the file, so the caller
+    /// downloads without a seed.
+    pub(crate) async fn open(ctx: &XetContext, client: &dyn Client, path: &Path) -> Result<Option<Self>> {
         let local_chunks = {
             let ctx = ctx.clone();
             let path = path.to_path_buf();
@@ -93,10 +93,6 @@ impl SeedFile {
         };
         let hashes: Vec<(MerkleHash, u64)> = local_chunks.iter().map(|(hash, len)| (*hash, *len as u64)).collect();
         let local_hash = file_hash(&hashes);
-        if expected_hash.is_some_and(|expected| expected != local_hash) {
-            warn!(seed = %path.display(), "Seed file does not match its expected hash; ignoring it");
-            return Ok(None);
-        }
 
         let reconstruction = match client.get_reconstruction(&local_hash, None).await {
             Ok(Some(reconstruction)) => reconstruction,
@@ -130,92 +126,18 @@ impl SeedFile {
 
         info!(seed = %path.display(), n_chunks = chunks.len(), "Seed file indexed");
 
-        Ok(Some(Arc::new(Self {
+        Ok(Some(Self {
             path: path.to_path_buf(),
-            file: Arc::new(File::open(path)?),
+            file: File::open(path)?,
             chunks,
-            bytes_served: AtomicU64::new(0),
-        })))
-    }
-
-    /// Reads chunks `[chunk_start, chunk_end)` of `xorb_hash` from the seed and checks each
-    /// chunk hash. Returns `None` if a chunk is missing or does not match (the file changed
-    /// on disk).
-    pub async fn read(
-        self: &Arc<Self>,
-        xorb_hash: MerkleHash,
-        chunk_start: u32,
-        chunk_end: u32,
-    ) -> Result<Option<Bytes>> {
-        let mut wanted = Vec::with_capacity((chunk_end - chunk_start) as usize);
-        for idx in chunk_start..chunk_end {
-            let Some(chunk) = self.chunks.get(&(xorb_hash, idx)) else {
-                return Ok(None);
-            };
-            wanted.push(*chunk);
-        }
-
-        let seed = self.clone();
-        let data = tokio::task::spawn_blocking(move || seed.read_verified(&wanted)).await??;
-        if let Some(data) = &data {
-            self.bytes_served.fetch_add(data.len() as u64, Ordering::Relaxed);
-        }
-        Ok(data)
-    }
-
-    fn read_verified(&self, wanted: &[SeedChunk]) -> Result<Option<Bytes>> {
-        let (Some(first), Some(last)) = (wanted.first(), wanted.last()) else {
-            return Ok(Some(Bytes::new()));
-        };
-        // Chunks of one term are contiguous in the seed when the term was also contiguous in
-        // the old revision; otherwise read them one run at a time.
-        let span = (last.file_offset + last.len as u64 - first.file_offset) as usize;
-        let total: usize = wanted.iter().map(|c| c.len as usize).sum();
-        let mut data = Vec::with_capacity(total);
-        if span == total {
-            data.resize(total, 0);
-            read_exact_at(&self.file, &mut data, first.file_offset)?;
-        } else {
-            for chunk in wanted {
-                let pos = data.len();
-                data.resize(pos + chunk.len as usize, 0);
-                read_exact_at(&self.file, &mut data[pos..], chunk.file_offset)?;
-            }
-        }
-
-        let mut pos = 0;
-        for chunk in wanted {
-            let end = pos + chunk.len as usize;
-            if compute_data_hash(&data[pos..end]) != chunk.hash {
-                warn!(seed = %self.path.display(), "Seed file changed on disk; falling back to CAS");
-                return Ok(None);
-            }
-            pos = end;
-        }
-
-        Ok(Some(Bytes::from(data)))
+        }))
     }
 
     /// Splits a file's reconstruction into byte ranges read from this seed and byte ranges to
     /// download, at chunk granularity. Within each term, the leading and trailing chunks held
-    /// by the seed are read from it; the chunks between them are downloaded. Adjacent download
-    /// ranges are merged.
-    pub fn plan(&self, terms: &[XorbReconstructionTerm]) -> Vec<Segment> {
-        let mut segments: Vec<Segment> = Vec::new();
-        let mut push = |segment: Segment| {
-            if segment.file_range.start == segment.file_range.end {
-                return;
-            }
-            if let (Some(last), SegmentSource::Download) = (segments.last_mut(), &segment.source)
-                && matches!(last.source, SegmentSource::Download)
-                && last.file_range.end == segment.file_range.start
-            {
-                last.file_range.end = segment.file_range.end;
-                return;
-            }
-            segments.push(segment);
-        };
-
+    /// by the seed are read from it; the chunks between them are downloaded.
+    pub(crate) fn plan(&self, terms: &[XorbReconstructionTerm]) -> Vec<Segment> {
+        let mut segments = Vec::new();
         let mut offset = 0u64;
         for term in terms {
             let xorb_hash: MerkleHash = term.hash.into();
@@ -229,12 +151,6 @@ impl SeedFile {
                 head_end += 1;
                 head_bytes += len;
             }
-            if head_end == term.range.end && head_bytes == term.unpacked_length as u64 {
-                push(Segment::seed(offset, term_end, xorb_hash, term.range.start, term.range.end));
-                offset = term_end;
-                continue;
-            }
-
             let (mut tail_start, mut tail_bytes) = (term.range.end, 0u64);
             while tail_start > head_end
                 && let Some(len) = known(tail_start - 1)
@@ -245,20 +161,80 @@ impl SeedFile {
 
             let middle_start = offset + head_bytes;
             let middle_end = term_end - tail_bytes;
-            push(Segment::seed(offset, middle_start, xorb_hash, term.range.start, head_end));
-            push(Segment {
-                file_range: FileRange::new(middle_start, middle_end),
-                source: SegmentSource::Download,
-            });
-            push(Segment::seed(middle_end, term_end, xorb_hash, tail_start, term.range.end));
+            segments.extend([
+                Segment::seed(offset, middle_start, xorb_hash, term.range.start, head_end),
+                Segment::download(middle_start, middle_end),
+                Segment::seed(middle_end, term_end, xorb_hash, tail_start, term.range.end),
+            ]);
             offset = term_end;
         }
+        segments.retain(|s| s.file_range.start < s.file_range.end);
         segments
     }
 
-    /// Total bytes served from the seed so far.
-    pub fn bytes_served(&self) -> u64 {
-        self.bytes_served.load(Ordering::Relaxed)
+    /// Writes the seed segments of `segments` to `out` at their file offsets, and reports them
+    /// to `progress`. Returns the bytes written and the file ranges left to download: the
+    /// download segments, and the seed segments whose chunks changed on disk since indexing.
+    pub(crate) fn write_segments(
+        &self,
+        segments: &[Segment],
+        out: &File,
+        progress: &ItemProgressUpdater,
+    ) -> Result<(u64, Vec<FileRange>)> {
+        let mut seed_bytes = 0;
+        let mut downloads = Vec::new();
+        for segment in segments {
+            let range = segment.file_range;
+            if let SegmentSource::Seed {
+                xorb_hash,
+                chunk_start,
+                chunk_end,
+            } = segment.source
+                && let Some(data) = self.read_verified(xorb_hash, chunk_start, chunk_end)?
+            {
+                write_all_at(out, &data, range.start)?;
+                seed_bytes += range.end - range.start;
+                progress.update_item_size(seed_bytes, false);
+                progress.report_bytes_completed(range.end - range.start);
+            } else {
+                downloads.push(range);
+            }
+        }
+        progress.update_item_size(seed_bytes, true);
+        Ok((seed_bytes, downloads))
+    }
+
+    /// Reads chunks `[chunk_start, chunk_end)` of `xorb_hash` from the seed and checks each
+    /// chunk hash. Returns `None` if a chunk is not indexed, or if the file changed on disk.
+    fn read_verified(&self, xorb_hash: MerkleHash, chunk_start: u32, chunk_end: u32) -> Result<Option<Bytes>> {
+        let mut wanted = Vec::with_capacity((chunk_end - chunk_start) as usize);
+        for idx in chunk_start..chunk_end {
+            let Some(chunk) = self.chunks.get(&(xorb_hash, idx)) else {
+                return Ok(None);
+            };
+            wanted.push(*chunk);
+        }
+
+        let mut data = vec![0u8; wanted.iter().map(|c| c.len as usize).sum()];
+        let mut pos = 0;
+        for chunk in &wanted {
+            let buf = &mut data[pos..pos + chunk.len as usize];
+            match read_exact_at(&self.file, buf, chunk.file_offset) {
+                Ok(()) => {},
+                Err(err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(self.changed_on_disk()),
+                Err(err) => return Err(err.into()),
+            }
+            if compute_data_hash(buf) != chunk.hash {
+                return Ok(self.changed_on_disk());
+            }
+            pos += chunk.len as usize;
+        }
+        Ok(Some(Bytes::from(data)))
+    }
+
+    fn changed_on_disk<T>(&self) -> Option<T> {
+        warn!(seed = %self.path.display(), "Seed file changed on disk; falling back to CAS");
+        None
     }
 }
 
@@ -268,47 +244,69 @@ fn chunk_file_parallel(ctx: &XetContext, path: &Path) -> Result<Vec<(MerkleHash,
     const MIN_PARTITION_SIZE: usize = 64 * 1024 * 1024;
     const PARTITION_SCAN_BYTES: usize = 1024 * 1024;
 
-    let file_size = std::fs::metadata(path)?.len() as usize;
-    let mut partitions = find_partitions(
-        &mut File::open(path)?,
+    let file = File::open(path)?;
+    let file_size = file.metadata()?.len() as usize;
+    let mut bounds = find_partitions(
+        &mut &file,
         file_size,
         *crate::deduplication::constants::TARGET_CHUNK_SIZE,
         MIN_PARTITION_SIZE,
         PARTITION_SCAN_BYTES,
     )?;
-    partitions.push(file_size);
+    bounds.push(file_size);
+    let partitions: Vec<(u64, usize)> = bounds.windows(2).map(|b| (b[0] as u64, b[1] - b[0])).collect();
 
+    // A bounded set of workers takes partitions in turn, so a large seed does not start one
+    // thread and one buffer per partition.
+    let n_workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(partitions.len());
+    let block_size = *ctx.config.data.ingestion_block_size as usize;
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<Option<Vec<(MerkleHash, u32)>>> = vec![None; partitions.len()];
     std::thread::scope(|scope| {
-        let handles: Vec<_> = partitions
-            .windows(2)
-            .map(|bounds| {
-                let (start, end) = (bounds[0], bounds[1]);
-                scope.spawn(move || chunk_range(ctx, path, start as u64, end - start))
+        let workers: Vec<_> = (0..n_workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut buffer = vec![0u8; block_size];
+                    let mut done = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(start, len)) = partitions.get(idx) else {
+                            return Ok(done);
+                        };
+                        done.push((idx, chunk_range(ctx, &file, &mut buffer, start, len)?));
+                    }
+                })
             })
             .collect();
-        let mut chunks = Vec::new();
-        for handle in handles {
-            let part = handle
+        for worker in workers {
+            let done: Result<Vec<_>> = worker
                 .join()
-                .map_err(|_| FileReconstructionError::InternalError("seed chunking thread panicked".to_string()))??;
-            chunks.extend(part);
+                .map_err(|_| FileReconstructionError::InternalError("seed chunking thread panicked".to_string()))?;
+            for (idx, chunks) in done? {
+                results[idx] = Some(chunks);
+            }
         }
-        Ok(chunks)
-    })
+        Ok::<_, FileReconstructionError>(())
+    })?;
+    Ok(results.into_iter().flatten().flatten().collect())
 }
 
-fn chunk_range(ctx: &XetContext, path: &Path, start: u64, len: usize) -> Result<Vec<(MerkleHash, u32)>> {
-    const BLOCK_SIZE: usize = 8 * 1024 * 1024;
-
-    let file = File::open(path)?;
+fn chunk_range(
+    ctx: &XetContext,
+    file: &File,
+    buffer: &mut [u8],
+    start: u64,
+    len: usize,
+) -> Result<Vec<(MerkleHash, u32)>> {
     let mut chunker = Chunker::default();
     let mut chunks = Vec::new();
-    let mut buffer = vec![0u8; BLOCK_SIZE];
     let mut done = 0;
     while done < len {
         ctx.check_sigint_shutdown()?;
-        let n = BLOCK_SIZE.min(len - done);
-        read_exact_at(&file, &mut buffer[..n], start + done as u64)?;
+        let n = buffer.len().min(len - done);
+        read_exact_at(file, &mut buffer[..n], start + done as u64)?;
         done += n;
         for chunk in chunker.next_block(&buffer[..n], false) {
             chunks.push((chunk.hash, chunk.data.len() as u32));
@@ -338,6 +336,20 @@ fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> std::io::Result<()
     Ok(())
 }
 
+#[cfg(unix)]
+fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    std::os::unix::fs::FileExt::write_all_at(file, data, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    let mut done = 0;
+    while done < data.len() {
+        done += std::os::windows::fs::FileExt::seek_write(file, &data[done..], offset + done as u64)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use xet_client::cas_types::{ChunkRange, HexMerkleHash};
@@ -360,9 +372,8 @@ mod tests {
         }
         SeedFile {
             path: PathBuf::new(),
-            file: Arc::new(tempfile::tempfile().unwrap()),
+            file: tempfile::tempfile().unwrap(),
             chunks: map,
-            bytes_served: AtomicU64::new(0),
         }
     }
 
@@ -383,20 +394,42 @@ mod tests {
         let plan = seed.plan(&[term(a, 0, 4, 40), term(b, 0, 2, 20), term(a, 0, 2, 20)]);
 
         let seed_seg = |start, end, chunk_start, chunk_end| Segment::seed(start, end, a, chunk_start, chunk_end);
-        let download = |start, end| Segment {
-            file_range: FileRange::new(start, end),
-            source: SegmentSource::Download,
-        };
         assert_eq!(
             plan,
             vec![
                 seed_seg(0, 20, 0, 2),
-                // The missing chunk of the first term and the whole second term merge.
-                download(20, 30),
+                Segment::download(20, 30),
                 seed_seg(30, 40, 3, 4),
-                download(40, 60),
+                Segment::download(40, 60),
                 seed_seg(60, 80, 0, 2),
             ]
         );
+    }
+
+    #[test]
+    fn test_read_falls_back_when_seed_changes_on_disk() {
+        let data: Vec<u8> = (0..30u8).collect();
+        let xorb = MerkleHash::random_from_seed(3);
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, &data).unwrap();
+        let chunk = |idx: usize| SeedChunk {
+            file_offset: idx as u64 * 10,
+            len: 10,
+            hash: compute_data_hash(&data[idx * 10..idx * 10 + 10]),
+        };
+        let seed = SeedFile {
+            path: file.path().to_path_buf(),
+            file: File::open(file.path()).unwrap(),
+            chunks: (0..3).map(|idx| ((xorb, idx as u32), chunk(idx))).collect(),
+        };
+        assert_eq!(seed.read_verified(xorb, 0, 3).unwrap().unwrap(), data);
+        assert!(seed.read_verified(xorb, 2, 4).unwrap().is_none(), "chunk 3 is not indexed");
+
+        // A changed byte fails the hash check; a truncated file fails the read. Both fall back.
+        write_all_at(file.as_file(), &[0xFF], 15).unwrap();
+        assert!(seed.read_verified(xorb, 0, 3).unwrap().is_none());
+        assert!(seed.read_verified(xorb, 0, 1).unwrap().is_some());
+        file.as_file().set_len(25).unwrap();
+        assert!(seed.read_verified(xorb, 2, 3).unwrap().is_none());
     }
 }

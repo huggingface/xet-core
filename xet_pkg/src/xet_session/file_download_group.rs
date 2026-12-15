@@ -222,7 +222,7 @@ impl XetFileDownloadGroup {
         self.task_runtime
             .bridge_async("start_download_file", async move {
                 inner
-                    .start_download_file_to_path(file_info, dest_path, DownloadMode::from_resume(resume), &task_runtime)
+                    .start_download_file_to_path(file_info, dest_path, resume, None, &task_runtime)
                     .await
             })
             .await
@@ -252,7 +252,7 @@ impl XetFileDownloadGroup {
         self.task_runtime
             .bridge_async("start_download_file_with_seed", async move {
                 inner
-                    .start_download_file_to_path(file_info, dest_path, DownloadMode::Seed(seed_path), &task_runtime)
+                    .start_download_file_to_path(file_info, dest_path, false, Some(seed_path), &task_runtime)
                     .await
             })
             .await
@@ -295,7 +295,7 @@ impl XetFileDownloadGroup {
         self.task_runtime
             .bridge_async("download_file_to_path", async move {
                 inner
-                    .start_download_file_to_path(file_info, dest_path, DownloadMode::Fresh, &task_runtime)
+                    .start_download_file_to_path(file_info, dest_path, false, None, &task_runtime)
                     .await
             })
             .await
@@ -381,7 +381,7 @@ impl XetFileDownloadGroup {
         let task_runtime = self.task_runtime.clone();
         self.task_runtime.bridge_sync("start_download_file_blocking", async move {
             inner
-                .start_download_file_to_path(file_info, dest_path, DownloadMode::from_resume(resume), &task_runtime)
+                .start_download_file_to_path(file_info, dest_path, resume, None, &task_runtime)
                 .await
         })
     }
@@ -410,7 +410,7 @@ impl XetFileDownloadGroup {
         self.task_runtime
             .bridge_sync("start_download_file_with_seed_blocking", async move {
                 inner
-                    .start_download_file_to_path(file_info, dest_path, DownloadMode::Seed(seed_path), &task_runtime)
+                    .start_download_file_to_path(file_info, dest_path, false, Some(seed_path), &task_runtime)
                     .await
             })
     }
@@ -445,7 +445,7 @@ impl XetFileDownloadGroup {
         let task_runtime = self.task_runtime.clone();
         self.task_runtime.bridge_sync("download_file_to_path_blocking", async move {
             inner
-                .start_download_file_to_path(file_info, dest_path, DownloadMode::Fresh, &task_runtime)
+                .start_download_file_to_path(file_info, dest_path, false, None, &task_runtime)
                 .await
         })
     }
@@ -488,23 +488,6 @@ pub(super) async fn finalize_download_session<T>(session: &Arc<FileDownloadSessi
     };
 }
 
-/// How a file download starts.
-#[derive(Debug, PartialEq, Eq)]
-enum DownloadMode {
-    /// Download the whole file from scratch.
-    Fresh,
-    /// Keep the prefix an earlier interrupted download recorded, then fetch the rest.
-    Resume,
-    /// Read the chunks shared with this local file from disk, then fetch the rest.
-    Seed(PathBuf),
-}
-
-impl DownloadMode {
-    fn from_resume(resume: bool) -> Self {
-        if resume { Self::Resume } else { Self::Fresh }
-    }
-}
-
 pub(super) struct XetFileDownloadGroupInner {
     group_id: UniqueId,
     active_tasks: RwLock<HashMap<UniqueId, XetFileDownload>>,
@@ -516,19 +499,24 @@ impl XetFileDownloadGroupInner {
         self: &Arc<Self>,
         file_info: XetFileInfo,
         dest_path: PathBuf,
-        mode: DownloadMode,
+        resume: bool,
+        seed_path: Option<PathBuf>,
         parent_task_runtime: &Arc<TaskRuntime>,
     ) -> Result<XetFileDownload, XetError> {
         let absolute_path = std::path::absolute(dest_path)?;
-        let (task_id, join_handle) = match mode {
-            DownloadMode::Fresh | DownloadMode::Resume => {
+        let (task_id, join_handle) = match seed_path {
+            None => {
                 self.download_session
-                    .download_file_background(file_info.clone(), absolute_path.clone(), mode == DownloadMode::Resume)
+                    .download_file_background(file_info.clone(), absolute_path.clone(), resume)
                     .await?
             },
-            DownloadMode::Seed(seed_path) => {
+            Some(seed_path) => {
                 self.download_session
-                    .download_file_with_seed_background(file_info.clone(), absolute_path.clone(), seed_path)
+                    .download_file_with_seed_background(
+                        file_info.clone(),
+                        absolute_path.clone(),
+                        std::path::absolute(seed_path)?,
+                    )
                     .await?
             },
         };

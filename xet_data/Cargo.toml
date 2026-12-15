@@ -77,10 +77,6 @@ name = "hash"
 path = "examples/hash/main.rs"
 
 [[example]]
-name = "seed-download"
-path = "examples/seed-download/main.rs"
-
-[[example]]
 name = "xorb-check"
 path = "examples/xorb-check/main.rs"
 

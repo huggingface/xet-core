@@ -165,7 +165,8 @@ impl PyXetFileDownloadGroup {
     ///
     /// ``seed_path`` — optional path to a local file, typically an older revision of the same
     ///   file. Chunks shared with it are read from disk and verified instead of downloaded; the
-    ///   seed is never modified. Cannot be combined with ``resume``.
+    ///   seed is never modified. A seed that cannot be used is ignored. Cannot be combined with
+    ///   ``resume``, and ``dest_path`` must not be the seed.
     ///
     /// Returns immediately with a :class:`XetFileDownload` handle.  Call
     /// :meth:`finish` (or exit the ``with`` block) to wait for completion.
