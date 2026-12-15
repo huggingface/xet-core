@@ -466,10 +466,19 @@ impl FileDownloadSession {
             // was written yet, so stop rather than overwrite the seed.
             Err(FileReconstructionError::SeedIsDestination) => return Err(dest_is_seed_error(write_path)),
             Err(err @ FileReconstructionError::RuntimeError(_)) => return Err(err.into()),
-            // The seed could not be opened; it may have become the destination since the check
-            // above without being readable, so check again before writing in place.
-            Err(_) if may_be_same_file(out.file(), seed_path) => return Err(dest_is_seed_error(write_path)),
             Err(err) => {
+                // The seed could not be opened; it may have become the destination since the check
+                // above without being readable, so check again before writing in place.
+                let dest_may_be_seed = {
+                    let (out, seed_path) = (out.clone(), seed_path.to_path_buf());
+                    self.ctx
+                        .runtime
+                        .spawn_blocking(move || may_be_same_file(out.file(), &seed_path))
+                        .await?
+                };
+                if dest_may_be_seed {
+                    return Err(dest_is_seed_error(write_path));
+                }
                 tracing::warn!(seed = %seed_path.display(), error = %err, "Cannot use seed file; ignoring it");
                 None
             },
