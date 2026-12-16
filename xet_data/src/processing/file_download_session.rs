@@ -103,10 +103,7 @@ impl FileDownloadOptions {
         self
     }
 
-    /// Makes a relative resume metadata log path absolute against the current working directory.
-    ///
-    /// Called through [`resolve_download_paths`] when a download is queued.
-    pub fn with_absolute_paths(mut self) -> Result<Self> {
+    fn with_absolute_paths(mut self) -> Result<Self> {
         if let Some(path) = self.resume_metadata_log_path.take() {
             self.resume_metadata_log_path = Some(std::path::absolute(path)?);
         }
@@ -437,6 +434,7 @@ impl FileDownloadSession {
         options: FileDownloadOptions,
     ) -> Result<(UniqueId, JoinHandle<Result<u64>>)> {
         self.check_not_finalized()?;
+        let options = options.with_absolute_paths()?;
         let id = UniqueId::new();
         let session = self.clone();
         let runtime = self.ctx.runtime.clone();
@@ -457,6 +455,7 @@ impl FileDownloadSession {
         options: FileDownloadOptions,
     ) -> Result<(UniqueId, u64)> {
         self.check_not_finalized()?;
+        let options = options.with_absolute_paths()?;
         let id = UniqueId::new();
         let n_bytes = self.download_file_verify_resumed(file_info, write_path, options, id).await?;
         Ok((id, n_bytes))

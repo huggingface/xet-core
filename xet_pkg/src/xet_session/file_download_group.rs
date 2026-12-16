@@ -451,7 +451,7 @@ impl XetFileDownloadGroupInner {
         let absolute_path = std::path::absolute(dest_path)?;
         let (task_id, join_handle) = self
             .download_session
-            .download_file_background(file_info.clone(), absolute_path.clone(), options.with_absolute_paths()?)
+            .download_file_background(file_info.clone(), absolute_path.clone(), options)
             .await?;
 
         let task_runtime = parent_task_runtime.child()?;
