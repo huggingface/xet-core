@@ -67,7 +67,7 @@ mod tests {
         xfi: &XetFileInfo,
         range: impl std::ops::RangeBounds<u64>,
     ) -> Vec<u8> {
-        let (_id, mut stream) = session.download_stream_range(xfi, range).await.unwrap();
+        let (_id, mut stream) = session.download_stream_range(xfi, range).unwrap();
         let mut collected = Vec::new();
         while let Some(chunk) = stream.next().await.unwrap() {
             collected.extend_from_slice(&chunk);

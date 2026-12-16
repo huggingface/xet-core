@@ -33,7 +33,7 @@
 //!     .new_file_download_group()?
 //!     .with_token_info("read-token", 1_700_000_000)
 //!     .build_blocking()?;
-//! group.start_download_file_blocking(meta.xet_info.clone(), "out/file.bin".into(), false)?;
+//! group.start_download_file(meta.xet_info.clone(), "out/file.bin".into(), false)?;
 //! group.finish_blocking()?;
 //! # Ok(())
 //! # }
@@ -53,7 +53,7 @@
 //! (with [`upload_bytes`](xet_session::XetUploadCommit::upload_bytes) /
 //! [`upload_stream`](xet_session::XetUploadCommit::upload_stream)) and
 //! [`new_download_stream_group`](xet_session::XetSession::new_download_stream_group)
-//! (with [`download_stream`](xet_session::XetDownloadStreamGroup::download_stream)).
+//! (with [`open_stream`](xet_session::XetDownloadStreamGroup::open_stream)).
 //! The `legacy` module and `XetSession::new_file_download_group` (along
 //! with all `_blocking` variants) are non-wasm-only.
 //!

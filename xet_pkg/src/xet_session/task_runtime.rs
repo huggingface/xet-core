@@ -283,6 +283,32 @@ impl TaskRuntime {
         }
     }
 
+    /// Runs a synchronous operation with the same state checks and error recording as the bridges.
+    pub(super) fn run_sync<T>(
+        &self,
+        task_name: &'static str,
+        op: impl FnOnce() -> Result<T, XetError>,
+    ) -> Result<T, XetError> {
+        self.check_state(task_name)?;
+        #[cfg(not(target_family = "wasm"))]
+        self.runtime.check_usable().map_err(XetError::from)?;
+        let result = op();
+        if let Err(ref e) = result {
+            self.update_state_on_error(e)?;
+        }
+        result
+    }
+
+    /// Spawns `fut` on the session runtime.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn spawn<F>(&self, fut: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.runtime.spawn(fut)
+    }
+
     pub(super) fn bridge_async_finalizing<T, F>(
         &self,
         task_name: &'static str,

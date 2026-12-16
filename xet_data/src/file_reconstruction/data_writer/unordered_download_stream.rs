@@ -50,12 +50,8 @@ pub struct UnorderedDownloadStream {
 
 impl UnorderedDownloadStream {
     /// Creates a new `UnorderedDownloadStream`, immediately spawning the
-    /// reconstruction task on the current tokio runtime. The task blocks
+    /// reconstruction task on the reconstructor's runtime. The task blocks
     /// on an internal [`Notify`] until [`start`](Self::start) is called.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called outside a tokio runtime context.
     pub(crate) fn new(reconstructor: FileReconstructor, run_state: Arc<RunState>) -> Self {
         use super::unordered_writer::UnorderedWriter;
 
@@ -64,7 +60,8 @@ impl UnorderedDownloadStream {
 
         let signal = start_signal.clone();
         let rs = run_state.clone();
-        tokio::task::spawn(async move {
+        let runtime = reconstructor.ctx.runtime.clone();
+        runtime.spawn(async move {
             signal.notified().await;
             info!(file_hash = %rs.file_hash(), "Starting unordered download stream");
             let _ = reconstructor.run(writer, rs, true).await;

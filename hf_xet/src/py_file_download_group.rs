@@ -175,11 +175,7 @@ impl PyXetFileDownloadGroup {
     ) -> PyResult<PyXetFileDownload> {
         let path: std::path::PathBuf = dest_path.into();
         let inner = self.inner.clone();
-        let handle = py.detach(|| {
-            inner
-                .start_download_file_blocking(file_info, path, resume)
-                .map_err(convert_xet_error)
-        })?;
+        let handle = py.detach(|| inner.start_download_file(file_info, path, resume).map_err(convert_xet_error))?;
         if let Some(ref handles) = self.download_handles {
             handles
                 .write()
