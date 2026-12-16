@@ -102,13 +102,6 @@ impl FileDownloadOptions {
         self.truncate = truncate;
         self
     }
-
-    fn with_absolute_paths(mut self) -> Result<Self> {
-        if let Some(path) = self.resume_metadata_log_path.take() {
-            self.resume_metadata_log_path = Some(std::path::absolute(path)?);
-        }
-        Ok(self)
-    }
 }
 
 /// Manages the downloading of files from CAS storage.
@@ -434,7 +427,6 @@ impl FileDownloadSession {
         options: FileDownloadOptions,
     ) -> Result<(UniqueId, JoinHandle<Result<u64>>)> {
         self.check_not_finalized()?;
-        let options = options.with_absolute_paths()?;
         let id = UniqueId::new();
         let session = self.clone();
         let runtime = self.ctx.runtime.clone();
@@ -455,7 +447,6 @@ impl FileDownloadSession {
         options: FileDownloadOptions,
     ) -> Result<(UniqueId, u64)> {
         self.check_not_finalized()?;
-        let options = options.with_absolute_paths()?;
         let id = UniqueId::new();
         let n_bytes = self.download_file_verify_resumed(file_info, write_path, options, id).await?;
         Ok((id, n_bytes))
@@ -469,20 +460,32 @@ impl FileDownloadSession {
         Some(directory.join(format!("{}-{}", file_info.hash(), destination_key.hex())))
     }
 
-    fn resume_metadata_path(
+    fn resolve_metadata_log_path(
         &self,
         file_info: &XetFileInfo,
         write_path: &Path,
-        options: &FileDownloadOptions,
-    ) -> Option<PathBuf> {
+        mut options: FileDownloadOptions,
+    ) -> FileDownloadOptions {
         if !options.resume {
-            return None;
+            options.resume_metadata_log_path = None;
+            return options;
         }
 
+        options.resume_metadata_log_path = match options.resume_metadata_log_path.take() {
+            Some(path) => match std::path::absolute(path) {
+                Ok(abs_path) => Some(abs_path),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to resolve provided resume metadata log path, resume log won't be written",
+                    );
+                    None
+                },
+            },
+            None => self.default_metadata_path(file_info, write_path),
+        };
+
         options
-            .resume_metadata_log_path
-            .clone()
-            .or_else(|| self.default_metadata_path(file_info, write_path))
     }
 
     fn open_resume_metadata_writer(
@@ -526,9 +529,10 @@ impl FileDownloadSession {
         options: FileDownloadOptions,
         id: UniqueId,
     ) -> Result<u64> {
+        let options = self.resolve_metadata_log_path(file_info, write_path, options);
         let (mut total_bytes, n_bytes) = self.download_file_with_id(file_info, write_path, &options, id).await?;
 
-        let Some(metadata_path) = self.resume_metadata_path(file_info, write_path, &options) else {
+        let Some(metadata_path) = options.resume_metadata_log_path.clone() else {
             return Ok(total_bytes);
         };
         let cleanup_metadata = || {
@@ -627,7 +631,7 @@ impl FileDownloadSession {
         let name = Arc::from(write_path.to_string_lossy().as_ref());
         self.progress.remove_item(id);
 
-        let (resume_metadata_writer, offset) = match &self.resume_metadata_path(file_info, write_path, options) {
+        let (resume_metadata_writer, offset) = match &options.resume_metadata_log_path {
             Some(metadata_path) => {
                 let offset = if !options.truncate {
                     std::fs::metadata(write_path).map(|f| f.len()).ok()
@@ -1534,8 +1538,10 @@ mod tests {
 
                 // `download_file_with_id` skips the cleanup that follows a completed download,
                 // leaving the metadata exactly as an interruption after the last write would.
+                let options =
+                    session.resolve_metadata_log_path(&xfi, &out_path, FileDownloadOptions::new().resume(true));
                 session
-                    .download_file_with_id(&xfi, &out_path, &FileDownloadOptions::new().resume(true), UniqueId::new())
+                    .download_file_with_id(&xfi, &out_path, &options, UniqueId::new())
                     .await
                     .unwrap();
 
