@@ -13,13 +13,16 @@ mod file_cache;
 mod filter_protocol;
 mod hook;
 mod push;
+mod repo_kind;
 mod selection;
 mod staging;
 mod utils;
 
-pub use cli::{Command, install, uninstall};
+pub use cli::{CheckoutArgs, Command, FetchArgs, PullArgs, install, uninstall};
 pub use constants::GIT_XET_PROGRAM;
 pub use error::{GitXetError, Result};
+pub use repo_kind::RepoKind;
+pub use selection::{BINARY_LIMIT, TEXT_LIMIT};
 pub use xet_pointer_file::{HexHash, MAX_POINTER_SIZE, PointerError, XetPointer};
 
 #[cfg(test)]

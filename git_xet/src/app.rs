@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
+use git_xet_v2::{BINARY_LIMIT, RepoKind, TEXT_LIMIT};
 use xet_agent::XetAgent;
 
 use crate::constants::{CURRENT_VERSION, GIT_XET_PROGRAM};
@@ -9,6 +10,7 @@ use crate::errors::Result;
 use crate::lfs_agent_protocol::lfs_protocol_loop;
 
 mod install;
+mod lfs;
 mod uninstall;
 mod xet_agent;
 
@@ -54,8 +56,8 @@ Remove "lfs.concurrenttransfers"."#
     #[command(hide = true)]
     Transfer,
 
-    /// Start tracking the given patterns(s) through Git LFS. This directly
-    /// calls the "git lfs track" command with the following options and args.
+    /// Start tracking the given patterns(s) through Git LFS by calling "git lfs track" with the
+    /// given options and args. Xet repositories need no patterns.
     Track(TrackArg),
 
     #[command(flatten)]
@@ -181,8 +183,7 @@ impl Command {
             Command::Uninstall(args) => uninstall_command(args),
             Command::Transfer => tokio::runtime::Runtime::new()?.block_on(transfer_command()),
             Command::Track(args) => track_command(args),
-            // These commands create their own runtimes.
-            Command::Xet(command) => Ok(command.run()?),
+            Command::Xet(command) => xet_command(command),
             #[cfg(feature = "git-xet-for-integration-test")]
             Command::RunAny(args) => run_any_command(args),
         }
@@ -266,12 +267,37 @@ async fn transfer_command() -> Result<()> {
     Ok(())
 }
 
+/// Runs a native command in a Xet repository, or the matching `git lfs` command in any other.
+fn xet_command(command: git_xet_v2::Command) -> Result<()> {
+    use git_xet_v2::Command as Xet;
+    let is_lfs = || -> Result<bool> { Ok(repo_kind()? == RepoKind::Lfs) };
+    match command {
+        Xet::Fetch(args) if is_lfs()? => lfs::fetch(&args),
+        Xet::Pull(args) if is_lfs()? => lfs::pull(&args),
+        Xet::Checkout(args) if is_lfs()? => lfs::checkout(&args),
+        // These commands create their own runtimes.
+        command => Ok(command.run()?),
+    }
+}
+
 fn track_command(args: TrackArg) -> Result<()> {
-    let mut cmd = std::process::Command::new("git-lfs");
-    cmd.arg("track");
-    cmd.args(args.args_to_git_lfs_track);
-    cmd.status()?;
-    Ok(())
+    match repo_kind()? {
+        RepoKind::Lfs => lfs::track(&args.args_to_git_lfs_track),
+        RepoKind::Xet => {
+            println!(
+                "This repository stores large files with Xet, which needs no patterns: {GIT_XET_PROGRAM} stores files \
+                 larger than {} MiB, and binary files larger than {} kB, with Xet automatically.",
+                TEXT_LIMIT >> 20,
+                BINARY_LIMIT / 1000
+            );
+            Ok(())
+        },
+    }
+}
+
+/// How the repository containing the current directory stores its large files.
+fn repo_kind() -> Result<RepoKind> {
+    Ok(RepoKind::detect(&std::env::current_dir()?)?)
 }
 
 #[cfg(feature = "git-xet-for-integration-test")]
