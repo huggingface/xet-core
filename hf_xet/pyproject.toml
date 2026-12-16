@@ -10,10 +10,9 @@ author = "Hugging Face, Inc."
 author_email = "julien@huggingface.co"
 maintainers = [
     { name = "Rajat Arya", email = "rajat@rajatarya.com" },
-    { name = "Jared Sulzdorf", email = "j.sulzdorf@gmail.com" },
     { name = "Di Xiao", email = "di@huggingface.co" },
     { name = "Assaf Vayner", email = "assaf@huggingface.co" },
-    { name = "Hoyt Koepke", email = "hoytak@gmail.com" },
+    { name = "Ilya Polyakovskiy", email = "ilya.polyakovskiy@huggingface.co" },
 ]
 license = "Apache-2.0"
 license-file = "LICENSE"
