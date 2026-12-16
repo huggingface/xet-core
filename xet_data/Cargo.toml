@@ -55,10 +55,14 @@ tokio = { workspace = true, features = [
 web-time = { workspace = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+same-file = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "rt", "time"] }
 
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 sha2 = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 sha2 = { workspace = true }

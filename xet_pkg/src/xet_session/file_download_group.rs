@@ -222,7 +222,38 @@ impl XetFileDownloadGroup {
         self.task_runtime
             .bridge_async("start_download_file", async move {
                 inner
-                    .start_download_file_to_path(file_info, dest_path, resume, &task_runtime)
+                    .start_download_file_to_path(file_info, dest_path, resume, None, &task_runtime)
+                    .await
+            })
+            .await
+    }
+
+    /// Queue a file for download to `dest_path`, reading the chunks it shares with `seed_path`
+    /// from disk instead of downloading them.
+    ///
+    /// `seed_path` is typically an older revision of the same file. Each chunk read from it is
+    /// verified against its hash. If CAS does not know the seed's content, or the seed changes on
+    /// disk, the missing parts are downloaded. The seed is never modified: the download fails if
+    /// `dest_path` is the seed itself.
+    pub async fn start_download_file_with_seed(
+        &self,
+        file_info: XetFileInfo,
+        dest_path: PathBuf,
+        seed_path: PathBuf,
+    ) -> Result<XetFileDownload, XetError> {
+        info!(
+            group_id = %self.id(),
+            dest_path = ?dest_path,
+            seed_path = ?seed_path,
+            hash = %file_info.hash,
+            "Start download file with seed"
+        );
+        let inner = self.inner.clone();
+        let task_runtime = self.task_runtime.clone();
+        self.task_runtime
+            .bridge_async("start_download_file_with_seed", async move {
+                inner
+                    .start_download_file_to_path(file_info, dest_path, false, Some(seed_path), &task_runtime)
                     .await
             })
             .await
@@ -265,7 +296,7 @@ impl XetFileDownloadGroup {
         self.task_runtime
             .bridge_async("download_file_to_path", async move {
                 inner
-                    .start_download_file_to_path(file_info, dest_path, false, &task_runtime)
+                    .start_download_file_to_path(file_info, dest_path, false, None, &task_runtime)
                     .await
             })
             .await
@@ -351,9 +382,38 @@ impl XetFileDownloadGroup {
         let task_runtime = self.task_runtime.clone();
         self.task_runtime.bridge_sync("start_download_file_blocking", async move {
             inner
-                .start_download_file_to_path(file_info, dest_path, resume, &task_runtime)
+                .start_download_file_to_path(file_info, dest_path, resume, None, &task_runtime)
                 .await
         })
+    }
+
+    /// Blocking version of [`start_download_file_with_seed`](Self::start_download_file_with_seed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`XetError::WrongRuntimeMode`] if the session was created with an external
+    /// tokio runtime.
+    pub fn start_download_file_with_seed_blocking(
+        &self,
+        file_info: XetFileInfo,
+        dest_path: PathBuf,
+        seed_path: PathBuf,
+    ) -> Result<XetFileDownload, XetError> {
+        info!(
+            group_id = %self.id(),
+            dest_path = ?dest_path,
+            seed_path = ?seed_path,
+            hash = %file_info.hash,
+            "Start download file with seed"
+        );
+        let inner = self.inner.clone();
+        let task_runtime = self.task_runtime.clone();
+        self.task_runtime
+            .bridge_sync("start_download_file_with_seed_blocking", async move {
+                inner
+                    .start_download_file_to_path(file_info, dest_path, false, Some(seed_path), &task_runtime)
+                    .await
+            })
     }
 
     /// Blocking version of [`download_file_to_path`](Self::download_file_to_path).
@@ -386,7 +446,7 @@ impl XetFileDownloadGroup {
         let task_runtime = self.task_runtime.clone();
         self.task_runtime.bridge_sync("download_file_to_path_blocking", async move {
             inner
-                .start_download_file_to_path(file_info, dest_path, false, &task_runtime)
+                .start_download_file_to_path(file_info, dest_path, false, None, &task_runtime)
                 .await
         })
     }
@@ -441,13 +501,26 @@ impl XetFileDownloadGroupInner {
         file_info: XetFileInfo,
         dest_path: PathBuf,
         resume: bool,
+        seed_path: Option<PathBuf>,
         parent_task_runtime: &Arc<TaskRuntime>,
     ) -> Result<XetFileDownload, XetError> {
         let absolute_path = std::path::absolute(dest_path)?;
-        let (task_id, join_handle) = self
-            .download_session
-            .download_file_background(file_info.clone(), absolute_path.clone(), resume)
-            .await?;
+        let (task_id, join_handle) = match seed_path {
+            None => {
+                self.download_session
+                    .download_file_background(file_info.clone(), absolute_path.clone(), resume)
+                    .await?
+            },
+            Some(seed_path) => {
+                self.download_session
+                    .download_file_with_seed_background(
+                        file_info.clone(),
+                        absolute_path.clone(),
+                        std::path::absolute(seed_path)?,
+                    )
+                    .await?
+            },
+        };
 
         let task_runtime = parent_task_runtime.child()?;
         let token = task_runtime.cancellation_token();
@@ -463,6 +536,9 @@ impl XetFileDownloadGroupInner {
                 // leave the file download task detached in the runtime.
                 _ = token.cancelled() => {
                     download_join_handle.abort();
+                    // Wait for the task to stop, so that no write to the destination is still
+                    // pending when the handle reports the cancellation.
+                    let _ = (&mut download_join_handle).await;
                     Err(XetError::UserCancelled("download task cancelled by user".to_string()))
                 }
                 join_result = &mut download_join_handle => {

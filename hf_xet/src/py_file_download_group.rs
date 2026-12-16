@@ -163,22 +163,34 @@ impl PyXetFileDownloadGroup {
     ///   the xet hash and downloads from scratch on a mismatch.
     ///   Without a resume log the file is downloaded in full
     ///
+    /// ``seed_path`` — optional path to a local file, typically an older revision of the same
+    ///   file. Chunks shared with it are read from disk and verified instead of downloaded. A
+    ///   seed that cannot be used is ignored. The seed is never modified: the download fails if
+    ///   ``dest_path`` is the seed. Cannot be combined with ``resume``.
+    ///
     /// Returns immediately with a :class:`XetFileDownload` handle.  Call
     /// :meth:`finish` (or exit the ``with`` block) to wait for completion.
-    #[pyo3(signature = (file_info, dest_path, resume = false))]
+    #[pyo3(signature = (file_info, dest_path, resume = false, seed_path = None))]
     pub fn start_download_file(
         &self,
         py: Python<'_>,
         file_info: XetFileInfo,
         dest_path: String,
         resume: bool,
+        seed_path: Option<String>,
     ) -> PyResult<PyXetFileDownload> {
+        if resume && seed_path.is_some() {
+            return Err(pyo3::exceptions::PyValueError::new_err("seed_path cannot be combined with resume=True"));
+        }
         let path: std::path::PathBuf = dest_path.into();
         let inner = self.inner.clone();
-        let handle = py.detach(|| {
-            inner
+        let handle = py.detach(|| match seed_path {
+            Some(seed_path) => inner
+                .start_download_file_with_seed_blocking(file_info, path, seed_path.into())
+                .map_err(convert_xet_error),
+            None => inner
                 .start_download_file_blocking(file_info, path, resume)
-                .map_err(convert_xet_error)
+                .map_err(convert_xet_error),
         })?;
         if let Some(ref handles) = self.download_handles {
             handles
