@@ -149,12 +149,12 @@ impl GroupProgress {
     }
 
     /// Counts a download that reused a prefix already on disk.
-    pub (crate) fn inc_resumed_files(&self) {
+    pub(crate) fn inc_resumed_files(&self) {
         self.resumed_files_count.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Counts a resumed download that failed verification and was downloaded again from scratch.
-    pub (crate) fn inc_resume_fallback(&self) {
+    pub(crate) fn inc_resume_fallback(&self) {
         self.resume_fallback_count.fetch_add(1, Ordering::Relaxed);
     }
 

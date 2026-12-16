@@ -444,8 +444,6 @@ impl FileDownloadSession {
             return Ok(total_bytes);
         }
 
-        self.progress.inc_resumed_files();
-
         let file_matches = match self.verify_local_file(write_path, file_info, id).await {
             Ok(file_matches) => file_matches,
             Err(DataError::ResumeMetadata(err)) => {
@@ -535,6 +533,10 @@ impl FileDownloadSession {
         } else {
             (None, None)
         };
+
+        if offset.is_some_and(|value| value > 0) {
+            self.progress.inc_resumed_files();
+        }
 
         let range = offset.map(FileRange::from_offset);
 
