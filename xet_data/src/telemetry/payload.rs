@@ -309,7 +309,9 @@ pub struct DownloadMetrics {
     /// downloader's side.
     pub expansion_ratio: f64,
 
+    /// Number of downloads that reused a prefix already on disk.
     pub resumed_file_count: u64,
+    /// Number of resumed downloads that failed verification and were re-downloaded from scratch.
     pub resume_fallback_count: u64,
 }
 
