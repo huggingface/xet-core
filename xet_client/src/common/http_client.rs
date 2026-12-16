@@ -84,6 +84,114 @@ fn headers_tag(headers: Option<&HeaderMap>) -> String {
     format!("{:016x}", hasher.finish())
 }
 
+/// Adds the CA certificates named by `SSL_CERT_FILE` and `SSL_CERT_DIR` to the trusted roots.
+///
+/// The rustls backend verifies certificates with `rustls-platform-verifier`. On Linux and other
+/// Unix systems that verifier loads these variables itself, through `rustls-native-certs`. On macOS
+/// and Windows it consults only the system trust store, so a CA trusted only through
+/// `SSL_CERT_FILE`, such as that of a TLS-inspecting proxy, was rejected there. Certificates added
+/// here are trusted in addition to the system store, not instead of it.
+#[cfg(not(target_family = "wasm"))]
+fn with_env_root_certs(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    #[cfg(all(
+        any(target_vendor = "apple", windows),
+        any(
+            feature = "rustls-tls",
+            feature = "rustls-no-provider",
+            feature = "native-tls",
+            feature = "native-tls-vendored"
+        )
+    ))]
+    {
+        let certs = env_root_certs::from_env();
+        if !certs.is_empty() {
+            return builder.tls_certs_merge(certs.iter().cloned());
+        }
+    }
+    builder
+}
+
+/// Loading of CA certificates from `SSL_CERT_FILE` / `SSL_CERT_DIR`. Compiled on every platform with
+/// a TLS backend so that it is tested everywhere; only used where the verifier ignores the variables.
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(
+        feature = "rustls-tls",
+        feature = "rustls-no-provider",
+        feature = "native-tls",
+        feature = "native-tls-vendored"
+    )
+))]
+#[cfg_attr(not(any(target_vendor = "apple", windows)), allow(dead_code))]
+mod env_root_certs {
+    use std::collections::HashSet;
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
+    use tracing::{info, warn};
+
+    /// The certificates named by `SSL_CERT_FILE` and `SSL_CERT_DIR`, read once per process.
+    pub(super) fn from_env() -> &'static [reqwest::Certificate] {
+        static CERTS: std::sync::OnceLock<Vec<reqwest::Certificate>> = std::sync::OnceLock::new();
+        CERTS.get_or_init(|| {
+            let certs = load(std::env::var_os("SSL_CERT_FILE"), std::env::var_os("SSL_CERT_DIR"));
+            if !certs.is_empty() {
+                info!(count = certs.len(), "Trusting CA certificates from SSL_CERT_FILE / SSL_CERT_DIR");
+            }
+            certs
+        })
+    }
+
+    /// Reads the certificates in `cert_file` and in the files of each directory listed in
+    /// `cert_dir` (separated like `PATH`). Unreadable or unparsable files are logged and skipped.
+    /// A file reached through several paths, such as the links `openssl rehash` creates, is read once.
+    pub(super) fn load(cert_file: Option<OsString>, cert_dir: Option<OsString>) -> Vec<reqwest::Certificate> {
+        let mut paths: Vec<PathBuf> = Vec::new();
+        if let Some(file) = cert_file.filter(|f| !f.is_empty()) {
+            paths.push(file.into());
+        }
+        if let Some(dirs) = cert_dir.filter(|d| !d.is_empty()) {
+            for dir in std::env::split_paths(&dirs) {
+                match std::fs::read_dir(&dir) {
+                    Ok(entries) => {
+                        let mut files: Vec<PathBuf> = entries
+                            .filter_map(|e| e.ok())
+                            .map(|e| e.path())
+                            .filter(|p| p.is_file())
+                            .collect();
+                        files.sort();
+                        paths.extend(files);
+                    },
+                    Err(e) => warn!(dir = %dir.display(), error = %e, "Cannot read SSL_CERT_DIR directory"),
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        paths
+            .iter()
+            .filter(|p| seen.insert(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())))
+            .flat_map(|p| load_file(p))
+            .collect()
+    }
+
+    fn load_file(path: &Path) -> Vec<reqwest::Certificate> {
+        let pem = match std::fs::read(path) {
+            Ok(pem) => pem,
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "Cannot read CA certificate file");
+                return Vec::new();
+            },
+        };
+        match reqwest::Certificate::from_pem_bundle(&pem) {
+            Ok(certs) => certs,
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "Cannot parse CA certificate file");
+                Vec::new()
+            },
+        }
+    }
+}
+
 #[allow(unused_variables)]
 #[cfg(not(target_family = "wasm"))]
 fn reqwest_client_raw(
@@ -104,6 +212,7 @@ fn reqwest_client_raw(
         .connect_timeout(client_cfg.connect_timeout)
         .read_timeout(client_cfg.read_timeout)
         .http1_only();
+    builder = with_env_root_certs(builder);
 
     #[cfg(unix)]
     if let Some(ref path) = socket_path_for_builder {
@@ -137,6 +246,7 @@ fn reqwest_client_no_read_timeout(
         .pool_max_idle_per_host(client_cfg.max_idle_connections)
         .connect_timeout(client_cfg.connect_timeout)
         .http1_only();
+    builder = with_env_root_certs(builder);
 
     #[cfg(unix)]
     if let Some(ref path) = socket_path {
@@ -515,6 +625,94 @@ mod tests {
         let ctx = XetContext::default().expect("xet context");
         let result = build_http_client(&ctx, "test-session", None, None);
         assert!(result.is_ok());
+    }
+
+    #[cfg(any(
+        feature = "rustls-tls",
+        feature = "rustls-no-provider",
+        feature = "native-tls",
+        feature = "native-tls-vendored"
+    ))]
+    mod env_root_certs_tests {
+        use std::ffi::OsString;
+
+        use super::super::env_root_certs::load;
+
+        const TEST_CA: &str = "\
+-----BEGIN CERTIFICATE-----
+MIIBjjCCATOgAwIBAgIUBE67j1quZVeniO3Iwbq+tK7Vf3kwCgYIKoZIzj0EAwIw
+GzEZMBcGA1UEAwwQeGV0LWNvcmUgdGVzdCBDQTAgFw0yNjEyMTYwNzU1MjRaGA8y
+MTI2MTEyMjA3NTUyNFowGzEZMBcGA1UEAwwQeGV0LWNvcmUgdGVzdCBDQTBZMBMG
+ByqGSM49AgEGCCqGSM49AwEHA0IABKKjgh88rTmj5+EQTIDq83YVSih5THKJYOu4
+mbzUyKfQOOXmywuMcEPDmBKx4DrPS4SLm7Y2os6lDHZ9UtixWdWjUzBRMB0GA1Ud
+DgQWBBTqaH9mUn7PU8+V4bOKbujF18hu5TAfBgNVHSMEGDAWgBTqaH9mUn7PU8+V
+4bOKbujF18hu5TAPBgNVHRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0kAMEYCIQDo
+EJuqbEyEd76QOqMETBFkynEnYXg0awLgKP8GIswglAIhALC6j0OYygXfe3QgVOcx
+hu2vhOhsasqwAPCag8ENB6B1
+-----END CERTIFICATE-----
+";
+
+        #[test]
+        fn test_unset_or_empty_loads_nothing() {
+            assert!(load(None, None).is_empty());
+            assert!(load(Some(OsString::new()), Some(OsString::new())).is_empty());
+        }
+
+        #[test]
+        fn test_cert_file_bundle() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("bundle.pem");
+            std::fs::write(&file, format!("{TEST_CA}\n{TEST_CA}")).unwrap();
+            assert_eq!(load(Some(file.into()), None).len(), 2);
+        }
+
+        #[test]
+        fn test_missing_or_invalid_files_are_skipped() {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(load(Some(dir.path().join("missing.pem").into()), None).is_empty());
+
+            let junk = dir.path().join("junk.pem");
+            std::fs::write(&junk, "-----BEGIN CERTIFICATE-----\nnot base64!\n-----END CERTIFICATE-----\n").unwrap();
+            assert!(load(Some(junk.into()), None).is_empty());
+        }
+
+        #[test]
+        fn test_cert_dirs() {
+            let a = tempfile::tempdir().unwrap();
+            let b = tempfile::tempdir().unwrap();
+            std::fs::write(a.path().join("ca.pem"), TEST_CA).unwrap();
+            std::fs::write(a.path().join("README"), "not a certificate").unwrap();
+            std::fs::create_dir(a.path().join("subdir")).unwrap();
+            std::fs::write(b.path().join("ca.crt"), TEST_CA).unwrap();
+            let missing = a.path().join("missing");
+
+            let dirs = std::env::join_paths([a.path(), missing.as_path(), b.path()]).unwrap();
+            assert_eq!(load(None, Some(dirs)).len(), 2);
+        }
+
+        #[test]
+        fn test_cert_file_and_dir_combined() {
+            let file_dir = tempfile::tempdir().unwrap();
+            let file = file_dir.path().join("ca.pem");
+            std::fs::write(&file, TEST_CA).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("ca.pem"), TEST_CA).unwrap();
+            let certs = load(Some(file.into()), Some(dir.path().as_os_str().to_owned()));
+            assert_eq!(certs.len(), 2);
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn test_file_reached_through_several_paths_is_read_once() {
+            // Layout made by `openssl rehash`: the certificate and a hash-named link to it.
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("ca.pem");
+            std::fs::write(&file, TEST_CA).unwrap();
+            std::os::unix::fs::symlink(&file, dir.path().join("0a1b2c3d.0")).unwrap();
+
+            assert_eq!(load(None, Some(dir.path().as_os_str().to_owned())).len(), 1);
+            assert_eq!(load(Some(file.clone().into()), Some(dir.path().as_os_str().to_owned())).len(), 1);
+        }
     }
 
     mod shard_upload_client_tests {
