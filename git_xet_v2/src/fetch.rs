@@ -17,7 +17,7 @@ use crate::{GitXetError, MAX_POINTER_SIZE, Result, XetPointer};
 /// The distinct pointers in `revision`'s tree, by file hash. Unsupported or malformed pointers fail
 /// with their paths, before any network work.
 pub(crate) fn pointers_at(wd: &Path, revision: &str) -> Result<Vec<XetPointer>> {
-    let repo = git2::Repository::discover(wd)?;
+    let repo = crate::utils::open_repository(wd)?;
     let tree = repo.revparse_single(revision)?.peel_to_tree()?;
     let odb = repo.odb()?;
     let mut pointers = BTreeMap::new();
@@ -125,6 +125,7 @@ mod tests {
     use xet_client::cas_client::MemoryClient;
     use xet_data::processing::configurations::TranslatorConfig;
     use xet_data::processing::{FileUploadSession, Sha256Policy, UploadShardCachePolicy};
+    use xet_runtime::utils::EnvVarGuard;
 
     use super::*;
     use crate::HexHash;
@@ -212,6 +213,17 @@ mod tests {
         assert!(matches!(&error, GitXetError::NotSupported(message) if message.contains("dir/bad")), "{error}");
         // The earlier revision is still fetchable.
         assert_eq!(pointers_at(repo.path(), "HEAD~1")?, expected);
+        Ok(())
+    }
+
+    // libgit2 resolves only the SHA-1 empty tree when it is not stored.
+    #[test]
+    #[serial(env_var_write_read)]
+    fn lists_no_pointers_at_an_unstored_sha256_empty_tree() -> anyhow::Result<()> {
+        let _hash = EnvVarGuard::set("GIT_DEFAULT_HASH", "sha256");
+        let repo = TestRepo::new("main")?;
+        crate::utils::commit_unstored_empty_tree(&repo)?;
+        assert!(pointers_at(repo.path(), "HEAD")?.is_empty());
         Ok(())
     }
 
