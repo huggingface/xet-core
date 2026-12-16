@@ -202,8 +202,8 @@ class TestFileDownloadResume:
         for dest in (no_metadata, fresh):
             assert dest.read_bytes() == data
         progress = group.progress()
-        assert progress.resumed_files == 0
-        assert progress.resume_fallback_files == 0
+        assert progress.resumed_files_count == 0
+        assert progress.resume_fallback_count == 0
 
     def test_resume_result_has_correct_file_size(self, endpoint, tmp_path):
         data = b"resume result check"

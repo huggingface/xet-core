@@ -318,8 +318,8 @@ impl DownloadMetrics {
         Self {
             expansion_ratio: ratio(common.total_bytes_completed, common.transfer_bytes_completed),
             common,
-            resumed_file_count: progress.resumed_files,
-            resume_fallback_count: progress.resume_fallback_files,
+            resumed_file_count: progress.resumed_files_count,
+            resume_fallback_count: progress.resume_fallback_count,
         }
     }
 }
@@ -554,8 +554,8 @@ mod tests {
             total_transfer_bytes_completion_rate: Some(111.5),
             total_verification_bytes: 0,
             total_verification_bytes_completed: 0,
-            resumed_files: 2,
-            resume_fallback_files: 1,
+            resumed_files_count: 2,
+            resume_fallback_count: 1,
             shard: Some(crate::progress_tracking::ShardUploadProgressReport {
                 total_shard_bytes: 25,
                 total_shard_bytes_upload_completed: 25,
