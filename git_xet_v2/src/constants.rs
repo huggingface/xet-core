@@ -4,6 +4,12 @@ pub const GIT_XET_PROGRAM: &str = "git-xet";
 /// learns the new worktree's location from the filter Git starts for its checkout.
 pub const CLONE_REPORT_ENV: &str = "GIT_XET_CLONE_REPORT";
 
+/// Environment variable that makes `git xet clone` leave Xet files as pointers.
+pub const SKIP_SMUDGE_ENV: &str = "GIT_XET_SKIP_SMUDGE";
+/// Git LFS's environment variable that makes it leave LFS files as pointers. `git xet clone` honors it for
+/// Xet files too.
+pub const LFS_SKIP_SMUDGE_ENV: &str = "GIT_LFS_SKIP_SMUDGE";
+
 /// Environment variable holding a Hugging Face token.
 pub const HF_TOKEN_ENV: &str = "HF_TOKEN";
 /// Older name for [`HF_TOKEN_ENV`], used when it is unset or blank.

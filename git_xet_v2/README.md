@@ -148,6 +148,16 @@ and `git xet pull`. A repository that does not use the filter,
 or a clone that checks nothing out (such as `--no-checkout` or `--bare`), is left as
 `git clone` made it. `clone --help` and `clone --version` show git-xet's help/version.
 
+To clone without large files, set `GIT_XET_SKIP_SMUDGE` or `GIT_LFS_SKIP_SMUDGE` to
+`1` (or `true`, `t`, `yes`, `y` or `on`, in any case). Clone then leaves large files as
+pointers in both kinds of repositories:
+
+- **Xet repositories:** clone still registers the filter and installs the pre-push hook,
+  but skips the download. Run `git xet pull` later to download the Xet files.
+- **Git LFS repositories:** clone passes `GIT_LFS_SKIP_SMUDGE=1` to `git clone`, so
+  git-lfs skips the download. Run `git xet pull` (which runs `git lfs pull`) later to
+  download the LFS files.
+
 ## Pointer API
 
 The pointer format is implemented in the `xet_pointer_file` crate; git-xet re-exports
