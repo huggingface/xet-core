@@ -1,73 +1,67 @@
-//! Tells how a repository stores its large files, from its committed `.gitattributes` files.
+//! Tells how a repository stores its large files, from the `.gitattributes` file at its root.
 //!
-//! Git reads a `.gitattributes` file in any directory, each applying to the paths under it. A repository in
-//! which any of them, at the root or in a subdirectory, sets `filter=xet` stores its large files as Xet
-//! pointers; any other repository is treated as a Git LFS repository, including one that tracks nothing
-//! yet. The attribute files are read from the index, or from `HEAD` when the index has no entries, as after
-//! `git clone --no-checkout`. Attribute files that are not part of the repository, such as
-//! `.git/info/attributes` or `core.attributesFile`, are ignored.
+//! A repository whose root `.gitattributes` sets `filter=xet` stores its large files as Xet pointers, as the
+//! Hub writes that file for Xet repositories. Any other repository is treated as a Git LFS repository,
+//! including one that tracks nothing yet. The file is read from the index, or from `HEAD` when the index
+//! doesn't have it, as after `git clone --no-checkout`. `.gitattributes` files in subdirectories, and
+//! attribute files that are not part of the repository, such as `.git/info/attributes`, are ignored.
+//!
+//! Git reads the file, rather than libgit2: libgit2 rejects a sparse index, and cannot fetch a blob missing
+//! from a partial clone.
 use std::path::Path;
 
-use crate::{GitXetError, Result};
+use git_extension_common::process_wrapping::{check_command_output, run_git_captured_with_input_and_output};
 
-const ATTRIBUTES_FILE: &[u8] = b".gitattributes";
+use crate::{GitXetError, Result};
 
 /// How a repository stores its large files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepoKind {
-    /// Git LFS: no `.gitattributes` file sets `filter=xet`.
+    /// Git LFS: the root `.gitattributes` doesn't set `filter=xet`, or doesn't exist.
     Lfs,
-    /// Xet pointers: a `.gitattributes` file, at the root or in a subdirectory, sets `filter=xet`.
+    /// Xet pointers: the root `.gitattributes` sets `filter=xet`.
     Xet,
 }
 
 impl RepoKind {
     /// Detects the kind of the repository containing `wd`.
     pub fn detect(wd: &Path) -> Result<Self> {
-        let repo = git2::Repository::discover(wd).map_err(|source| GitXetError::NoGitRepo {
+        git2::Repository::discover(wd).map_err(|source| GitXetError::NoGitRepo {
             path: wd.to_path_buf(),
             source,
         })?;
-        for blob in attribute_blobs(&repo)? {
-            if sets_xet_filter(repo.find_blob(blob)?.content()) {
-                return Ok(RepoKind::Xet);
-            }
-        }
-        Ok(RepoKind::Lfs)
+        Ok(match root_attributes(wd)? {
+            Some(content) if sets_xet_filter(&content) => RepoKind::Xet,
+            _ => RepoKind::Lfs,
+        })
     }
 }
 
-/// The blobs of the repository's `.gitattributes` files, in every directory: from the index, or from `HEAD` when the
-/// index has no entries. A repository without either has none.
-fn attribute_blobs(repo: &git2::Repository) -> Result<Vec<git2::Oid>> {
-    if !repo.is_bare() {
-        let index = repo.index()?;
-        if !index.is_empty() {
-            return Ok(index
-                .iter()
-                .filter(|entry| entry.mode & 0o170000 == 0o100000 && is_attributes_file(&entry.path))
-                .map(|entry| entry.id)
-                .collect());
-        }
-    }
-    let tree = match repo.head() {
-        Ok(head) => head.peel_to_tree()?,
-        Err(error) if error.code() == git2::ErrorCode::UnbornBranch => return Ok(Vec::new()),
-        Err(error) => return Err(error.into()),
+/// The content of the root `.gitattributes` file: from the index, or from `HEAD` when the index doesn't
+/// have it. `None` when neither has it, as in a repository without commits.
+fn root_attributes(wd: &Path) -> Result<Option<Vec<u8>>> {
+    let oid = match resolve(wd, ":.gitattributes")? {
+        Some(oid) => oid,
+        None => match resolve(wd, "HEAD:.gitattributes")? {
+            Some(oid) => oid,
+            None => return Ok(None),
+        },
     };
-    let mut blobs = Vec::new();
-    tree.walk(git2::TreeWalkMode::PreOrder, |_, entry| {
-        if entry.kind() == Some(git2::ObjectType::Blob) && entry.name_bytes() == ATTRIBUTES_FILE {
-            blobs.push(entry.id());
-        }
-        git2::TreeWalkResult::Ok
-    })?;
-    Ok(blobs)
+    let (content, _) = run_git_captured_with_input_and_output(wd, "cat-file", ["blob", &oid])?.wait_with_output()?;
+    Ok(Some(content))
 }
 
-fn is_attributes_file(path: &[u8]) -> bool {
-    path.strip_suffix(ATTRIBUTES_FILE)
-        .is_some_and(|dir| dir.is_empty() || dir.ends_with(b"/"))
+/// The object ID that `name` resolves to, or `None` if it names no object. Resolving reads only the index
+/// or the trees, so it needs no blob a partial clone left out.
+fn resolve(wd: &Path, name: &str) -> Result<Option<String>> {
+    let output =
+        run_git_captured_with_input_and_output(wd, "rev-parse", ["--verify", "--quiet", name])?.wait_with_status()?;
+    // `--verify --quiet` exits with 1, printing nothing, for a name that resolves to no object.
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    let (oid, _) = check_command_output(output)?;
+    Ok(Some(String::from_utf8_lossy(&oid).trim().to_owned()))
 }
 
 /// Whether a `.gitattributes` file sets `filter=xet`. Each line is a pattern, possibly quoted, followed by
@@ -123,14 +117,6 @@ mod tests {
         assert!(!sets("# * filter=xet\nfilter=xet\n* -filter !filter filter=other filter=xetx\n"));
     }
 
-    #[test]
-    fn attributes_file_paths() {
-        assert!(is_attributes_file(b".gitattributes"));
-        assert!(is_attributes_file(b"sub/dir/.gitattributes"));
-        assert!(!is_attributes_file(b"x.gitattributes"));
-        assert!(!is_attributes_file(b".gitattributes/x"));
-    }
-
     fn commit_attributes(repo: &TestRepo, path: &str, content: &str) -> Result<()> {
         let path = repo.path().join(path);
         fs::create_dir_all(path.parent().unwrap())?;
@@ -142,15 +128,18 @@ mod tests {
 
     #[test]
     #[serial(env_var_write_read)]
-    fn detects_kind_from_committed_attributes() -> Result<()> {
+    fn detects_kind_from_the_root_attributes() -> Result<()> {
         let repo = TestRepo::new("main")?;
         // An unborn branch with an empty index.
         assert_eq!(RepoKind::detect(repo.path())?, RepoKind::Lfs);
         commit_attributes(&repo, "a.txt", "a\n")?;
         assert_eq!(RepoKind::detect(repo.path())?, RepoKind::Lfs);
+        // Subdirectories don't count.
+        commit_attributes(&repo, "sub/.gitattributes", "* filter=xet -text\n")?;
+        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::Lfs);
         commit_attributes(&repo, ".gitattributes", "*.bin filter=lfs -text\n")?;
         assert_eq!(RepoKind::detect(repo.path())?, RepoKind::Lfs);
-        commit_attributes(&repo, "sub/.gitattributes", "* filter=xet -text\n")?;
+        commit_attributes(&repo, ".gitattributes", "* filter=xet -text\n")?;
         assert_eq!(RepoKind::detect(&repo.path().join("sub"))?, RepoKind::Xet);
         assert_eq!(RepoKind::detect(repo.path())?, RepoKind::Xet);
         Ok(())
@@ -177,9 +166,37 @@ mod tests {
     #[serial(env_var_write_read)]
     fn reads_head_when_the_index_is_empty() -> Result<()> {
         let repo = TestRepo::new("main")?;
-        commit_attributes(&repo, "sub/.gitattributes", "* filter=xet -text\n")?;
+        commit_attributes(&repo, ".gitattributes", "* filter=xet -text\n")?;
         run_git_captured(repo.path(), "read-tree", ["--empty"])?;
         assert_eq!(RepoKind::detect(repo.path())?, RepoKind::Xet);
+        Ok(())
+    }
+
+    // libgit2 rejects a sparse index.
+    #[test]
+    #[serial(env_var_write_read)]
+    fn reads_a_sparse_index() -> Result<()> {
+        let repo = TestRepo::new("main")?;
+        commit_attributes(&repo, "a/a.txt", "a\n")?;
+        commit_attributes(&repo, "b/b.txt", "b\n")?;
+        commit_attributes(&repo, ".gitattributes", "* filter=xet -text\n")?;
+        run_git_captured(repo.path(), "sparse-checkout", ["init", "--cone", "--sparse-index"])?;
+        run_git_captured(repo.path(), "sparse-checkout", ["set", "a"])?;
+        assert_eq!(RepoKind::detect(repo.path())?, RepoKind::Xet);
+        Ok(())
+    }
+
+    // libgit2 can't fetch a blob missing from a partial clone.
+    #[test]
+    #[serial(env_var_write_read)]
+    fn fetches_the_attributes_missing_from_a_partial_clone() -> Result<()> {
+        let source = TestRepo::new("main")?;
+        commit_attributes(&source, ".gitattributes", "* filter=xet -text\n")?;
+        run_git_captured(source.path(), "config", ["uploadpack.allowFilter", "true"])?;
+        let dir = tempfile::tempdir()?;
+        let url = format!("file://{}", source.path().display());
+        run_git_captured(dir.path(), "clone", ["-q", "--no-checkout", "--filter=blob:none", &url, "clone"])?;
+        assert_eq!(RepoKind::detect(&dir.path().join("clone"))?, RepoKind::Xet);
         Ok(())
     }
 

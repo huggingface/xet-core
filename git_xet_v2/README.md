@@ -113,10 +113,11 @@ again. If the upload fails, staged data is kept and the next push uploads it aga
 Run `git-xet --help`, or put the binary on PATH and use `git xet --help`.
 
 `fetch`, `pull`, `checkout` and `track` depend on how the repository stores its large files, which
-git-xet reads from the `.gitattributes` files in the index, or in `HEAD` when the index is empty. A
-repository in which any `.gitattributes` file, at the root or in a subdirectory, sets `filter=xet` uses Xet; any other is treated as a Git LFS repository, including
-one that tracks nothing yet, and these commands run the matching `git lfs` command, which needs
-git-lfs installed. Attribute files outside the repository, such as `.git/info/attributes`, are ignored.
+git-xet reads from the root `.gitattributes` file in the index, or in `HEAD` when the index doesn't
+have it. A repository whose root `.gitattributes` sets `filter=xet` uses Xet; any other is treated as
+a Git LFS repository, including one that tracks nothing yet, and these commands run the matching
+`git lfs` command, which needs git-lfs installed. `.gitattributes` files in subdirectories, and
+attribute files outside the repository, such as `.git/info/attributes`, are ignored.
 
 | Command | Contract for subsequent implementation PRs |
 | --- | --- |

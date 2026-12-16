@@ -21,16 +21,16 @@ pub enum Command {
     Clone(CloneArgs),
     /// Download the Xet files of a local Git revision into the repository's cache, without checkout.
     ///
-    /// In a repository whose .gitattributes files don't set filter=xet, runs `git lfs fetch [remote [revision]]`
+    /// In a repository whose root .gitattributes doesn't set filter=xet, runs `git lfs fetch [remote [revision]]`
     /// instead.
     Fetch(FetchArgs),
     /// Reconstruct the files of indexed Xet pointers from local Xet data, without network access.
     ///
-    /// In a repository whose .gitattributes files don't set filter=xet, runs `git lfs checkout [paths...]` instead.
+    /// In a repository whose root .gitattributes doesn't set filter=xet, runs `git lfs checkout [paths...]` instead.
     Checkout(CheckoutArgs),
     /// Fetch Xet content for the current checkout and materialize it; does not run git pull.
     ///
-    /// In a repository whose .gitattributes files don't set filter=xet, runs `git lfs pull [remote]` instead.
+    /// In a repository whose root .gitattributes doesn't set filter=xet, runs `git lfs pull [remote]` instead.
     Pull(PullArgs),
     /// Internal required Git process filter.
     #[command(hide = true)]
