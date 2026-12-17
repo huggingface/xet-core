@@ -52,9 +52,9 @@ impl FileDownloadOptions {
   is not set, a `resume = true` download uses the default location described under "On-disk
   artifacts". Parent directories of the path are created automatically. A relative path is made absolute
   against the working directory when the download is queued, so a later change of working directory
-  does not move the log; an empty path is rejected with an I/O error at that point. To resume, pass the same
-  path the interrupted attempt used. A log belongs to one download, so concurrent downloads must not
-  share a path. The path is only read, written and deleted with `resume = true`; a `resume = false`
+  does not move the log. If the absolute path cannot be resolved, the resume log is not written. To
+  resume, pass the same path the interrupted attempt used. A log belongs to one download, so
+  concurrent downloads must not share a path. The path is only read, written and deleted with `resume = true`; a `resume = false`
   download never touches it.
 - `truncate(true)` restarts a `resume = true` download from scratch: `dest_path` is truncated to zero
   and the metadata file is reset, discarding whatever an earlier attempt recorded, and the file is
