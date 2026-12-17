@@ -431,6 +431,7 @@ impl FileDownloadSession {
         let session = self.clone();
         let runtime = self.ctx.runtime.clone();
         let semaphore = self.ctx.common.file_download_semaphore.clone();
+        let options = self.resolve_metadata_log_path(&file_info, &write_path, options);
         let handle = runtime.spawn(async move {
             let _permit = semaphore.acquire().await?;
             session.download_file_verify_resumed(&file_info, &write_path, options, id).await
@@ -448,6 +449,7 @@ impl FileDownloadSession {
     ) -> Result<(UniqueId, u64)> {
         self.check_not_finalized()?;
         let id = UniqueId::new();
+        let options = self.resolve_metadata_log_path(file_info, write_path, options);
         let n_bytes = self.download_file_verify_resumed(file_info, write_path, options, id).await?;
         Ok((id, n_bytes))
     }
@@ -529,7 +531,6 @@ impl FileDownloadSession {
         options: FileDownloadOptions,
         id: UniqueId,
     ) -> Result<u64> {
-        let options = self.resolve_metadata_log_path(file_info, write_path, options);
         let (mut total_bytes, n_bytes) = self.download_file_with_id(file_info, write_path, &options, id).await?;
 
         let Some(metadata_path) = options.resume_metadata_log_path.clone() else {
