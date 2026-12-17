@@ -209,9 +209,6 @@ impl XetFileDownloadGroup {
     /// Returns [`XetError::UserCancelled`] if the session has been aborted, or
     /// [`XetError::AlreadyCompleted`] if [`finish`](Self::finish) has already
     /// been called.
-    ///
-    /// Queuing never blocks on the transfer, so this can be called from any
-    /// thread or executor, in either runtime mode.
     pub fn start_download_file(
         &self,
         file_info: XetFileInfo,
@@ -313,8 +310,6 @@ impl XetFileDownloadGroup {
     }
 
     /// Same as [`start_download_file`](Self::start_download_file) with [`FileDownloadOptions::default`].
-    ///
-    /// Unlike before, this no longer fails on an external tokio runtime or panics inside an async runtime.
     #[deprecated(
         since = "1.9.0",
         note = "use `start_download_file` with `FileDownloadOptions::default()` instead for the same behaviour"

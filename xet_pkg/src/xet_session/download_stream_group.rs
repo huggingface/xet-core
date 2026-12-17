@@ -260,10 +260,6 @@ impl XetDownloadStreamGroup {
     /// first [`next`](XetDownloadStream::next) /
     /// [`blocking_next`](XetDownloadStream::blocking_next)).
     ///
-    /// Opening a stream does no I/O and never blocks, so this can be called
-    /// from any thread or executor (tokio, smol, async-std, futures), in
-    /// either runtime mode.
-    ///
     /// If `range` is `Some`, only the specified byte range of the file is
     /// reconstructed.
     ///
@@ -328,10 +324,7 @@ impl XetDownloadStreamGroup {
         Ok(bytes)
     }
 
-    /// Same as [`open_stream`](Self::open_stream), which never blocks.
-    ///
-    /// Unlike the method it replaced, this no longer fails on an external tokio runtime or panics inside an async
-    /// runtime.
+    /// Same as [`open_stream`](Self::open_stream).
     #[cfg(not(target_family = "wasm"))]
     #[deprecated(
         since = "1.9.0",
@@ -355,10 +348,6 @@ impl XetDownloadStreamGroup {
     /// paused until [`start`](XetUnorderedDownloadStream::start) is called
     /// (or the first [`next`](XetUnorderedDownloadStream::next) /
     /// [`blocking_next`](XetUnorderedDownloadStream::blocking_next)).
-    ///
-    /// Opening a stream does no I/O and never blocks, so this can be called
-    /// from any thread or executor (tokio, smol, async-std, futures), in
-    /// either runtime mode.
     ///
     /// If `range` is `Some`, only the specified byte range of the file is
     /// reconstructed.
@@ -390,10 +379,7 @@ impl XetDownloadStreamGroup {
         self.open_unordered_stream(file_info, range)
     }
 
-    /// Same as [`open_unordered_stream`](Self::open_unordered_stream), which never blocks.
-    ///
-    /// Unlike the method it replaced, this no longer fails on an external tokio runtime or panics inside an async
-    /// runtime.
+    /// Same as [`open_unordered_stream`](Self::open_unordered_stream).
     #[cfg(not(target_family = "wasm"))]
     #[deprecated(
         since = "1.9.0",
