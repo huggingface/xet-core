@@ -1,7 +1,7 @@
 # Shared Git support
 
-`git_extension_common` contains Git support shared by `git-xet` and the planned
-`git-hf` client. It is an unpublished workspace crate, with no dependency on the
+`git_extension_common` contains Git support shared by the `git_xet` and `git_xet_v2`
+crates. It is an unpublished workspace crate, with no dependency on the
 LFS transfer-agent protocol, CLI, or credential selection policy.
 
 The crate exports `GitRepo`, `GitUrl`, `Scheme`, `GitCredentialHelper`,

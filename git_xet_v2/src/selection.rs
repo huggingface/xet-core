@@ -1,5 +1,5 @@
 //! Chooses which files are stored with Xet. The rule must stay identical to the Hub's server-side
-//! selection, so a file is stored the same way whether it arrives through git-hf or another client:
+//! selection, so a file is stored the same way whether it arrives through git-xet or another client:
 //!
 //! ```text
 //! store_as_xet = size > TEXT_LIMIT || (is_binary(first 512 bytes) && size > BINARY_LIMIT)
@@ -20,7 +20,7 @@ pub(crate) const BINARY_SAMPLE_SIZE: usize = 512;
 ///
 /// This is a rule-for-rule port of the Hub's server-side check, which derives from the MIT-licensed
 /// `isBinaryFile` package (<https://github.com/gjtorikian/isBinaryFile>). Keep it identical, including
-/// rule order and boundary handling, so git-hf and the Hub agree on every input:
+/// rule order and boundary handling, so git-xet and the Hub agree on every input:
 ///
 /// 1. An empty sample is text.
 /// 2. A UTF-8, UTF-32 (BE or LE), or GB18030 byte order mark means text.

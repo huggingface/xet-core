@@ -1,5 +1,3 @@
-use std::path::PathBuf;
-
 use git_extension_common::process_wrapping::run_git_captured;
 
 use super::install::ConfigLocation;
@@ -16,30 +14,24 @@ pub fn global() -> Result<()> {
     uninstall_impl(ConfigLocation::Global)
 }
 
-// Remove git-xet registration from the local repo's Git config at
-// `repo_path` if valid or at the current working directory.
-pub fn local(repo_path: Option<PathBuf>) -> Result<()> {
-    uninstall_impl(ConfigLocation::Local(repo_path))
+// Remove git-xet registration from the Git config of the repository Git selects for the current directory.
+pub fn local() -> Result<()> {
+    uninstall_impl(ConfigLocation::Local)
 }
 
 // Remove git-xet registration from all Git config locations.
 pub fn all() -> Result<()> {
     system()?;
     global()?;
-    local(None)
+    local()
 }
 
 // Remove "lfs.customtransfer.xet" entirely from the Git config specified by `location`.
 // Remove "lfs.concurrenttransfers" from the same Git config as above.
 // Ignore errors if git-xet is not installed at the specified config.
 fn uninstall_impl(location: ConfigLocation) -> Result<()> {
-    let cwd = std::env::current_dir()?;
-
-    let (wd, loc_profile) = match location {
-        ConfigLocation::System => (cwd, "--system"),
-        ConfigLocation::Global => (cwd, "--global"),
-        ConfigLocation::Local(maybe_loc) => (maybe_loc.unwrap_or(cwd), "--local"),
-    };
+    let wd = std::env::current_dir()?;
+    let loc_profile = location.profile();
 
     let _ = run_git_captured(
         &wd,
@@ -81,10 +73,11 @@ mod tests {
         }
 
         // install with custom concurrency
-        install::local(Some(test_repo.path().to_owned()), Some(16))?;
+        let _cwd = CwdGuard::set(test_repo.path())?;
+        install::local(Some(16))?;
 
         // uninstall
-        local(Some(test_repo.path().to_owned()))?;
+        local()?;
 
         let git_lfs_env = run_git_captured_with_input_and_output(test_repo.path(), "lfs", &["env"])?;
         let (env_list, _err) = git_lfs_env.wait_with_output()?;
@@ -104,7 +97,8 @@ mod tests {
     fn test_uninstall_ignores_error_even_if_not_installed() -> Result<()> {
         let test_repo = TestRepo::new("main")?;
 
-        local(Some(test_repo.path().to_owned()))?;
+        let _cwd = CwdGuard::set(test_repo.path())?;
+        local()?;
 
         Ok(())
     }
@@ -122,11 +116,11 @@ mod tests {
         }
 
         // install local + global
-        install::local(Some(test_repo.path().to_owned()), Some(16))?;
+        let _cwd_guard = CwdGuard::set(test_repo.path())?;
+        install::local(Some(16))?;
         install::global(Some(32))?;
 
         // uninstall all
-        let _cwd_guard = CwdGuard::set(test_repo.path())?;
         all()?;
 
         let git_lfs_env = run_git_captured_with_input_and_output(test_repo.path(), "lfs", &["env"])?;

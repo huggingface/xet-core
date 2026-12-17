@@ -1,12 +1,15 @@
-use anyhow::Result;
-use clap::Parser;
-use git_xet::app::XetAgentApp;
+use std::process::ExitCode;
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    let app = XetAgentApp::parse();
+use git_xet::app::GitXetApp;
+use git_xet_v2::GIT_XET_PROGRAM;
 
-    app.run().await?;
-
-    Ok(())
+fn main() -> ExitCode {
+    let app = GitXetApp::parse_args();
+    match app.run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{GIT_XET_PROGRAM}: {error}");
+            ExitCode::FAILURE
+        },
+    }
 }
