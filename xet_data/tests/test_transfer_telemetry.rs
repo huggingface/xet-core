@@ -307,7 +307,10 @@ async fn test_download_reports_resumed_and_fallback_files() {
 
     let download = FileDownloadSession::new(env.config.clone(), None).await.unwrap();
     for path in [&fresh, &no_metadata, &resumed, &corrupt] {
-        download.download_file(&xfi, path, true).await.unwrap();
+        download
+            .download_file(&xfi, path, FileDownloadOptions::default().resume(true))
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(path).unwrap(), data);
     }
     download.finalize().await.unwrap();
