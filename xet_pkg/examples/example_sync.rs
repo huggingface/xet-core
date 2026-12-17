@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use xet::xet_session::{
-    HeaderMap, HeaderValue, Sha256Policy, XetFileMetadata, XetSessionBuilder, XetTaskState, header,
+    FileDownloadOptions, HeaderMap, HeaderValue, Sha256Policy, XetFileMetadata, XetSessionBuilder, XetTaskState, header,
 };
 
 #[derive(Parser)]
@@ -114,7 +114,7 @@ fn download_files(metadata_file: PathBuf, output_dir: PathBuf, endpoint: Option<
     let mut handles = Vec::with_capacity(n_files);
     for m in &metadata {
         let dest = output_dir.join(m.tracking_name.as_deref().unwrap_or("file"));
-        handles.push(group.start_download_file(m.xet_info.clone(), dest, false)?);
+        handles.push(group.start_download_file(m.xet_info.clone(), dest, FileDownloadOptions::default())?);
     }
 
     // Spawn a task to print progress; the main thread blocks in finish() below.

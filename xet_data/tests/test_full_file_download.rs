@@ -11,7 +11,9 @@ mod tests {
     use std::sync::Arc;
 
     use xet_data::processing::test_utils::TestEnvironment;
-    use xet_data::processing::{FileDownloadSession, FileUploadSession, Sha256Policy, XetFileInfo};
+    use xet_data::processing::{
+        FileDownloadOptions, FileDownloadSession, FileUploadSession, Sha256Policy, XetFileInfo,
+    };
 
     async fn upload_bytes(upload_session: &Arc<FileUploadSession>, name: &str, data: &[u8]) -> XetFileInfo {
         let (_id, mut cleaner) = upload_session
@@ -50,7 +52,10 @@ mod tests {
         let download_session = FileDownloadSession::new(env.config.clone(), None).await.unwrap();
         for (name, data, xfi) in &xfis {
             let out_path = env.base_dir.join(format!("out_{name}"));
-            let (_id, n_bytes) = download_session.download_file(xfi, &out_path, false).await.unwrap();
+            let (_id, n_bytes) = download_session
+                .download_file(xfi, &out_path, FileDownloadOptions::default())
+                .await
+                .unwrap();
 
             assert_eq!(n_bytes, data.len() as u64, "size mismatch for {name}");
             assert_eq!(fs::read(&out_path).unwrap(), *data, "content mismatch for {name}");

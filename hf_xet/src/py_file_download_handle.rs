@@ -73,7 +73,7 @@ impl PyXetFileDownload {
 mod tests {
     use pyo3::Python;
     use tempfile::tempdir;
-    use xet_pkg::xet_session::{Sha256Policy, XetFileInfo, XetSessionBuilder};
+    use xet_pkg::xet_session::{FileDownloadOptions, Sha256Policy, XetFileInfo, XetSessionBuilder};
 
     use super::*;
 
@@ -109,7 +109,9 @@ mod tests {
             .build_blocking()
             .unwrap();
         let dest = temp.path().join("out.bin");
-        let handle = group.start_download_file(file_info, dest.clone(), false).unwrap();
+        let handle = group
+            .start_download_file(file_info, dest.clone(), FileDownloadOptions::default())
+            .unwrap();
         let py_handle = PyXetFileDownload { inner: handle };
         assert!(py_handle.task_id().0 > 0);
         Python::attach(|py| {
@@ -132,7 +134,9 @@ mod tests {
             .build_blocking()
             .unwrap();
         let dest = temp.path().join("cancelled.bin");
-        let handle = group.start_download_file(file_info, dest, false).unwrap();
+        let handle = group
+            .start_download_file(file_info, dest, FileDownloadOptions::default())
+            .unwrap();
         let py_handle = PyXetFileDownload { inner: handle };
         // cancel should not panic
         py_handle.cancel();

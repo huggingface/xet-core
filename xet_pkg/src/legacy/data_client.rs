@@ -6,7 +6,7 @@ use tracing::{Instrument, Span, info_span, instrument};
 use xet_client::cas_client::auth::TokenRefresher;
 pub use xet_data::processing::data_client::hash_files_async;
 use xet_data::processing::data_client::{clean_bytes, default_config};
-use xet_data::processing::{FileDownloadSession, FileUploadSession, Sha256Policy, XetFileInfo};
+use xet_data::processing::{FileDownloadOptions, FileDownloadSession, FileUploadSession, Sha256Policy, XetFileInfo};
 use xet_data::{DataError, Result};
 use xet_runtime::core::XetContext;
 use xet_runtime::core::par_utils::run_constrained_with_semaphore;
@@ -167,7 +167,7 @@ pub async fn download_async(
 
     for ((file_info, file_path), updater) in file_infos.into_iter().zip(updaters) {
         let path = PathBuf::from(&file_path);
-        let (id, handle) = session.download_file_background(file_info, path, false)?;
+        let (id, handle) = session.download_file_background(file_info, path, FileDownloadOptions::default())?;
 
         let bridge = updater.map(|u| ItemProgressCallbackUpdater::start(session.clone(), id, u));
 

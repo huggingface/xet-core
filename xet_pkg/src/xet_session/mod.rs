@@ -50,8 +50,8 @@
 //! Call [`XetSession::new_file_download_group`] to obtain an [`AuthGroupBuilder`].
 //! Configure auth similarly, then call [`build`](AuthGroupBuilder::build) (async) or
 //! [`build_blocking`](AuthGroupBuilder::build_blocking) (sync).
-//! Queue files with [`download_file_to_path`](XetFileDownloadGroup::download_file_to_path) /
-//! [`download_file_to_path_blocking`](XetFileDownloadGroup::download_file_to_path_blocking),
+//! Queue files with [`start_download_file`](XetFileDownloadGroup::start_download_file),
+//! passing per-file [`FileDownloadOptions`] (for example to resume an interrupted download),
 //! then call [`finish`](XetFileDownloadGroup::finish) (async) or
 //! [`finish_blocking`](XetFileDownloadGroup::finish_blocking) (sync) to wait for all
 //! transfers to complete and receive an [`XetDownloadGroupReport`] containing
@@ -101,7 +101,7 @@
 //! # Quick start — sync API
 //!
 //! ```rust,no_run
-//! use xet::xet_session::{Sha256Policy, XetFileInfo, XetSessionBuilder};
+//! use xet::xet_session::{FileDownloadOptions, Sha256Policy, XetFileInfo, XetSessionBuilder};
 //!
 //! # fn example() -> Result<(), xet::xet_session::SessionError> {
 //! let session = XetSessionBuilder::new().build()?;
@@ -123,7 +123,8 @@
 //!     .with_token_info("read-token", 1_700_000_000)
 //!     .build_blocking()?;
 //! let info = meta.xet_info.clone();
-//! let dl_handle = group.start_download_file(info, "out/file.bin".into(), false)?;
+//! let dl_handle =
+//!     group.start_download_file(info, "out/file.bin".into(), FileDownloadOptions::default())?;
 //! let finish_report = group.finish_blocking()?;
 //! let r = finish_report.downloads.get(&dl_handle.task_id()).unwrap();
 //! # Ok(())
@@ -133,7 +134,7 @@
 //! # Quick start — async API
 //!
 //! ```rust,no_run
-//! use xet::xet_session::{Sha256Policy, XetFileInfo, XetSessionBuilder};
+//! use xet::xet_session::{FileDownloadOptions, Sha256Policy, XetFileInfo, XetSessionBuilder};
 //!
 //! # async fn example() -> Result<(), xet::xet_session::SessionError> {
 //! // build() auto-detects: if inside a suitable tokio runtime, wraps it;
@@ -159,7 +160,8 @@
 //!     .build()
 //!     .await?;
 //! let info = meta.xet_info.clone();
-//! let dl_handle = group.start_download_file(info, "out/file.bin".into(), false)?;
+//! let dl_handle =
+//!     group.start_download_file(info, "out/file.bin".into(), FileDownloadOptions::default())?;
 //! let finish_report = group.finish().await?;
 //! let r = finish_report.downloads.get(&dl_handle.task_id()).unwrap();
 //! # Ok(())
@@ -290,6 +292,8 @@ pub use upload_commit::{XetCommitReport, XetFileMetadata, XetUploadCommit, XetUp
 pub use upload_file_handle::XetFileUpload;
 pub use upload_stream_handle::XetStreamUpload;
 pub use xet_data::deduplication::DeduplicationMetrics;
+#[cfg(not(target_family = "wasm"))]
+pub use xet_data::processing::FileDownloadOptions;
 pub use xet_data::processing::{Sha256Policy, XetFileInfo};
 pub use xet_data::progress_tracking::{GroupProgressReport, ItemProgressReport, ShardUploadProgressReport};
 pub use xet_runtime::config::XetConfig;

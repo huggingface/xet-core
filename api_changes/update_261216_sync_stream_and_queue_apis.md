@@ -50,23 +50,25 @@ they are migrated. Every caller in this repository has been migrated.
 
 ## `hf-xet`: `XetFileDownloadGroup::start_download_file`
 
-`start_download_file` has not been released, so it changed in place without deprecation:
+`start_download_file` has not been released, so it changed in place without deprecation. Compared
+with [update_261123_start_download_file_with_resume.md](update_261123_start_download_file_with_resume.md):
 
 ```rust
 // Before (unreleased)
-pub async fn start_download_file(&self, file_info: XetFileInfo, dest_path: PathBuf, resume: bool)
+pub async fn start_download_file(&self, file_info: XetFileInfo, dest_path: PathBuf, options: FileDownloadOptions)
     -> Result<XetFileDownload, XetError>;
-pub fn start_download_file_blocking(&self, file_info: XetFileInfo, dest_path: PathBuf, resume: bool)
+pub fn start_download_file_blocking(&self, file_info: XetFileInfo, dest_path: PathBuf, options: FileDownloadOptions)
     -> Result<XetFileDownload, XetError>;
 // After
-pub fn start_download_file(&self, file_info: XetFileInfo, dest_path: PathBuf, resume: bool)
+pub fn start_download_file(&self, file_info: XetFileInfo, dest_path: PathBuf, options: FileDownloadOptions)
     -> Result<XetFileDownload, XetError>;
 ```
 
 `start_download_file_blocking` is removed. Drop the `.await` from `start_download_file` calls and
 rename `start_download_file_blocking` calls to `start_download_file`. The deprecated
-`download_file_to_path` / `download_file_to_path_blocking` now delegate to it, with the same
-relaxed runtime-mode behavior as the stream methods above.
+`download_file_to_path` / `download_file_to_path_blocking` now delegate to
+`start_download_file(.., FileDownloadOptions::default())`, with the same relaxed runtime-mode
+behavior as the stream methods above.
 
 ## `hf_xet` (Python)
 
