@@ -21,8 +21,8 @@ use bytes::Bytes;
 use serial_test::serial;
 use tempfile::{TempDir, tempdir};
 use xet::xet_session::{
-    SessionError, Sha256Policy, XetDownloadStream, XetDownloadStreamGroup, XetFileInfo, XetFileMetadata, XetSession,
-    XetSessionBuilder, XetTaskState, XetUnorderedDownloadStream,
+    FileDownloadOptions, SessionError, Sha256Policy, XetDownloadStream, XetDownloadStreamGroup, XetFileInfo,
+    XetFileMetadata, XetSession, XetSessionBuilder, XetTaskState, XetUnorderedDownloadStream,
 };
 use xet_runtime::fd_diagnostics::{count_open_fds, report_fd_count};
 
@@ -80,7 +80,10 @@ async fn assert_roundtrip_async(session: &XetSession, endpoint: &str, temp: &Tem
         .build()
         .await
         .unwrap();
-    group.start_download_file(file_info, dest.clone(), false).await.unwrap();
+    group
+        .start_download_file(file_info, dest.clone(), FileDownloadOptions::default())
+        .await
+        .unwrap();
     group.finish().await.unwrap();
     assert_eq!(fs::read(&dest).unwrap(), data);
 }
@@ -96,7 +99,9 @@ fn assert_roundtrip_sync(session: &XetSession, endpoint: &str, temp: &TempDir, d
         .with_endpoint(endpoint)
         .build_blocking()
         .unwrap();
-    group.start_download_file_blocking(file_info, dest.clone(), false).unwrap();
+    group
+        .start_download_file_blocking(file_info, dest.clone(), FileDownloadOptions::default())
+        .unwrap();
     group.finish_blocking().unwrap();
     assert_eq!(fs::read(&dest).unwrap(), data);
 }
@@ -135,7 +140,7 @@ async fn assert_upload_from_path_roundtrip_async(
         .await
         .unwrap();
     group
-        .start_download_file(to_file_info(&file_meta), dest.clone(), false)
+        .start_download_file(to_file_info(&file_meta), dest.clone(), FileDownloadOptions::default())
         .await
         .unwrap();
     group.finish().await.unwrap();
@@ -174,7 +179,7 @@ fn assert_upload_from_path_roundtrip_sync(
         .build_blocking()
         .unwrap();
     group
-        .start_download_file_blocking(to_file_info(&file_meta), dest.clone(), false)
+        .start_download_file_blocking(to_file_info(&file_meta), dest.clone(), FileDownloadOptions::default())
         .unwrap();
     group.finish_blocking().unwrap();
     assert_eq!(fs::read(&dest).unwrap(), data);
@@ -321,7 +326,7 @@ async fn async_upload_from_path_roundtrip() {
         .await
         .unwrap();
     group
-        .start_download_file(file_meta.xet_info.clone(), dest.clone(), false)
+        .start_download_file(file_meta.xet_info.clone(), dest.clone(), FileDownloadOptions::default())
         .await
         .unwrap();
     group.finish().await.unwrap();
@@ -371,7 +376,7 @@ async fn async_multiple_files_in_one_commit() {
     for (i, file_meta) in metas.iter().enumerate() {
         let dest = temp.path().join(format!("out_{i}.bin"));
         group
-            .start_download_file(file_meta.xet_info.clone(), dest.clone(), false)
+            .start_download_file(file_meta.xet_info.clone(), dest.clone(), FileDownloadOptions::default())
             .await
             .unwrap();
         dest_paths.push(dest);
@@ -452,7 +457,10 @@ async fn async_multiple_commits_and_groups() {
         .build()
         .await
         .unwrap();
-    group1.start_download_file(info_a, dest_a.clone(), false).await.unwrap();
+    group1
+        .start_download_file(info_a, dest_a.clone(), FileDownloadOptions::default())
+        .await
+        .unwrap();
     group1.finish().await.unwrap();
 
     let group2 = session
@@ -462,7 +470,10 @@ async fn async_multiple_commits_and_groups() {
         .build()
         .await
         .unwrap();
-    group2.start_download_file(info_b, dest_b.clone(), false).await.unwrap();
+    group2
+        .start_download_file(info_b, dest_b.clone(), FileDownloadOptions::default())
+        .await
+        .unwrap();
     group2.finish().await.unwrap();
 
     assert_eq!(fs::read(&dest_a).unwrap(), b"commit A data");
@@ -541,7 +552,10 @@ async fn async_download_unknown_size_roundtrip() {
         .build()
         .await
         .unwrap();
-    group.start_download_file(hash_only, dest.clone(), false).await.unwrap();
+    group
+        .start_download_file(hash_only, dest.clone(), FileDownloadOptions::default())
+        .await
+        .unwrap();
     let report = group.finish().await.unwrap();
 
     for dl in report.downloads.values() {
@@ -571,7 +585,7 @@ async fn async_download_invalid_hash_fails() {
                 sha256: None,
             },
             temp.path().join("missing.bin"),
-            false,
+            FileDownloadOptions::default(),
         )
         .await
         .unwrap();
@@ -616,8 +630,14 @@ async fn async_upload_from_path_multiple_files() {
         .build()
         .await
         .unwrap();
-    group.start_download_file(info_a, dest_a.clone(), false).await.unwrap();
-    group.start_download_file(info_b, dest_b.clone(), false).await.unwrap();
+    group
+        .start_download_file(info_a, dest_a.clone(), FileDownloadOptions::default())
+        .await
+        .unwrap();
+    group
+        .start_download_file(info_b, dest_b.clone(), FileDownloadOptions::default())
+        .await
+        .unwrap();
     group.finish().await.unwrap();
 
     assert_eq!(fs::read(&dest_a).unwrap(), b"file A from path");
@@ -685,8 +705,12 @@ fn blocking_multiple_files_roundtrip() {
         .with_endpoint(&endpoint)
         .build_blocking()
         .unwrap();
-    group.start_download_file_blocking(info_a, dest_a.clone(), false).unwrap();
-    group.start_download_file_blocking(info_b, dest_b.clone(), false).unwrap();
+    group
+        .start_download_file_blocking(info_a, dest_a.clone(), FileDownloadOptions::default())
+        .unwrap();
+    group
+        .start_download_file_blocking(info_b, dest_b.clone(), FileDownloadOptions::default())
+        .unwrap();
     group.finish_blocking().unwrap();
 
     assert_eq!(fs::read(&dest_a).unwrap(), data_a);
@@ -762,7 +786,9 @@ fn blocking_multiple_commits_and_groups() {
         .with_endpoint(&endpoint)
         .build_blocking()
         .unwrap();
-    group1.start_download_file_blocking(info_a, dest_a.clone(), false).unwrap();
+    group1
+        .start_download_file_blocking(info_a, dest_a.clone(), FileDownloadOptions::default())
+        .unwrap();
     group1.finish_blocking().unwrap();
     assert_eq!(fs::read(&dest_a).unwrap(), b"blocking commit A");
 
@@ -773,7 +799,9 @@ fn blocking_multiple_commits_and_groups() {
         .with_endpoint(&endpoint)
         .build_blocking()
         .unwrap();
-    group2.start_download_file_blocking(info_b, dest_b.clone(), false).unwrap();
+    group2
+        .start_download_file_blocking(info_b, dest_b.clone(), FileDownloadOptions::default())
+        .unwrap();
     group2.finish_blocking().unwrap();
     assert_eq!(fs::read(&dest_b).unwrap(), b"blocking commit B");
 }
@@ -843,7 +871,10 @@ fn bridge_multiple_files() {
             for (index, file_meta) in metas.iter().enumerate() {
                 let info = file_meta.xet_info.clone();
                 let dest = temp.path().join(format!("{tag}_out_{index}.bin"));
-                group.start_download_file(info, dest.clone(), false).await.unwrap();
+                group
+                    .start_download_file(info, dest.clone(), FileDownloadOptions::default())
+                    .await
+                    .unwrap();
                 outputs.push(dest);
             }
             group.finish().await.unwrap();
@@ -952,8 +983,14 @@ fn deficient_tokio_no_drivers_multiple_files() {
             .build()
             .await
             .unwrap();
-        group.start_download_file(info_a, dest_a.clone(), false).await.unwrap();
-        group.start_download_file(info_b, dest_b.clone(), false).await.unwrap();
+        group
+            .start_download_file(info_a, dest_a.clone(), FileDownloadOptions::default())
+            .await
+            .unwrap();
+        group
+            .start_download_file(info_b, dest_b.clone(), FileDownloadOptions::default())
+            .await
+            .unwrap();
         group.finish().await.unwrap();
 
         assert_eq!(fs::read(&dest_a).unwrap(), b"deficient A");
@@ -1128,7 +1165,7 @@ async fn async_abort_rejects_download_on_existing_group() {
                 sha256: None,
             },
             PathBuf::from("dest.bin"),
-            false,
+            FileDownloadOptions::default(),
         )
         .await
         .err()
@@ -1174,7 +1211,7 @@ async fn async_separate_sessions_are_isolated() {
         .await
         .unwrap();
     group
-        .start_download_file(info1, temp2.path().join("cross.bin"), false)
+        .start_download_file(info1, temp2.path().join("cross.bin"), FileDownloadOptions::default())
         .await
         .unwrap();
     assert!(group.finish().await.is_err());
@@ -2171,7 +2208,9 @@ fn fd_leak_isolate_components() {
                 .build_blocking()
                 .unwrap();
             let dest = temp.path().join("leak.out");
-            group.start_download_file_blocking(file_info, dest, false).unwrap();
+            group
+                .start_download_file_blocking(file_info, dest, FileDownloadOptions::default())
+                .unwrap();
             group.finish_blocking().unwrap();
         }
         drop(session);
@@ -2250,7 +2289,7 @@ fn fd_leak_session_components_breakdown() {
         report_fd_count("breakdown: after download group build");
 
         group
-            .start_download_file_blocking(file_meta.xet_info, dest.clone(), false)
+            .start_download_file_blocking(file_meta.xet_info, dest.clone(), FileDownloadOptions::default())
             .unwrap();
         report_fd_count("breakdown: after download_file");
 

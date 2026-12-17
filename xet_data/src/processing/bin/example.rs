@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};
 use xet_data::processing::configurations::TranslatorConfig;
-use xet_data::processing::{FileUploadSession, Sha256Policy, XetFileInfo};
+use xet_data::processing::{FileDownloadOptions, FileUploadSession, Sha256Policy, XetFileInfo};
 use xet_runtime::core::XetContext;
 
 #[derive(Parser)]
@@ -137,7 +137,9 @@ async fn smudge(_name: Arc<str>, mut reader: impl Read, output_path: PathBuf) ->
     let config = TranslatorConfig::local_config(&runtime, cas_path)?;
     let session = xet_data::processing::FileDownloadSession::new(config.into(), None).await?;
 
-    let (_id, _n_bytes) = session.download_file(&xet_file, &output_path, false).await?;
+    let (_id, _n_bytes) = session
+        .download_file(&xet_file, &output_path, FileDownloadOptions::default())
+        .await?;
 
     Ok(())
 }

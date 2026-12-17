@@ -218,4 +218,50 @@ class TestFileDownloadResume:
         assert result.file_info.file_size == len(data)
         assert result.file_info.hash
 
+    def test_resume_with_custom_metadata_log_path(self, endpoint, tmp_path):
+        data = b"resume with a caller-chosen resume metadata log path"
+        info = upload_bytes_get_info(endpoint, data)
+        dest = tmp_path / "out.bin"
+        log_path = tmp_path / "logs" / "out.bin.resume"
 
+        with hf_xet.XetSession().new_file_download_group(endpoint=endpoint) as group:
+            group.start_download_file(info, str(dest), resume=True, resume_metadata_log_path=str(log_path))
+
+        assert dest.read_bytes() == data
+        # The log is written at the custom path (creating its parent) and removed on completion.
+        assert log_path.parent.is_dir()
+        assert not log_path.exists()
+
+    def test_resume_metadata_log_path_accepts_pathlike(self, endpoint, tmp_path):
+        data = b"resume metadata log path given as a pathlib.Path"
+        info = upload_bytes_get_info(endpoint, data)
+        dest = tmp_path / "out.bin"
+
+        with hf_xet.XetSession().new_file_download_group(endpoint=endpoint) as group:
+            group.start_download_file(info, str(dest), resume=True, resume_metadata_log_path=tmp_path / "out.resume")
+
+        assert dest.read_bytes() == data
+
+    def test_resume_with_truncate_downloads_in_full(self, endpoint, tmp_path):
+        data = b"truncate restarts a resumable download from scratch"
+        info = upload_bytes_get_info(endpoint, data)
+        dest = tmp_path / "out.bin"
+        # Leftover bytes that are not a prefix of the file must be discarded.
+        dest.write_bytes(b"garbage left over from an earlier attempt" * 4)
+
+        group = hf_xet.XetSession().new_file_download_group(endpoint=endpoint)
+        h = group.start_download_file(info, str(dest), resume=True, truncate=True)
+        group.wait_to_finish()
+
+        assert dest.read_bytes() == data
+        assert h.result().file_info.file_size == len(data)
+
+    def test_truncate_without_resume_is_a_plain_download(self, endpoint, tmp_path):
+        data = b"truncate has no effect without resume"
+        info = upload_bytes_get_info(endpoint, data)
+        dest = tmp_path / "out.bin"
+
+        with hf_xet.XetSession().new_file_download_group(endpoint=endpoint) as group:
+            group.start_download_file(info, str(dest), truncate=True)
+
+        assert dest.read_bytes() == data

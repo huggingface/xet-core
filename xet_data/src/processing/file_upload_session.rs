@@ -942,7 +942,7 @@ mod tests {
 
     use xet_runtime::core::XetContext;
 
-    use crate::processing::{FileDownloadSession, FileUploadSession, XetFileInfo};
+    use crate::processing::{FileDownloadOptions, FileDownloadSession, FileUploadSession, XetFileInfo};
 
     /// Cleans (converts) a regular file into a pointer file.
     ///
@@ -996,7 +996,10 @@ mod tests {
         let config = TranslatorConfig::local_config(&ctx, cas_path).unwrap();
         let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-        let (_id, _n_bytes) = session.download_file(&xet_file, output_path, false).await.unwrap();
+        let (_id, _n_bytes) = session
+            .download_file(&xet_file, output_path, FileDownloadOptions::default())
+            .await
+            .unwrap();
     }
 
     use std::fs::{read, write};

@@ -5,7 +5,9 @@ mod tests {
     use std::time::Duration;
 
     use xet_data::processing::test_utils::TestEnvironment;
-    use xet_data::processing::{FileDownloadSession, FileUploadSession, Sha256Policy, XetFileInfo};
+    use xet_data::processing::{
+        FileDownloadOptions, FileDownloadSession, FileUploadSession, Sha256Policy, XetFileInfo,
+    };
 
     async fn upload_bytes(upload_session: &Arc<FileUploadSession>, name: &str, data: &[u8]) -> XetFileInfo {
         let (_id, mut cleaner) = upload_session
@@ -258,7 +260,10 @@ mod tests {
         tokio::task::yield_now().await;
 
         let out_path = env.base_dir.join("after_drop.txt");
-        let (_id2, n_bytes) = download_session.download_file(&xfi, &out_path, false).await.unwrap();
+        let (_id2, n_bytes) = download_session
+            .download_file(&xfi, &out_path, FileDownloadOptions::default())
+            .await
+            .unwrap();
         assert_eq!(n_bytes, original_data.len() as u64);
         assert_eq!(fs::read(&out_path).unwrap(), original_data);
     }
@@ -269,7 +274,10 @@ mod tests {
         let (env, download_session, xfi) = setup_single("compare_test", &original_data).await;
 
         let out_path = env.base_dir.join("sequential.bin");
-        let (_id, _) = download_session.download_file(&xfi, &out_path, false).await.unwrap();
+        let (_id, _) = download_session
+            .download_file(&xfi, &out_path, FileDownloadOptions::default())
+            .await
+            .unwrap();
         let sequential_result = fs::read(&out_path).unwrap();
 
         let (_id2, mut stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
