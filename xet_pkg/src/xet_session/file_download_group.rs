@@ -742,6 +742,161 @@ mod tests {
         assert!(matches!(err, XetError::UserCancelled(_)));
     }
 
+    // ── Abort behavior ────────────────────────────────────────────────────────
+
+    /// Cancellation must stop the network transfer, not only the caller-facing task (#942).
+    #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
+    mod network_transfer {
+        use std::ops::RangeInclusive;
+        use std::time::Instant;
+
+        use xet_client::cas_client::simulation::{
+            ClientTestingUtils, LocalTestServer, LocalTestServerBuilder, NetworkProfileOptions, RandomFileContents,
+        };
+        use xet_runtime::config::XetConfig;
+
+        use super::*;
+
+        const RANGE_SIZE: usize = 64 * 1024;
+        const DOWNLOAD_STARTED_BYTES: u64 = 128 * 1024;
+
+        /// Starts a local CAS that serves at most 512 KiB/s and counts the bytes it sends.
+        ///
+        /// The server runs on its own runtime so it outlives an owned Xet runtime: sigint_abort() can
+        /// then tear down the client without also stopping the measurement endpoint.
+        fn start_throttled_server() -> (tokio::runtime::Runtime, LocalTestServer) {
+            let server_runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            let server = server_runtime.block_on(async {
+                LocalTestServerBuilder::new()
+                    .with_network_profile(NetworkProfileOptions::new().with_bandwidth_bytes_per_sec(512 * 1024).build())
+                    .start()
+                    .await
+            });
+            (server_runtime, server)
+        }
+
+        /// Uploads a file with one 64 KiB range from each seed's xorb.
+        fn upload_file(
+            server_runtime: &tokio::runtime::Runtime,
+            server: &LocalTestServer,
+            seeds: RangeInclusive<u64>,
+        ) -> RandomFileContents {
+            let term_spec: Vec<(u64, (u64, u64))> = seeds.map(|seed| (seed, (0, 1))).collect();
+            server_runtime
+                .block_on(server.client().upload_random_file(&term_spec, RANGE_SIZE))
+                .unwrap()
+        }
+
+        /// A session that downloads one range at a time, so a cancellation may let at most one range drain.
+        fn new_session() -> XetSession {
+            let config = XetConfig::default()
+                .with_config("client.ac_max_download_concurrency", 1)
+                .unwrap();
+            let session = XetSessionBuilder::new_with_config(config).build().unwrap();
+            assert_eq!(session.inner.ctx.runtime.mode(), RuntimeMode::Owned);
+            session
+        }
+
+        fn new_group(session: &XetSession, server: &LocalTestServer) -> XetFileDownloadGroup {
+            session
+                .new_file_download_group()
+                .unwrap()
+                .with_endpoint(server.http_endpoint())
+                .build_blocking()
+                .unwrap()
+        }
+
+        fn file_info(file: &RandomFileContents) -> XetFileInfo {
+            XetFileInfo {
+                hash: file.file_hash.to_string(),
+                file_size: Some(file.data.len() as u64),
+                sha256: None,
+            }
+        }
+
+        fn wait_for_download_to_start(server: &LocalTestServer, bytes_before: u64) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while server.total_download_bytes_transferred() < bytes_before + DOWNLOAD_STARTED_BYTES {
+                assert!(Instant::now() < deadline, "download never started");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn assert_network_transfer_stops_after(
+            cancel: impl FnOnce(&XetSession, &XetFileDownloadGroup, &XetFileDownload),
+        ) {
+            let (server_runtime, server) = start_throttled_server();
+            let file = upload_file(&server_runtime, &server, 1..=64);
+            let session = new_session();
+            let group = new_group(&session, &server);
+            let temp = tempdir().unwrap();
+            let download_bytes_before = server.total_download_bytes_transferred();
+
+            let download = group
+                .start_download_file_blocking(file_info(&file), temp.path().join("download.bin"), false)
+                .unwrap();
+            wait_for_download_to_start(&server, download_bytes_before);
+
+            cancel(&session, &group, &download);
+
+            // One second is ample for one 64 KiB in-flight range to drain at <= 512 KiB/s.
+            std::thread::sleep(Duration::from_secs(1));
+            let download_bytes_after_grace = server.total_download_bytes_transferred();
+            std::thread::sleep(Duration::from_millis(500));
+            let download_bytes_after_observation = server.total_download_bytes_transferred();
+
+            assert_eq!(
+                download_bytes_after_observation,
+                download_bytes_after_grace,
+                "download kept transferring after cancellation: {} bytes",
+                download_bytes_after_observation - download_bytes_after_grace,
+            );
+        }
+
+        #[test]
+        fn test_group_abort_stops_network_transfer() {
+            assert_network_transfer_stops_after(|_, group, _| group.abort().unwrap());
+        }
+
+        #[test]
+        fn test_file_cancel_stops_network_transfer() {
+            assert_network_transfer_stops_after(|_, _, download| download.cancel());
+        }
+
+        #[test]
+        // session.sigint_abort() is a positive control that stops the same network transfer.
+        fn test_sigint_abort_stops_network_transfer() {
+            assert_network_transfer_stops_after(|session, _, _| session.sigint_abort().unwrap());
+        }
+
+        #[test]
+        // Aborting one group must leave another group of the same session downloading to completion.
+        fn test_group_abort_leaves_other_group_intact() {
+            let (server_runtime, server) = start_throttled_server();
+            let aborted_file = upload_file(&server_runtime, &server, 1..=64);
+            let kept_file = upload_file(&server_runtime, &server, 101..=104);
+            let session = new_session();
+            let aborted_group = new_group(&session, &server);
+            let kept_group = new_group(&session, &server);
+            let temp = tempdir().unwrap();
+            let kept_path = temp.path().join("kept.bin");
+            let download_bytes_before = server.total_download_bytes_transferred();
+
+            aborted_group
+                .start_download_file_blocking(file_info(&aborted_file), temp.path().join("aborted.bin"), false)
+                .unwrap();
+            wait_for_download_to_start(&server, download_bytes_before);
+            kept_group
+                .start_download_file_blocking(file_info(&kept_file), kept_path.clone(), false)
+                .unwrap();
+            aborted_group.abort().unwrap();
+
+            let report = kept_group.finish_blocking().unwrap();
+            assert_eq!(report.downloads.len(), 1);
+            assert!(std::fs::read(&kept_path).unwrap() == kept_file.data, "kept download has the wrong content");
+        }
+    }
+
     // ── Independence ─────────────────────────────────────────────────────────
 
     #[tokio::test(flavor = "multi_thread")]
