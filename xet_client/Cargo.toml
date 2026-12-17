@@ -63,6 +63,7 @@ jiff = { workspace = true }
 uuid = { workspace = true, features = ["v7"] }
 futures-util = { workspace = true, optional = true }
 redb = { workspace = true }
+httparse = { workspace = true, optional = true }
 human-bandwidth = { workspace = true, optional = true }
 hyper = { workspace = true }
 tokio = { workspace = true }
@@ -83,6 +84,7 @@ analysis = ["dep:clap"]
 simulation = [
     "dep:axum",
     "dep:futures-util",
+    "dep:httparse",
     "dep:human-bandwidth",
     "dep:tower-http",
     "dep:clap",

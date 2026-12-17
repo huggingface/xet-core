@@ -72,6 +72,7 @@ half = "2.7"
 heapify = "0.2"
 redb = "3.1"
 http = "1"
+httparse = "1.10"
 human-bandwidth = "0.1"
 hyper = "1.12"
 hyper-util = "0.1"
@@ -112,7 +113,7 @@ static_assertions = "1.1"
 sysinfo = "0.39"
 tempfile = "3.25"
 thiserror = "2.0"
-tokio = { version = "1.49" }
+tokio = { version = "1.50" }
 tokio-retry = "0.3"
 tokio-util = { version = "0.7" }
 tokio_with_wasm = "0.8"
