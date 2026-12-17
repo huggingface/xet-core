@@ -20,12 +20,12 @@ impl XetRuntime {
 
     /// Wasm has no real blocking thread pool — `tokio_with_wasm::task::spawn_blocking`
     /// runs `f` inline and returns a completed `JoinHandle`.
-    pub fn spawn_blocking<F, R>(self: &Arc<Self>, f: F) -> tokio_with_wasm::task::JoinHandle<R>
+    pub fn spawn_blocking<F, R>(self: &Arc<Self>, f: F) -> tokio_with_wasm::alias::task::JoinHandle<R>
     where
         F: FnOnce() -> R + Send + 'static,
         R: Send + 'static,
     {
-        tokio_with_wasm::task::spawn_blocking(f)
+        tokio_with_wasm::alias::task::spawn_blocking(f)
     }
 
     pub fn current_if_exists() -> Option<Arc<Self>> {
