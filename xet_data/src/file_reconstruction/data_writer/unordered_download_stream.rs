@@ -19,9 +19,9 @@ use super::unordered_writer::{CompletedTerm, UnorderedWriterProgress};
 /// Created by [`FileReconstructor::reconstruct_to_unordered_stream`]. The
 /// reconstruction task is spawned immediately but pauses until
 /// [`start`](Self::start) is called (or the first [`next`](Self::next) /
-/// [`blocking_next`](Self::blocking_next)). Because the `tokio::spawn`
-/// happens at construction time, subsequent calls to `start()`, `next()`,
-/// and `blocking_next()` do **not** require a tokio runtime context.
+/// [`blocking_next`](Self::blocking_next)). The task runs on the
+/// reconstructor's runtime, so `start()`, `next()`, and `blocking_next()` do
+/// **not** require a tokio runtime context.
 ///
 /// Unlike [`DownloadStream`](super::download_stream::DownloadStream), data
 /// chunks may arrive out of order. Each chunk is returned as `(offset, Bytes)`

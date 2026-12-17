@@ -277,7 +277,7 @@ impl XetDownloadStreamGroup {
         })
     }
 
-    /// Async version of [`open_stream`](Self::open_stream), which does not need to be awaited.
+    /// Same as [`open_stream`](Self::open_stream).
     #[deprecated(
         since = "1.9.0",
         note = "use `open_stream`, which is synchronous and works in every runtime mode"
@@ -366,7 +366,7 @@ impl XetDownloadStreamGroup {
         })
     }
 
-    /// Async version of [`open_unordered_stream`](Self::open_unordered_stream), which does not need to be awaited.
+    /// Same as [`open_unordered_stream`](Self::open_unordered_stream).
     #[deprecated(
         since = "1.9.0",
         note = "use `open_unordered_stream`, which is synchronous and works in every runtime mode"

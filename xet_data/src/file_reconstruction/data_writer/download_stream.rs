@@ -17,9 +17,8 @@ use super::sequential_writer::{SequentialRetrievalItem, SequentialWriter};
 /// Created by [`FileReconstructor::reconstruct_to_stream`].  The reconstruction
 /// task is spawned immediately but pauses until [`start`](Self::start) is
 /// called (or the first [`next`](Self::next) / [`blocking_next`](Self::blocking_next)).
-/// Because the `tokio::spawn` happens at construction time, subsequent calls to
-/// `start()`, `next()`, and `blocking_next()` do **not** require a tokio runtime
-/// context.
+/// The task runs on the reconstructor's runtime, so `start()`, `next()`, and
+/// `blocking_next()` do **not** require a tokio runtime context.
 ///
 /// Data is delivered by pulling items directly from the sequential writer's
 /// internal queue, bypassing the synchronous writer thread entirely. Each call
