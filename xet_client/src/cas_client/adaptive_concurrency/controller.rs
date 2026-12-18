@@ -547,8 +547,9 @@ impl AdaptiveConcurrencyController {
                 .predicted_rtt(reference_size, new_concurrency)
                 .unwrap_or(f64::INFINITY);
 
-            if predicted_rtt < target_rtt_secs {
-                self.concurrency_semaphore.increment_total_permits(1);
+            // At the maximum the increment is a no-op; skip the timer reset and the log line, so that a decrease
+            // that follows is not held off.
+            if predicted_rtt < target_rtt_secs && self.concurrency_semaphore.increment_total_permits(1).is_some() {
                 let new_concurrency_actual = self.concurrency_semaphore.total_permits();
                 state_lg.last_adjustment_time = Instant::now();
 
@@ -574,13 +575,13 @@ impl AdaptiveConcurrencyController {
             // Only adjust down on a completed transfer (or an explicit failure); intermediate progress reports
             // from an in-flight transfer past ac_max_healthy_rtt must wait for completion so they don't ratchet
             // permits down repeatedly before the transfer finishes.
-            if state_lg.last_adjustment_time.elapsed() > self.min_concurrency_decrease_delay {
-                let old_concurrency = self.concurrency_semaphore.total_permits();
+            let old_concurrency = self.concurrency_semaphore.total_permits();
 
-                // Attempt decrement; we're delegating the bounds checking entirely to the semaphore, so
-                // we don't care about whether it succeeded or not.
-                let _ = self.concurrency_semaphore.decrement_total_permits(1);
-
+            // The semaphore does the bounds checking.  At the minimum the decrement is a no-op; skip the timer reset
+            // and the log line, since resetting the timer would also hold off increases.
+            if state_lg.last_adjustment_time.elapsed() > self.min_concurrency_decrease_delay
+                && self.concurrency_semaphore.decrement_total_permits(1).is_some()
+            {
                 let new_concurrency = self.concurrency_semaphore.total_permits();
                 state_lg.last_adjustment_time = Instant::now();
 
@@ -1292,5 +1293,59 @@ mod tests {
             }
         }
         assert!(logs_contain("reason: success ratio below threshold (connection struggling)"));
+    }
+
+    /// Trains a controller with fast, healthy transfers of varied sizes, so that the success ratio is above the
+    /// increase threshold and the RTT model predicts sub-second transfers.
+    async fn train_healthy(controller: &Arc<AdaptiveConcurrencyController>, n: usize) {
+        let sizes: [u64; 4] = [1 << 20, 2 << 20, 3 << 20, 4 << 20];
+        for i in 0..n {
+            advance(Duration::from_millis(INCR_SPACING_MS + 10)).await;
+            let permit = controller.acquire_connection_permit().await.unwrap();
+            advance(Duration::from_millis(100 * (1 + i as u64 % 4))).await;
+            permit.report_completion(sizes[i % 4], true).await;
+        }
+    }
+
+    /// At the minimum, a decrease changes nothing, so it must not reset the adjustment timer (which also holds off
+    /// increases) or log "Decreased concurrency from N to N".
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_decrease_at_minimum_is_a_no_op() {
+        time::pause();
+
+        let controller = AdaptiveConcurrencyController::new_testing(2, (2, 8));
+        advance(Duration::from_secs(1)).await;
+        let last_adjustment_before = controller.state.lock().await.last_adjustment_time;
+
+        for _ in 0..5 {
+            let permit = controller.acquire_connection_permit().await.unwrap();
+            advance(Duration::from_millis(DECR_SPACING_MS + 10)).await;
+            permit.report_completion(0, false).await;
+        }
+
+        assert_eq!(controller.total_permits(), 2);
+        assert_eq!(controller.state.lock().await.last_adjustment_time, last_adjustment_before);
+        assert!(!logs_contain("Decreased concurrency from 2 to 2"));
+    }
+
+    /// At the maximum, an increase changes nothing, so it must not reset the adjustment timer: that would make the
+    /// controller skip a decrease that follows within min_concurrency_decrease_delay.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_increase_at_maximum_is_a_no_op() {
+        time::pause();
+
+        let controller = AdaptiveConcurrencyController::new_testing(4, (1, 4));
+        train_healthy(&controller, 16).await;
+        assert_eq!(controller.total_permits(), 4);
+        assert_eq!(controller.success_model_state().await.recommended_adjustment, 1);
+        assert!(!logs_contain("Increased concurrency from 4 to 4"));
+
+        // A failure shortly after a healthy completion at the maximum still decreases.
+        let permit = controller.acquire_connection_permit().await.unwrap();
+        advance(Duration::from_millis(DECR_SPACING_MS / 2)).await;
+        permit.report_completion(0, false).await;
+        assert_eq!(controller.total_permits(), 3);
     }
 }
