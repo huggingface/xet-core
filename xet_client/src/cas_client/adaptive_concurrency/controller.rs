@@ -58,6 +58,9 @@ struct ConcurrencyControllerState {
     // The last time we adjusted the permits.
     last_adjustment_time: Instant,
 
+    // After a 429 (Too Many Requests), no increases until this time.
+    no_increase_until: Option<Instant>,
+
     // The last time we reported the concurrency in the log; just log this once every 10 seconds.
     last_logging_time: Instant,
 
@@ -86,6 +89,7 @@ impl ConcurrencyControllerState {
             rtt_predictor: RTTPredictor::new(rtt_half_life_count),
             success_ratio_tracking: ExpWeightedMovingAvg::new_count_decay(success_half_life_count),
             last_adjustment_time: Instant::now(),
+            no_increase_until: None,
             last_logging_time: Instant::now(),
             bytes_sent_so_far: 0,
             completed_transmissions_count: 0,
@@ -422,6 +426,40 @@ impl AdaptiveConcurrencyController {
             .latency_model_state(self.concurrency_semaphore.active_permits() as f64)
     }
 
+    /// Hold off increases after a 429 (Too Many Requests).  The hold lasts ac_rate_limited_increase_hold or the
+    /// reply's Retry-After, whichever is longer, from now; a later 429 extends it.
+    async fn hold_increases_after_rate_limit(&self, retry_after: Option<Duration>) {
+        if self.adjustment_disabled {
+            return;
+        }
+
+        let hold = self
+            .config
+            .client
+            .ac_rate_limited_increase_hold
+            .max(retry_after.unwrap_or_default());
+        let now = Instant::now();
+        let until = now + hold;
+
+        let mut state_lg = self.state.lock().await;
+        let already_holding = state_lg.no_increase_until.is_some_and(|t| t > now);
+        if state_lg.no_increase_until.is_none_or(|t| t < until) {
+            state_lg.no_increase_until = Some(until);
+        }
+
+        // Log when a hold starts, not on every 429 that extends it.
+        if !already_holding {
+            let retry_after = retry_after.map_or_else(|| "none".to_owned(), |d| format!("{d:?}"));
+            info!(
+                "Concurrency control for {}: rate limited (HTTP 429, Retry-After = {}); holding concurrency increases for {:?} at concurrency {}",
+                self.logging_tag,
+                retry_after,
+                hold,
+                self.concurrency_semaphore.total_permits()
+            );
+        }
+    }
+
     /// Update the controller with the results of a transfer.
     ///
     /// This function is called by the ConnectionPermit to update the controller with the results of a transfer.
@@ -527,12 +565,16 @@ impl AdaptiveConcurrencyController {
             .unwrap_or(*config.client.ac_max_reference_transmission_size);
         let target_rtt_secs = config.client.ac_target_rtt.as_secs_f64();
 
-        // If the success ratio is healthy and the predicted RTT is below the target RTT,
-        // then adjust the concurrency upwards.
-        if model_state.recommended_adjustment == 1
+        // If the transfer succeeded within a healthy time, the success ratio is healthy, and the
+        // predicted RTT is below the target RTT, adjust concurrency upwards.  Increasing on a failure
+        // or when !completed_in_time would also reset last_adjustment_time and skip the decrease below.
+        if transmission_successful
+            && completed_in_time
+            && model_state.recommended_adjustment == 1
             && state_lg.bytes_sent_so_far >= self.min_bytes_required_for_adjustment
             && state_lg.completed_transmissions_count >= self.min_completed_transmissions_required_for_adjustment
             && state_lg.last_adjustment_time.elapsed() > self.min_concurrency_increase_delay
+            && state_lg.no_increase_until.is_none_or(|until| Instant::now() >= until)
         {
             let old_concurrency = self.concurrency_semaphore.total_permits();
             let new_concurrency = 1. + old_concurrency as f64;
@@ -543,8 +585,9 @@ impl AdaptiveConcurrencyController {
                 .predicted_rtt(reference_size, new_concurrency)
                 .unwrap_or(f64::INFINITY);
 
-            if predicted_rtt < target_rtt_secs {
-                self.concurrency_semaphore.increment_total_permits(1);
+            // At the maximum the increment is a no-op; skip the timer reset and the log line, so that a decrease
+            // that follows is not held off.
+            if predicted_rtt < target_rtt_secs && self.concurrency_semaphore.increment_total_permits(1).is_some() {
                 let new_concurrency_actual = self.concurrency_semaphore.total_permits();
                 state_lg.last_adjustment_time = Instant::now();
 
@@ -565,25 +608,31 @@ impl AdaptiveConcurrencyController {
         if state_lg.bytes_sent_so_far >= self.min_bytes_required_for_adjustment
             && state_lg.completed_transmissions_count >= self.min_completed_transmissions_required_for_adjustment
             && (!transmission_successful
-                || !completed_in_time
-                || (!partial_update && model_state.recommended_adjustment == -1))
+                || (!partial_update && (!completed_in_time || model_state.recommended_adjustment == -1)))
         {
-            // Now, only adjust it down if it's a fully completed transfer.  Otherwise we may run things out of
-            // permits too quickly.
-            if state_lg.last_adjustment_time.elapsed() > self.min_concurrency_decrease_delay {
-                let old_concurrency = self.concurrency_semaphore.total_permits();
+            // Only adjust down on a completed transfer (or an explicit failure); intermediate progress reports
+            // from an in-flight transfer past ac_max_healthy_rtt must wait for completion so they don't ratchet
+            // permits down repeatedly before the transfer finishes.
+            let old_concurrency = self.concurrency_semaphore.total_permits();
 
-                // Attempt decrement; we're delegating the bounds checking entirely to the semaphore, so
-                // we don't care about whether it succeeded or not.
-                let _ = self.concurrency_semaphore.decrement_total_permits(1);
-
+            // The semaphore does the bounds checking.  At the minimum the decrement is a no-op; skip the timer reset
+            // and the log line, since resetting the timer would also hold off increases.
+            if state_lg.last_adjustment_time.elapsed() > self.min_concurrency_decrease_delay
+                && self.concurrency_semaphore.decrement_total_permits(1).is_some()
+            {
                 let new_concurrency = self.concurrency_semaphore.total_permits();
                 state_lg.last_adjustment_time = Instant::now();
 
                 let reason = if !transmission_successful {
-                    "transfer failed"
+                    "transfer failed".to_owned()
+                } else if !completed_in_time {
+                    format!(
+                        "exceeded max healthy RTT (elapsed = {:.2}s, max = {:.1}s)",
+                        elapsed_time.as_secs_f64(),
+                        config.client.ac_max_healthy_rtt.as_secs_f64()
+                    )
                 } else {
-                    "success ratio below threshold (connection struggling)"
+                    "success ratio below threshold (connection struggling)".to_owned()
                 };
 
                 info!(
@@ -751,6 +800,14 @@ impl ConnectionPermit {
             .report_and_update(&self.info, None, false, false, 1.0)
             .await;
     }
+
+    /// Report a retryable 429 (Too Many Requests) reply to the controller, with the reply's Retry-After if any.
+    /// It counts as a failure, like any retryable error, and also holds off increases; see
+    /// ac_rate_limited_increase_hold.
+    pub(crate) async fn report_rate_limited(&self, retry_after: Option<Duration>) {
+        self.info.controller.hold_increases_after_rate_limit(retry_after).await;
+        self.report_retryable_failure().await;
+    }
 }
 
 // Testing routines.
@@ -775,6 +832,7 @@ impl ConcurrencyControllerState {
             rtt_predictor: RTTPredictor::new(TR_HALF_LIFE_COUNT),
             success_ratio_tracking: ExpWeightedMovingAvg::new_count_decay(TR_HALF_LIFE_COUNT),
             last_adjustment_time: Instant::now(),
+            no_increase_until: None,
             last_logging_time: Instant::now(),
             bytes_sent_so_far: 0,
             completed_transmissions_count: 0,
@@ -950,6 +1008,37 @@ mod tests {
         permit_1.report_completion(0, true).await;
         assert_eq!(controller.total_permits(), 2);
         assert_eq!(controller.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_failures_decrease_concurrency_after_healthy_history() {
+        time::pause();
+
+        let controller = AdaptiveConcurrencyController::new_testing(5, (1, 50));
+
+        // Train the model with successful transfers of varied sizes at 5MB/s, so that the success ratio
+        // recommends an increase and the RTT predictor allows one.
+        let sizes: [u64; 4] = [1 << 20, 2 << 20, 3 << 20, 4 << 20];
+        for i in 0..20 {
+            let permit = controller.acquire_connection_permit().await.unwrap();
+            advance(Duration::from_millis(200 * (1 + i as u64 % 4))).await;
+            permit.report_completion(sizes[i % 4], true).await;
+        }
+        assert_eq!(controller.success_model_state().await.recommended_adjustment, 1);
+
+        // A retryable failure, then a failed completion once retries are exhausted, as RetryWrapper reports them.
+        // Each one must decrease the concurrency even though the success ratio is still healthy.
+        let permit = controller.acquire_connection_permit().await.unwrap();
+        let before = controller.total_permits();
+
+        advance(Duration::from_millis(INCR_SPACING_MS + 1)).await;
+        permit.report_retryable_failure().await;
+        assert_eq!(controller.success_model_state().await.recommended_adjustment, 1);
+        assert_eq!(controller.total_permits(), before - 1);
+
+        advance(Duration::from_millis(INCR_SPACING_MS + 1)).await;
+        permit.report_completion(0, false).await;
+        assert_eq!(controller.total_permits(), before - 2);
     }
 
     #[tokio::test]
@@ -1167,5 +1256,403 @@ mod tests {
             small_concurrency >= large_concurrency,
             "Small-transfer concurrency ({small_concurrency}) should be >= large-transfer concurrency ({large_concurrency})"
         );
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_partial_updates_past_max_healthy_rtt_do_not_decrease_concurrency() {
+        time::pause();
+
+        let controller = AdaptiveConcurrencyController::new_testing(8, (2, 16));
+
+        // Establish healthy history where predicted RTT at the next concurrency level already meets
+        // target_rtt, matching high-concurrency steady state while success_ratio stays healthy (> 0.8).
+        let training_sizes: [u64; 3] = [32 * 1024 * 1024, 48 * 1024 * 1024, 64 * 1024 * 1024];
+        for (i, &size) in training_sizes.iter().cycle().take(12).enumerate() {
+            let permit = controller.acquire_connection_permit().await.unwrap();
+            let duration_secs = 30 + (i as u64 % 3) * 15; // 30s, 45s, 60s -> < ac_max_healthy_rtt (90s)
+            advance(Duration::from_secs(duration_secs)).await;
+            permit.report_completion(size, true).await;
+            advance(Duration::from_millis(INCR_SPACING_MS + 10)).await;
+        }
+        assert!(controller.success_model_state().await.success_ratio > 0.8);
+
+        let permits_before = controller.total_permits();
+        let long_permit = controller.acquire_connection_permit().await.unwrap();
+        long_permit.transfer_starting().await;
+
+        // Cross ac_max_healthy_rtt while the transfer is still actively streaming partial progress.
+        advance(controller.config.client.ac_max_healthy_rtt + Duration::from_secs(1)).await;
+
+        for step in 1..=5 {
+            advance(Duration::from_millis(DECR_SPACING_MS + 10)).await;
+            controller
+                .report_and_update(&long_permit.info, Some(step * 1024 * 1024), true, true, 0.02)
+                .await;
+            assert_eq!(
+                controller.total_permits(),
+                permits_before,
+                "partial update {step} past ac_max_healthy_rtt must not decrement concurrency"
+            );
+        }
+
+        // The completed transfer exceeding ac_max_healthy_rtt decrements once and logs the RTT reason.
+        advance(Duration::from_millis(DECR_SPACING_MS + 10)).await;
+        long_permit.report_completion(TEST_TRANSFER_SIZE, true).await;
+
+        assert_eq!(controller.total_permits(), permits_before - 1);
+        assert!(logs_contain("exceeded max healthy RTT"));
+        assert!(!logs_contain("success ratio below threshold (connection struggling)"));
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_decrease_reason_distinguishes_failure_and_success_ratio() {
+        time::pause();
+
+        let controller = AdaptiveConcurrencyController::new_testing(8, (2, 16));
+
+        // Establish a fast baseline with varied sizes so OLR predicts sub-second RTTs.
+        let sizes: [u64; 4] = [1 << 20, 2 << 20, 3 << 20, 4 << 20];
+        for i in 0..16 {
+            advance(Duration::from_millis(INCR_SPACING_MS + 10)).await;
+            let permit = controller.acquire_connection_permit().await.unwrap();
+            advance(Duration::from_millis(100 * (1 + i as u64 % 4))).await;
+            permit.report_completion(sizes[i % 4], true).await;
+        }
+        assert!(controller.success_model_state().await.success_ratio > 0.8);
+
+        // Explicit failure logs "transfer failed" (advance between DECR_SPACING_MS and INCR_SPACING_MS).
+        let permit = controller.acquire_connection_permit().await.unwrap();
+        advance(Duration::from_millis(DECR_SPACING_MS + 10)).await;
+        permit.report_completion(0, false).await;
+        assert!(logs_contain("reason: transfer failed"));
+
+        // Slow-but-healthy-RTT completions drop success_ratio below threshold via quantile misses
+        // while completed_in_time remains true, logging the success ratio reason.
+        for _ in 0..30 {
+            let p = controller.acquire_connection_permit().await.unwrap();
+            advance(Duration::from_secs(30)).await;
+            p.report_completion(1 << 20, true).await;
+            advance(Duration::from_millis(DECR_SPACING_MS + 10)).await;
+            if logs_contain("reason: success ratio below threshold (connection struggling)") {
+                break;
+            }
+        }
+        assert!(logs_contain("reason: success ratio below threshold (connection struggling)"));
+    }
+
+    /// Trains a controller with fast, healthy transfers of varied sizes, so that the success ratio is above the
+    /// increase threshold and the RTT model predicts sub-second transfers.
+    async fn train_healthy(controller: &Arc<AdaptiveConcurrencyController>, n: usize) {
+        let sizes: [u64; 4] = [1 << 20, 2 << 20, 3 << 20, 4 << 20];
+        for i in 0..n {
+            advance(Duration::from_millis(INCR_SPACING_MS + 10)).await;
+            let permit = controller.acquire_connection_permit().await.unwrap();
+            advance(Duration::from_millis(100 * (1 + i as u64 % 4))).await;
+            permit.report_completion(sizes[i % 4], true).await;
+        }
+    }
+
+    /// At the minimum, a decrease changes nothing, so it must not reset the adjustment timer (which also holds off
+    /// increases) or log "Decreased concurrency from N to N".
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_decrease_at_minimum_is_a_no_op() {
+        time::pause();
+
+        let controller = AdaptiveConcurrencyController::new_testing(2, (2, 8));
+        advance(Duration::from_secs(1)).await;
+        let last_adjustment_before = controller.state.lock().await.last_adjustment_time;
+
+        for _ in 0..5 {
+            let permit = controller.acquire_connection_permit().await.unwrap();
+            advance(Duration::from_millis(DECR_SPACING_MS + 10)).await;
+            permit.report_completion(0, false).await;
+        }
+
+        assert_eq!(controller.total_permits(), 2);
+        assert_eq!(controller.state.lock().await.last_adjustment_time, last_adjustment_before);
+        assert!(!logs_contain("Decreased concurrency from 2 to 2"));
+    }
+
+    /// At the maximum, an increase changes nothing, so it must not reset the adjustment timer: that would make the
+    /// controller skip a decrease that follows within min_concurrency_decrease_delay.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_increase_at_maximum_is_a_no_op() {
+        time::pause();
+
+        let controller = AdaptiveConcurrencyController::new_testing(4, (1, 4));
+        train_healthy(&controller, 16).await;
+        assert_eq!(controller.total_permits(), 4);
+        assert_eq!(controller.success_model_state().await.recommended_adjustment, 1);
+        assert!(!logs_contain("Increased concurrency from 4 to 4"));
+
+        // A failure shortly after a healthy completion at the maximum still decreases.
+        let permit = controller.acquire_connection_permit().await.unwrap();
+        advance(Duration::from_millis(DECR_SPACING_MS / 2)).await;
+        permit.report_completion(0, false).await;
+        assert_eq!(controller.total_permits(), 3);
+    }
+
+    /// Report one 429 on a fresh permit, after the decrease delay has passed.
+    async fn report_one_rate_limited(controller: &Arc<AdaptiveConcurrencyController>, retry_after: Option<Duration>) {
+        let permit = controller.acquire_connection_permit().await.unwrap();
+        advance(Duration::from_millis(DECR_SPACING_MS + 10)).await;
+        permit.report_rate_limited(retry_after).await;
+    }
+
+    /// A 429 decreases concurrency like any failure, then holds off increases for ac_rate_limited_increase_hold,
+    /// even while every other transfer is healthy.  Increases resume once the hold has passed.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_rate_limited_holds_increases() {
+        time::pause();
+
+        let controller = AdaptiveConcurrencyController::new_testing(4, (1, 32));
+        train_healthy(&controller, 16).await;
+        let before = controller.total_permits();
+        assert!(before > 4, "training should have increased concurrency, got {before}");
+
+        report_one_rate_limited(&controller, Some(Duration::from_secs(5))).await;
+        assert_eq!(controller.total_permits(), before - 1);
+        assert!(logs_contain("rate limited (HTTP 429, Retry-After = 5s)"));
+
+        // Healthy transfers for nearly the whole hold do not increase concurrency.
+        let hold = controller.config.client.ac_rate_limited_increase_hold;
+        let hold_start = Instant::now();
+        while hold_start.elapsed() + Duration::from_secs(2) < hold {
+            train_healthy(&controller, 1).await;
+            assert_eq!(controller.total_permits(), before - 1, "increased during the hold");
+        }
+
+        // Once the hold has passed, healthy transfers increase concurrency again.
+        advance(Duration::from_secs(3)).await;
+        train_healthy(&controller, 4).await;
+        assert!(controller.total_permits() > before - 1, "increases did not resume after the hold");
+    }
+
+    /// A second 429 during the hold extends it from the time of the second 429.
+    #[tokio::test]
+    async fn test_rate_limited_hold_is_extended_by_a_later_429() {
+        time::pause();
+
+        let controller = AdaptiveConcurrencyController::new_testing(4, (1, 32));
+        train_healthy(&controller, 16).await;
+        let hold = controller.config.client.ac_rate_limited_increase_hold;
+
+        report_one_rate_limited(&controller, None).await;
+        advance(hold / 2).await;
+        report_one_rate_limited(&controller, None).await;
+        let level = controller.total_permits();
+
+        // Past the first hold, but within the second.
+        advance(hold / 2 + Duration::from_secs(5)).await;
+        train_healthy(&controller, 4).await;
+        assert_eq!(controller.total_permits(), level, "increased before the extended hold ended");
+
+        // Past the second hold.
+        advance(hold / 2).await;
+        train_healthy(&controller, 4).await;
+        assert!(controller.total_permits() > level, "increases did not resume after the extended hold");
+    }
+
+    /// A Retry-After longer than ac_rate_limited_increase_hold sets the length of the hold.
+    #[tokio::test]
+    async fn test_rate_limited_hold_uses_a_longer_retry_after() {
+        time::pause();
+
+        let controller = AdaptiveConcurrencyController::new_testing(4, (1, 32));
+        train_healthy(&controller, 16).await;
+        let hold = controller.config.client.ac_rate_limited_increase_hold;
+        let retry_after = hold * 2;
+
+        report_one_rate_limited(&controller, Some(retry_after)).await;
+        let level = controller.total_permits();
+
+        advance(hold + Duration::from_secs(5)).await;
+        train_healthy(&controller, 4).await;
+        assert_eq!(controller.total_permits(), level, "increased before Retry-After had passed");
+
+        advance(retry_after - hold).await;
+        train_healthy(&controller, 4).await;
+        assert!(controller.total_permits() > level, "increases did not resume after Retry-After");
+    }
+
+    /// With fixed concurrency, a 429 changes nothing and does not panic.
+    #[tokio::test]
+    async fn test_rate_limited_with_fixed_concurrency_is_a_no_op() {
+        let ctx = XetContext::from_external(tokio::runtime::Handle::current(), XetConfig::new());
+        let controller = AdaptiveConcurrencyController::new_fixed(ctx, "fixed", 8);
+        let permit = controller.acquire_connection_permit().await.unwrap();
+        permit.report_rate_limited(Some(Duration::from_secs(5))).await;
+        assert_eq!(controller.total_permits(), 8);
+    }
+
+    struct ReplayStats {
+        first_429_at: Option<Duration>,
+        max_permits: usize,
+        max_permits_after_first_429: usize,
+        rejected: u64,
+        link_share: f64,
+    }
+
+    const REPLAY_RUN_FOR: Duration = Duration::from_secs(30 * 60);
+
+    /// Replays a download that runs into a CDN connection limit, with the real download defaults (start at 4, range
+    /// 1–64, 500 ms window).
+    /// A 20 MB/s link is shared by every range request in flight.  Each request is 64 MB.  A CDN edge answers 429
+    /// with Retry-After: 5 whenever this client already has `edge_cap` requests in flight.  There are always more
+    /// ranges to fetch than permits, as there are when downloading large files.
+    async fn replay_edge_connection_cap(edge_cap: usize) -> ReplayStats {
+        use std::sync::atomic::AtomicUsize;
+
+        const LINK_BYTES_PER_SEC: f64 = 20.0 * 1024.0 * 1024.0;
+        const RANGE_BYTES: u64 = 64 * 1024 * 1024;
+        const WORKERS: usize = 64;
+        const TICK: Duration = Duration::from_millis(100);
+        const RETRY_AFTER: Duration = Duration::from_secs(5);
+
+        let ctx = XetContext::from_external(tokio::runtime::Handle::current(), XetConfig::new());
+        let controller = AdaptiveConcurrencyController::new_download(ctx, "replay");
+
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let rejected = Arc::new(AtomicU64::new(0));
+        let delivered = Arc::new(AtomicU64::new(0));
+
+        let mut workers = Vec::new();
+        for _ in 0..WORKERS {
+            let controller = controller.clone();
+            let in_flight = in_flight.clone();
+            let rejected = rejected.clone();
+            let delivered = delivered.clone();
+            workers.push(tokio::spawn(async move {
+                loop {
+                    let permit = controller.acquire_connection_permit().await.unwrap();
+                    loop {
+                        permit.transfer_starting().await;
+                        if in_flight.load(Ordering::SeqCst) >= edge_cap {
+                            rejected.fetch_add(1, Ordering::SeqCst);
+                            permit.report_rate_limited(Some(RETRY_AFTER)).await;
+                            time::sleep(RETRY_AFTER).await;
+                            continue;
+                        }
+                        in_flight.fetch_add(1, Ordering::SeqCst);
+                        let report = permit.get_partial_completion_reporting_function();
+                        let mut done = 0u64;
+                        while done < RANGE_BYTES {
+                            time::sleep(TICK).await;
+                            let n = in_flight.load(Ordering::SeqCst).max(1) as f64;
+                            let step = ((LINK_BYTES_PER_SEC * TICK.as_secs_f64() / n) as u64).min(RANGE_BYTES - done);
+                            done += step;
+                            delivered.fetch_add(step, Ordering::SeqCst);
+                            report(step, done, RANGE_BYTES);
+                        }
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                        permit.report_completion(RANGE_BYTES, true).await;
+                        break;
+                    }
+                }
+            }));
+        }
+
+        // Sample once a second.
+        let start = Instant::now();
+        let mut stats = ReplayStats {
+            first_429_at: None,
+            max_permits: 0,
+            max_permits_after_first_429: 0,
+            rejected: 0,
+            link_share: 0.,
+        };
+        while start.elapsed() < REPLAY_RUN_FOR {
+            time::sleep(Duration::from_secs(1)).await;
+            let permits = controller.total_permits();
+            stats.max_permits = stats.max_permits.max(permits);
+            if rejected.load(Ordering::SeqCst) > 0 {
+                stats.first_429_at.get_or_insert(start.elapsed());
+                stats.max_permits_after_first_429 = stats.max_permits_after_first_429.max(permits);
+            }
+        }
+        for w in workers {
+            w.abort();
+        }
+
+        stats.rejected = rejected.load(Ordering::SeqCst);
+        stats.link_share =
+            delivered.load(Ordering::SeqCst) as f64 / (LINK_BYTES_PER_SEC * REPLAY_RUN_FOR.as_secs_f64());
+        println!(
+            "replay (edge cap {edge_cap}): first 429 at {:?}; max permits {}, after first 429 {}; {} 429s; link use {:.1}%",
+            stats.first_429_at,
+            stats.max_permits,
+            stats.max_permits_after_first_429,
+            stats.rejected,
+            stats.link_share * 100.
+        );
+        stats
+    }
+
+    /// For `logs_assert`: fails if any log line reports a concurrency change from N to N.
+    fn no_no_op_adjustments_logged(lines: &[&str]) -> std::result::Result<(), String> {
+        for line in lines {
+            if let Some(i) = line.find("concurrency from ") {
+                let mut words = line[i + "concurrency from ".len()..].split_whitespace();
+                let from = words.next();
+                let to = words.nth(1).map(|w| w.trim_end_matches(';'));
+                if from.is_some() && from == to {
+                    return Err(format!("no-op adjustment logged: {line}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_no_no_op_adjustments_logged_detects_n_to_n() {
+        let ok = "Concurrency control for x: Decreased concurrency from 4 to 3; reason: transfer failed";
+        let no_op = "Concurrency control for x: Decreased concurrency from 1 to 1; reason: transfer failed";
+        let no_op_increase = "Concurrency control for x: Increased concurrency from 64 to 64; reason: success ratio";
+        assert!(no_no_op_adjustments_logged(&[ok]).is_ok());
+        assert!(no_no_op_adjustments_logged(&[ok, no_op]).is_err());
+        assert!(no_no_op_adjustments_logged(&[no_op_increase]).is_err());
+    }
+
+    /// Once the edge has answered 429, concurrency stays near the cap instead of climbing back into it, 429s stay
+    /// rare, and the link stays busy.  Before the hold, this replay climbed back to 64 with about 650 429s a minute.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_replay_edge_connection_cap() {
+        time::pause();
+        const EDGE_CAP: usize = 8;
+
+        let stats = replay_edge_connection_cap(EDGE_CAP).await;
+
+        let minutes = REPLAY_RUN_FOR.as_secs_f64() / 60.;
+        assert!(stats.first_429_at.is_some(), "the replay never reached the edge cap");
+        assert!(
+            stats.max_permits_after_first_429 <= EDGE_CAP + 2,
+            "concurrency climbed back to {} after the edge cap of {EDGE_CAP} answered 429",
+            stats.max_permits_after_first_429
+        );
+        assert!(stats.rejected as f64 / minutes <= 6., "{} 429s in {minutes} minutes", stats.rejected);
+        assert!(stats.link_share >= 0.95, "the link was busy only {:.1}% of the time", stats.link_share * 100.);
+        logs_assert(no_no_op_adjustments_logged);
+    }
+
+    /// Control for the replay above: without an edge cap there are no 429s, so the hold never starts and
+    /// concurrency rises as before.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_replay_without_edge_cap() {
+        time::pause();
+
+        let stats = replay_edge_connection_cap(usize::MAX).await;
+
+        assert_eq!(stats.rejected, 0);
+        assert!(stats.max_permits > 12, "concurrency rose only to {}", stats.max_permits);
+        assert!(stats.link_share >= 0.95, "the link was busy only {:.1}% of the time", stats.link_share * 100.);
+        assert!(!logs_contain("holding concurrency increases"));
+        logs_assert(no_no_op_adjustments_logged);
     }
 }
