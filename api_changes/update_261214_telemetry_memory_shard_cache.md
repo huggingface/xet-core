@@ -15,7 +15,7 @@ the resumed-download keys in #1109.
 | `shard_cache_bytes` | upload | Size of the `*.mdb` files in the endpoint's shard cache when the session started, after pruning |
 | `shard_cache_limit_bytes` | upload | The configured `shard.cache_size_limit` (`HF_XET_SHARD_CACHE_SIZE_LIMIT`) |
 
-Upload documents now carry 52 metrics keys and download documents 25. All four are `u64` and end in
+Upload documents now carry 52 metrics keys and download documents 27. All four are `u64` and end in
 `_bytes`, so the `ds-xet-telemetry` dynamic template maps them as `long`; no server or index change is
 needed.
 
