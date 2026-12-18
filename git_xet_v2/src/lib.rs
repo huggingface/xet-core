@@ -12,6 +12,7 @@ mod fetch;
 mod file_cache;
 mod filter_protocol;
 mod hook;
+mod progress;
 mod push;
 mod repo_kind;
 mod selection;

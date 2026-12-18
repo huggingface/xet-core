@@ -32,11 +32,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use git_extension_common::process_wrapping::run_git_captured_with_input_and_output;
 use tokio::task::JoinSet;
-use xet_client::cas_client::Client;
+use xet_client::cas_client::{Client, ProgressCallback};
 use xet_core_structures::merklehash::MerkleHash;
 use xet_core_structures::metadata_shard::file_structs::MDBFileInfo;
 use xet_core_structures::metadata_shard::shard_in_memory::MDBInMemoryShard;
@@ -48,6 +49,7 @@ use xet_core_structures::metadata_shard::{
 use xet_core_structures::xorb_object::{SerializedXorbObject, XorbObject};
 
 use crate::constants::GIT_XET_PROGRAM;
+use crate::progress::{Progress, Total};
 use crate::staging::try_lock_exclusive;
 use crate::{GitXetError, HexHash, MAX_POINTER_SIZE, Result, XetPointer};
 
@@ -300,14 +302,31 @@ pub(crate) async fn upload(
     cache: &Path,
 ) -> Result<UploadSummary> {
     let mut summary = UploadSummary::default();
+    // Progress counts the staged xorb files' bytes: what each upload sends, then the rest of the file (its
+    // footer, or all of it if the server already had the xorb) once that upload completes.
+    let mut total_bytes = 0;
+    for xorb in &plan.xorbs {
+        total_bytes += std::fs::metadata(xorb_path(staging, &xorb.metadata.xorb_hash))?.len();
+    }
+    let sent = Arc::new(AtomicU64::new(0));
+    let reporter = sent.clone();
+    let progress = Progress::start(
+        "Uploading Xet data",
+        Some(Total {
+            files: None,
+            bytes: total_bytes,
+        }),
+        Some(Box::new(move || reporter.load(Ordering::Relaxed))),
+    );
     let mut tasks = JoinSet::new();
     for xorb in &plan.xorbs {
         // Holding a permit before reading bounds the xorbs in memory.
         let permit = client.acquire_upload_permit().await?;
         let hash = xorb.metadata.xorb_hash;
-        let (client, prefix, path) = (client.clone(), prefix.to_owned(), xorb_path(staging, &hash));
+        let (client, prefix, path, sent) = (client.clone(), prefix.to_owned(), xorb_path(staging, &hash), sent.clone());
         tasks.spawn(async move {
             let mut data = tokio::fs::read(&path).await?;
+            let file_len = data.len() as u64;
             let xorb = XorbObject::deserialize(&mut Cursor::new(&data))?;
             // Sent without the footer, as upload sessions do: the server rebuilds it from the chunks
             // and checks the hash.
@@ -319,7 +338,17 @@ pub(crate) async fn upload(
                 footer_start: None,
                 serialized_data: data,
             };
-            Ok::<_, GitXetError>(client.upload_xorb(&prefix, object, None, permit).await?)
+            let reported = Arc::new(AtomicU64::new(0));
+            let callback: ProgressCallback = {
+                let (sent, reported) = (sent.clone(), reported.clone());
+                Arc::new(move |delta, _, _| {
+                    sent.fetch_add(delta, Ordering::Relaxed);
+                    reported.fetch_add(delta, Ordering::Relaxed);
+                })
+            };
+            let bytes = client.upload_xorb(&prefix, object, Some(callback), permit).await?;
+            sent.fetch_add(file_len.saturating_sub(reported.load(Ordering::Relaxed)), Ordering::Relaxed);
+            Ok::<_, GitXetError>(bytes)
         });
         while let Some(result) = tasks.try_join_next() {
             record_xorb(result, &mut summary)?;
@@ -328,6 +357,7 @@ pub(crate) async fn upload(
     while let Some(result) = tasks.join_next().await {
         record_xorb(result, &mut summary)?;
     }
+    progress.finish();
 
     // Register files only after every xorb they reference is available.
     let mut shard = MDBInMemoryShard::default();

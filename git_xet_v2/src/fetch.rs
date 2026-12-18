@@ -13,6 +13,7 @@ use xet_runtime::core::XetContext;
 
 use crate::constants::GIT_XET_PROGRAM;
 use crate::file_cache::FileCache;
+use crate::progress::{Progress, Total};
 use crate::{GitXetError, MAX_POINTER_SIZE, Result, XetPointer};
 
 /// The distinct pointers in `revision`'s tree, by file hash. Unsupported or malformed pointers fail
@@ -78,6 +79,16 @@ pub(crate) async fn fetch_files(
     pointers: Vec<XetPointer>,
 ) -> Result<FetchSummary> {
     let mut summary = FetchSummary::default();
+    let total = Total {
+        files: Some(pointers.len() as u64),
+        bytes: pointers.iter().map(|pointer| pointer.size).sum(),
+    };
+    let reporter = session.clone();
+    let progress = Progress::start(
+        "Downloading Xet files",
+        Some(total),
+        Some(Box::new(move || reporter.report().total_bytes_completed)),
+    );
     let mut tasks = JoinSet::new();
     for pointer in pointers {
         let permit = ctx
@@ -95,12 +106,13 @@ pub(crate) async fn fetch_files(
             Ok::<_, GitXetError>((pointer, temp))
         });
         while let Some(result) = tasks.try_join_next() {
-            publish(result, cache, &mut summary)?;
+            publish(result, cache, &mut summary, &progress)?;
         }
     }
     while let Some(result) = tasks.join_next().await {
-        publish(result, cache, &mut summary)?;
+        publish(result, cache, &mut summary, &progress)?;
     }
+    progress.finish();
     Ok(summary)
 }
 
@@ -108,9 +120,11 @@ fn publish(
     result: std::result::Result<Result<(XetPointer, tempfile::TempPath)>, tokio::task::JoinError>,
     cache: &FileCache,
     summary: &mut FetchSummary,
+    progress: &Progress,
 ) -> Result<()> {
     let (pointer, temp) = result.map_err(|e| GitXetError::Internal(e.to_string()))??;
     cache.publish(temp, &pointer.hash)?;
+    progress.add_file();
     summary.files += 1;
     summary.bytes += pointer.size;
     Ok(())

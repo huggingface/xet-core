@@ -53,6 +53,7 @@ impl<'a> SelectingFileCleaner<'a> {
         // without finalizing the shared session.
         let (_, mut cleaner) = state.session.start_clean(None, None, Sha256Policy::Skip)?;
         cleaner.add_data(&prefix).await?;
+        state.progress.add_bytes(prefix.len() as u64);
         let mut size = prefix.len() as u64;
         drop(prefix);
         let mut buffer = vec![0; READ_CHUNK_SIZE];
@@ -66,8 +67,10 @@ impl<'a> SelectingFileCleaner<'a> {
                 return Err(GitXetError::NotSupported(format!("File exceeds {} GB", FILE_LIMIT / 1_000_000_000)));
             }
             cleaner.add_data(&buffer[..n]).await?;
+            state.progress.add_bytes(n as u64);
         }
         let (info, _) = cleaner.finish().await?;
+        state.progress.add_file();
         let hash = MerkleHash::from_hex(&info.hash).map_err(|e| GitXetError::Internal(e.to_string()))?;
         let pointer_hash = HexHash::from_hex(&hash.hex())
             .ok_or_else(|| GitXetError::Internal(format!("file hash {} isn't a pointer hash", info.hash)))?;

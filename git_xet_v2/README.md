@@ -132,6 +132,10 @@ attribute files outside the repository, such as `.git/info/attributes`, are igno
 | `pre-push <remote> <location>` | Internal hook receiving Git's ref updates on stdin; uploads the staged data they reference. |
 
 Internal commands are hidden from top-level help but have their own `--help`.
+
+When stderr is a terminal, the clean filter (`Staging Xet files`), `fetch`, `pull` and `clone`
+(`Downloading Xet files`), `checkout` (`Checking out Xet files`) and the pre-push hook
+(`Uploading Xet data`) show a progress line, redrawn in place.
 Use `--` before paths beginning with `-`. Paths and clone locations retain native
 OS strings; they are not interpolated into shell commands.
 
