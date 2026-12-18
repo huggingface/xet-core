@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
@@ -624,16 +623,16 @@ impl AdaptiveConcurrencyController {
                 let new_concurrency = self.concurrency_semaphore.total_permits();
                 state_lg.last_adjustment_time = Instant::now();
 
-                let reason: Cow<'static, str> = if !transmission_successful {
-                    Cow::Borrowed("transfer failed")
+                let reason = if !transmission_successful {
+                    "transfer failed".to_owned()
                 } else if !completed_in_time {
-                    Cow::Owned(format!(
+                    format!(
                         "exceeded max healthy RTT (elapsed = {:.2}s, max = {:.1}s)",
                         elapsed_time.as_secs_f64(),
                         config.client.ac_max_healthy_rtt.as_secs_f64()
-                    ))
+                    )
                 } else {
-                    Cow::Borrowed("success ratio below threshold (connection struggling)")
+                    "success ratio below threshold (connection struggling)".to_owned()
                 };
 
                 info!(
