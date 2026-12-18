@@ -377,7 +377,9 @@ impl RetryWrapper {
                     let checked_result = match resp_result {
                         Err(e) => Err(self_.process_error_response(try_idx, e)),
                         Ok(resp) => {
-                            retry_after = retry_after_from_response(&resp);
+                            // Capped here, so that the retry wait and the controller's hold both see the same
+                            // bounded value.
+                            retry_after = retry_after_from_response(&resp).map(|d| d.min(self_.max_duration));
                             self_.process_ok_response(try_idx, resp)
                         },
                     };
@@ -436,9 +438,8 @@ impl RetryWrapper {
                     if let (Err(RetryableReqwestError::RetryableError(_)), Some(retry_after)) =
                         (&processing_result, retry_after)
                     {
-                        let wait = retry_after.min(self_.max_duration);
-                        info!(api = self_.api_tag, "Retry-After: any retry waits at least {wait:?}");
-                        *retry_not_before.lock().unwrap() = Some(Instant::now() + wait);
+                        info!(api = self_.api_tag, "Retry-After: any retry waits at least {retry_after:?}");
+                        *retry_not_before.lock().unwrap() = Some(Instant::now() + retry_after);
                     }
 
                     processing_result
@@ -1314,6 +1315,7 @@ mod tests {
         assert_eq!(parse(" 5 "), Some(Duration::from_secs(5)));
         assert_eq!(parse("0"), Some(Duration::ZERO));
         assert_eq!(parse("999999"), Some(Duration::from_secs(999999)));
+        assert_eq!(parse("18446744073709551615"), Some(Duration::from_secs(u64::MAX)));
         assert_eq!(parse(""), None);
         assert_eq!(parse("-1"), None);
         assert_eq!(parse("+5"), None);
@@ -1460,7 +1462,8 @@ mod tests {
         (ctx, controller)
     }
 
-    /// Runs one GET of `p` with a permit from `controller`; returns the result and the time taken.
+    /// Runs one GET of `p` with a permit from `controller`, with waits capped at 1 s (retry_max_duration); returns
+    /// the result and the time taken.
     async fn get_with_permit(
         server: &MockServer,
         ctx: XetContext,
@@ -1477,6 +1480,7 @@ mod tests {
         let result = RetryWrapper::new(ctx, "permit")
             .with_base_delay(Duration::from_millis(5))
             .with_max_attempts(3)
+            .with_max_duration(Duration::from_secs(1))
             .with_connection_permit(permit, Some(1))
             .run(move || client.clone().get(&url).send())
             .await;
@@ -1534,5 +1538,25 @@ mod tests {
         assert!(elapsed >= Duration::from_secs(1), "retried after {elapsed:?}");
         assert!(!logs_contain("rate limited"));
         assert_eq!(controller.total_permits(), 7);
+    }
+
+    /// A Retry-After too large to add to an Instant is capped at retry_max_duration where it is read, so the
+    /// controller's hold sees the same bounded value as the retry wait.  Uncapped, computing the hold's deadline
+    /// panicked with "overflow when adding duration to instant".
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_huge_retry_after_is_capped_before_the_hold() {
+        let server = MockServer::start().await;
+        let p = "/ra_permit_huge";
+        let huge = ResponseTemplate::new(429).insert_header("Retry-After", "18446744073709551615");
+        let _g = mount_once_then_ok(&server, p, huge).await;
+        let (ctx, controller) = eager_controller();
+
+        let (result, elapsed) = get_with_permit(&server, ctx, &controller, p).await;
+
+        assert!(result.is_ok());
+        assert!(elapsed >= Duration::from_secs(1), "retried after {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "waited {elapsed:?}, past the 1 s cap");
+        assert!(logs_contain("rate limited (HTTP 429, Retry-After = 1s)"));
     }
 }
