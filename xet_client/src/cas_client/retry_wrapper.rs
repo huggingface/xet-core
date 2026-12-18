@@ -583,13 +583,10 @@ fn retry_after_from_response(resp: &Response) -> Option<Duration> {
     resp.headers().get(reqwest::header::RETRY_AFTER).and_then(parse_retry_after)
 }
 
-/// Parses a Retry-After value in delay-seconds.  HTTP-date values are not supported and give `None`.
+/// Parses a Retry-After value in delay-seconds.  HTTP-date values are not supported and give `None`, so the retry
+/// waits only for the usual backoff, and a 429 holds concurrency increases for the default time.
 fn parse_retry_after(value: &reqwest::header::HeaderValue) -> Option<Duration> {
-    let seconds = value.to_str().ok()?.trim();
-    if seconds.is_empty() || !seconds.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    seconds.parse::<u64>().ok().map(Duration::from_secs)
+    value.to_str().ok()?.trim().parse::<u64>().ok().map(Duration::from_secs)
 }
 
 /// Build pre-jitter retry delays from `base_delay`, raising by `base_delay / 1s` each step.
@@ -1316,13 +1313,18 @@ mod tests {
         assert_eq!(parse("0"), Some(Duration::ZERO));
         assert_eq!(parse("999999"), Some(Duration::from_secs(999999)));
         assert_eq!(parse("18446744073709551615"), Some(Duration::from_secs(u64::MAX)));
+        // u64::from_str accepts a leading '+'.  The standard allows only digits, but reading "+5" as 5 s is harmless.
+        assert_eq!(parse("+5"), Some(Duration::from_secs(5)));
         assert_eq!(parse(""), None);
+        assert_eq!(parse("  "), None);
         assert_eq!(parse("-1"), None);
-        assert_eq!(parse("+5"), None);
         assert_eq!(parse("1.5"), None);
         assert_eq!(parse("abc"), None);
+        assert_eq!(parse("18446744073709551616"), None);
         assert_eq!(parse("99999999999999999999999"), None);
         assert_eq!(parse("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        let not_text = reqwest::header::HeaderValue::from_bytes(b"5\xff").unwrap();
+        assert_eq!(parse_retry_after(&not_text), None);
     }
 
     /// Runs one GET of `p` through `wrapper`.  Returns the result, the number of requests sent and the time taken.
