@@ -30,6 +30,7 @@ use xet_runtime::core::XetContext;
 
 pub use self::envelope::TelemetryEnvelope;
 use self::sink::{LOG_TARGET, TelemetrySink};
+use super::adaptive_concurrency::{AdaptiveConcurrencyController, SlotTimeReading};
 
 /// Fallback when the caller supplied no `User-Agent`. Real hf-xet traffic always carries one
 /// (built in `hf_xet/src/headers.rs`), so this mostly shows up for `xtool` and tests.
@@ -109,6 +110,40 @@ pub struct XorbUploadPathTotals {
     pub duration_ms: u64,
 }
 
+/// A direction's concurrency controller as a document saw it.
+///
+/// The controller belongs to the endpoint, so concurrent transfers to the same endpoint in this
+/// process share it and count here together, as they do in `peak_concurrency`.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ConcurrencySnapshot {
+    /// The controller's current limit on requests in flight.
+    pub limit: u64,
+    /// Time-weighted mean of the requests in flight since the transfer began.
+    pub mean_in_flight: f64,
+}
+
+/// One direction's concurrency controller, and its slot time when the transfer began.
+struct ConcurrencyWindow {
+    controller: Arc<AdaptiveConcurrencyController>,
+    start: SlotTimeReading,
+}
+
+impl ConcurrencyWindow {
+    fn new(controller: &Arc<AdaptiveConcurrencyController>) -> Self {
+        Self {
+            controller: Arc::clone(controller),
+            start: controller.slot_time(),
+        }
+    }
+
+    fn snapshot(&self) -> ConcurrencySnapshot {
+        ConcurrencySnapshot {
+            limit: self.controller.total_permits() as u64,
+            mean_in_flight: self.controller.slot_time().mean_in_flight_since(&self.start),
+        }
+    }
+}
+
 /// Per-transfer telemetry state and delivery.
 pub struct TransferTelemetry {
     session_id: String,
@@ -119,6 +154,8 @@ pub struct TransferTelemetry {
     started_at: Instant,
     /// Highest concurrency observed, via `fetch_max` from the permit acquisition path.
     peak_concurrency: AtomicU64,
+    upload_concurrency: ConcurrencyWindow,
+    download_concurrency: ConcurrencyWindow,
     /// Xorbs stored through an upload grant (grant, upload, commit).
     grant_xorb_uploads: XorbUploadPathStats,
     /// Xorbs uploaded through `POST /v1/xorbs`, including fallbacks from upload grants.
@@ -144,6 +181,10 @@ impl TransferTelemetry {
     /// Returns `None` for: telemetry disabled by config, dry-run, and any endpoint that is not
     /// http/https (which covers `local://` and `memory://`, though in practice those never reach
     /// `RemoteClient` at all).
+    ///
+    /// `upload_controller` and `download_controller` are the client's, read for each document's
+    /// [`ConcurrencySnapshot`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn maybe_new(
         ctx: &XetContext,
         endpoint: &str,
@@ -151,6 +192,8 @@ impl TransferTelemetry {
         dry_run: bool,
         http: Arc<ClientWithMiddleware>,
         custom_headers: Option<&HeaderMap>,
+        upload_controller: &Arc<AdaptiveConcurrencyController>,
+        download_controller: &Arc<AdaptiveConcurrencyController>,
     ) -> Option<Arc<Self>> {
         if !ctx.config.telemetry.enabled {
             return None;
@@ -181,6 +224,8 @@ impl TransferTelemetry {
             transfer_id: Uuid::now_v7().to_string(),
             started_at: Instant::now(),
             peak_concurrency: AtomicU64::new(0),
+            upload_concurrency: ConcurrencyWindow::new(upload_controller),
+            download_concurrency: ConcurrencyWindow::new(download_controller),
             grant_xorb_uploads: XorbUploadPathStats::default(),
             direct_xorb_uploads: XorbUploadPathStats::default(),
             grant_fallbacks: AtomicU64::new(0),
@@ -284,6 +329,14 @@ impl TransferTelemetry {
     /// Records an observed concurrency level, keeping the maximum.
     pub fn record_concurrency(&self, concurrency: usize) {
         self.peak_concurrency.fetch_max(concurrency as u64, Ordering::Relaxed);
+    }
+
+    /// The concurrency controller for `direction`, as of now.
+    pub fn concurrency(&self, direction: Direction) -> ConcurrencySnapshot {
+        match direction {
+            Direction::Upload => self.upload_concurrency.snapshot(),
+            Direction::Download => self.download_concurrency.snapshot(),
+        }
     }
 
     pub fn grant_xorb_uploads(&self) -> XorbUploadPathTotals {
@@ -390,7 +443,18 @@ mod tests {
     }
 
     fn build(ctx: &XetContext, endpoint: &str, dry_run: bool) -> Option<Arc<TransferTelemetry>> {
-        TransferTelemetry::maybe_new(ctx, endpoint, "sess-1", dry_run, http(ctx), None)
+        build_with_headers(ctx, endpoint, dry_run, None)
+    }
+
+    fn build_with_headers(
+        ctx: &XetContext,
+        endpoint: &str,
+        dry_run: bool,
+        headers: Option<&HeaderMap>,
+    ) -> Option<Arc<TransferTelemetry>> {
+        let upload = AdaptiveConcurrencyController::new_testing(1, (1, 4));
+        let download = AdaptiveConcurrencyController::new_testing(1, (1, 4));
+        TransferTelemetry::maybe_new(ctx, endpoint, "sess-1", dry_run, http(ctx), headers, &upload, &download)
     }
 
     #[test]
@@ -442,9 +506,7 @@ mod tests {
         let ctx = ctx_with(true);
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static("hf_xet/9.9.9"));
-        let t =
-            TransferTelemetry::maybe_new(&ctx, "https://cas.example.com", "sess-1", false, http(&ctx), Some(&headers))
-                .unwrap();
+        let t = build_with_headers(&ctx, "https://cas.example.com", false, Some(&headers)).unwrap();
         assert_eq!(t.user_agent, "hf_xet/9.9.9");
     }
 
@@ -455,8 +517,7 @@ mod tests {
 
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(""));
-        let t = TransferTelemetry::maybe_new(&ctx, "https://cas.example.com", "s", false, http(&ctx), Some(&headers))
-            .unwrap();
+        let t = build_with_headers(&ctx, "https://cas.example.com", false, Some(&headers)).unwrap();
         assert_eq!(t.user_agent, DEFAULT_USER_AGENT);
     }
 
@@ -469,6 +530,46 @@ mod tests {
         t.record_concurrency(9);
         t.record_concurrency(2);
         assert_eq!(t.peak_concurrency(), 9);
+    }
+
+    // Each direction reads its own controller, over the window since the transfer began.
+    #[tokio::test]
+    async fn test_concurrency_reads_each_directions_controller() {
+        tokio::time::pause();
+        let ctx = ctx_with(true);
+        let upload = AdaptiveConcurrencyController::new_testing(3, (1, 8));
+        let download = AdaptiveConcurrencyController::new_testing(5, (1, 8));
+        let t = TransferTelemetry::maybe_new(
+            &ctx,
+            "https://cas.example.com",
+            "s",
+            false,
+            http(&ctx),
+            None,
+            &upload,
+            &download,
+        )
+        .unwrap();
+
+        let permit = upload.acquire_connection_permit().await.unwrap();
+        tokio::time::advance(Duration::from_millis(100)).await;
+        drop(permit);
+        tokio::time::advance(Duration::from_millis(100)).await;
+
+        assert_eq!(
+            t.concurrency(Direction::Upload),
+            ConcurrencySnapshot {
+                limit: 3,
+                mean_in_flight: 0.5
+            }
+        );
+        assert_eq!(
+            t.concurrency(Direction::Download),
+            ConcurrencySnapshot {
+                limit: 5,
+                mean_in_flight: 0.0
+            }
+        );
     }
 
     #[test]
@@ -522,7 +623,7 @@ mod tests {
         config.telemetry.heartbeat_after = Duration::ZERO;
         let ctx = XetContext::with_config(config).unwrap();
 
-        let t = TransferTelemetry::maybe_new(&ctx, "https://cas.example.com", "s", false, http(&ctx), None).unwrap();
+        let t = build(&ctx, "https://cas.example.com", false).unwrap();
         t.start_heartbeat(&ctx, &Arc::new(()), |_, _| Some(serde_json::json!({})));
 
         assert!(t.heartbeat.lock().unwrap().is_none(), "no task should have been spawned");
@@ -537,7 +638,7 @@ mod tests {
         config.telemetry.heartbeat_after = Duration::from_millis(5);
         config.telemetry.heartbeat_interval = Duration::from_millis(5);
         let ctx = XetContext::with_config(config).unwrap();
-        let t = TransferTelemetry::maybe_new(&ctx, "https://cas.example.com", "s", false, http(&ctx), None).unwrap();
+        let t = build(&ctx, "https://cas.example.com", false).unwrap();
 
         let calls = Arc::new(AtomicU64::new(0));
         let highest_seq = Arc::new(AtomicU64::new(0));

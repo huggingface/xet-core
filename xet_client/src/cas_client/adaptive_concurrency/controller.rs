@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use more_asserts::debug_assert_le;
@@ -26,6 +26,89 @@ const PARTIAL_REPORT_WEIGHT_RATIO: f64 = 0.2;
 
 const REFERENCE_SIZE_QUANTILE_Z: f64 = 1.645; // z-score for 95th percentile
 const MIN_SIZE_OBSERVATIONS_FOR_REFERENCE: u64 = 3;
+
+/// Time the controller's connection slots have been held, summed over all slots, as of `at`.
+///
+/// The growth between two readings, over the time between them, is the mean number of requests
+/// in flight during that window (Little's law). Telemetry reports it per transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlotTimeReading {
+    /// When the reading was taken, as time since the controller was created.
+    pub at: Duration,
+    /// Slot time accumulated by then, including slots still held.
+    pub held: Duration,
+}
+
+impl SlotTimeReading {
+    /// Mean number of slots held between `earlier` and this reading; 0 for an empty window.
+    pub fn mean_in_flight_since(&self, earlier: &SlotTimeReading) -> f64 {
+        let window = self.at.saturating_sub(earlier.at);
+        if window.is_zero() {
+            return 0.0;
+        }
+        self.held.saturating_sub(earlier.held).as_secs_f64() / window.as_secs_f64()
+    }
+}
+
+/// Bookkeeping behind [`SlotTimeReading`], in microseconds since `epoch`.
+struct SlotClock {
+    epoch: Instant,
+    state: std::sync::Mutex<SlotClockState>,
+}
+
+#[derive(Default)]
+struct SlotClockState {
+    released_us: u64,
+    held_slots: u64,
+    /// Sum of the acquisition times of the slots still held.
+    held_since_sum_us: u64,
+}
+
+impl SlotClock {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            state: Default::default(),
+        }
+    }
+
+    fn now_us(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    // The counters stay consistent even if a holder panicked, so a poisoned lock is still usable.
+    fn lock(&self) -> std::sync::MutexGuard<'_, SlotClockState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Records a slot as held from now; returns its acquisition time for [`Self::release`].
+    fn acquire(&self) -> u64 {
+        let mut state = self.lock();
+        let now_us = self.now_us();
+        state.held_slots += 1;
+        state.held_since_sum_us += now_us;
+        now_us
+    }
+
+    fn release(&self, held_since_us: u64) {
+        let mut state = self.lock();
+        let now_us = self.now_us();
+        state.held_slots = state.held_slots.saturating_sub(1);
+        state.held_since_sum_us = state.held_since_sum_us.saturating_sub(held_since_us);
+        state.released_us += now_us.saturating_sub(held_since_us);
+    }
+
+    fn reading(&self) -> SlotTimeReading {
+        let state = self.lock();
+        // Read inside the lock, so no held slot was acquired after `now_us`.
+        let now_us = self.now_us();
+        let held_us = (state.held_slots * now_us).saturating_sub(state.held_since_sum_us);
+        SlotTimeReading {
+            at: Duration::from_micros(now_us),
+            held: Duration::from_micros(state.released_us + held_us),
+        }
+    }
+}
 
 /// The network model state extracted from the concurrency controller.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -272,6 +355,9 @@ pub struct AdaptiveConcurrencyController {
     // The semaphore from which new permits are issued.
     concurrency_semaphore: Arc<AdjustableSemaphore>,
 
+    // Times how long the semaphore's slots are held, for telemetry.
+    slot_clock: Arc<SlotClock>,
+
     // constants used to calculate how long things should be expected to take.
     min_concurrency_increase_delay: Duration,
     min_concurrency_decrease_delay: Duration,
@@ -314,6 +400,7 @@ impl AdaptiveConcurrencyController {
                 current_concurrency as u64,
                 (min_concurrency as u64, max_concurrency as u64),
             ),
+            slot_clock: Arc::new(SlotClock::new()),
 
             min_concurrency_increase_delay: Duration::from_millis(config.client.ac_min_adjustment_window_ms),
             min_concurrency_decrease_delay: Duration::from_millis(config.client.ac_min_adjustment_window_ms),
@@ -336,6 +423,7 @@ impl AdaptiveConcurrencyController {
                 concurrency as u64,
                 (concurrency as u64, concurrency as u64),
             ),
+            slot_clock: Arc::new(SlotClock::new()),
             adjustment_disabled: true,
             min_concurrency_increase_delay: Default::default(),
             min_concurrency_decrease_delay: Default::default(),
@@ -374,10 +462,15 @@ impl AdaptiveConcurrencyController {
     }
 
     pub async fn acquire_connection_permit(self: &Arc<Self>) -> Result<ConnectionPermit> {
-        let _permit = Arc::new(self.concurrency_semaphore.acquire().await?);
+        let permit = self.concurrency_semaphore.acquire().await?;
+        let slot = Arc::new(HeldSlot {
+            _permit: permit,
+            held_since_us: self.slot_clock.acquire(),
+            slot_clock: Arc::clone(&self.slot_clock),
+        });
         let info = self.new_permit_info().await;
 
-        Ok(ConnectionPermit { _permit, info })
+        Ok(ConnectionPermit { slot, info })
     }
 
     async fn new_permit_info(self: &Arc<Self>) -> Arc<ConnectionPermitInfo> {
@@ -406,6 +499,11 @@ impl AdaptiveConcurrencyController {
     /// The number of currently active permits (concurrent connections).
     pub fn active_permits(&self) -> usize {
         self.concurrency_semaphore.active_permits() as usize
+    }
+
+    /// Slot time accumulated since the controller was created; see [`SlotTimeReading`].
+    pub fn slot_time(&self) -> SlotTimeReading {
+        self.slot_clock.reading()
     }
 
     /// Get the current network model state from the concurrency controller.
@@ -637,8 +735,21 @@ pub struct ConnectionPermitInfo {
 /// Note that dropping it without reporting completion effectively aborts it without reporting
 /// any statistics.
 pub struct ConnectionPermit {
-    _permit: Arc<AdjustableSemaphorePermit>,
+    slot: Arc<HeldSlot>,
     info: Arc<ConnectionPermitInfo>,
+}
+
+/// A semaphore slot, counted in the controller's slot time from acquisition until it is released.
+struct HeldSlot {
+    _permit: AdjustableSemaphorePermit,
+    slot_clock: Arc<SlotClock>,
+    held_since_us: u64,
+}
+
+impl Drop for HeldSlot {
+    fn drop(&mut self) {
+        self.slot_clock.release(self.held_since_us);
+    }
 }
 
 impl ConnectionPermit {
@@ -647,7 +758,7 @@ impl ConnectionPermit {
     /// this permit and all permits derived from it are dropped.
     pub(crate) async fn new_transfer(&self) -> ConnectionPermit {
         ConnectionPermit {
-            _permit: Arc::clone(&self._permit),
+            slot: Arc::clone(&self.slot),
             info: self.info.controller.new_permit_info().await,
         }
     }
@@ -796,6 +907,7 @@ impl AdaptiveConcurrencyController {
                 concurrency as u64,
                 (concurrency_bounds.0 as u64, concurrency_bounds.1 as u64),
             ),
+            slot_clock: Arc::new(SlotClock::new()),
             min_concurrency_increase_delay: Duration::from_millis(test_constants::INCR_SPACING_MS),
             min_concurrency_decrease_delay: Duration::from_millis(test_constants::DECR_SPACING_MS),
             adjustment_disabled: false,
@@ -1167,5 +1279,37 @@ mod tests {
             small_concurrency >= large_concurrency,
             "Small-transfer concurrency ({small_concurrency}) should be >= large-transfer concurrency ({large_concurrency})"
         );
+    }
+
+    // Each slot counts from acquisition to release, once however many transfers share it.
+    #[tokio::test]
+    async fn test_slot_time_sums_held_slots() {
+        time::pause();
+        let controller = AdaptiveConcurrencyController::new_testing(4, (1, 4));
+        let start = controller.slot_time();
+        assert_eq!(start.held, Duration::ZERO);
+
+        let first = controller.acquire_connection_permit().await.unwrap();
+        advance(Duration::from_millis(100)).await;
+        let second = controller.acquire_connection_permit().await.unwrap();
+        let shared = second.new_transfer().await;
+        advance(Duration::from_millis(100)).await;
+        // Still held: the first for 200 ms, the second for 100 ms.
+        assert_eq!(controller.slot_time().held, Duration::from_millis(300));
+
+        drop(first);
+        advance(Duration::from_millis(100)).await;
+        drop(second);
+        advance(Duration::from_millis(100)).await;
+        // `shared` still holds the second slot.
+        assert_eq!(controller.slot_time().held, Duration::from_millis(500));
+
+        drop(shared);
+        advance(Duration::from_millis(100)).await;
+        let end = controller.slot_time();
+        assert_eq!(end.held, Duration::from_millis(500));
+        assert_eq!(end.at - start.at, Duration::from_millis(500));
+        assert_eq!(end.mean_in_flight_since(&start), 1.0);
+        assert_eq!(end.mean_in_flight_since(&end), 0.0);
     }
 }
