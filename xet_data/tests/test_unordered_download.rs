@@ -94,36 +94,26 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_streams_created_outside_tokio_context() {
+    #[test]
+    fn test_streams_created_outside_tokio_context() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         let data = vec![0x5A; 64 * 1024];
-        let (_env, download_session, xfi) = setup_single("no_context", &data).await;
+        let (_env, download_session, xfi) = rt.block_on(setup_single("no_context", &data));
+        assert!(tokio::runtime::Handle::try_current().is_err());
 
-        let (ordered, unordered) = tokio::task::spawn_blocking(move || {
-            std::thread::spawn(move || {
-                assert!(tokio::runtime::Handle::try_current().is_err());
-
-                let (_id, mut stream) = download_session.download_stream(&xfi, None).unwrap();
-                let mut ordered = Vec::new();
-                while let Some(chunk) = stream.blocking_next().unwrap() {
-                    ordered.extend_from_slice(&chunk);
-                }
-
-                let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
-                let mut chunks = Vec::new();
-                while let Some((offset, chunk)) = stream.blocking_next().unwrap() {
-                    chunks.push((offset, chunk));
-                }
-                (ordered, reassemble(chunks, xfi.file_size().unwrap() as usize))
-            })
-            .join()
-            .unwrap()
-        })
-        .await
-        .unwrap();
-
+        let (_id, mut stream) = download_session.download_stream(&xfi, None).unwrap();
+        let mut ordered = Vec::new();
+        while let Some(chunk) = stream.blocking_next().unwrap() {
+            ordered.extend_from_slice(&chunk);
+        }
         assert_eq!(ordered, data);
-        assert_eq!(unordered, data);
+
+        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
+        let mut chunks = Vec::new();
+        while let Some((offset, chunk)) = stream.blocking_next().unwrap() {
+            chunks.push((offset, chunk));
+        }
+        assert_eq!(reassemble(chunks, data.len()), data);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

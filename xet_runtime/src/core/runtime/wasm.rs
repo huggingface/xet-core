@@ -28,7 +28,6 @@ impl XetRuntime {
         tokio_with_wasm::task::spawn_blocking(f)
     }
 
-    /// Spawns `future` with `tokio_with_wasm::task::spawn`.
     pub fn spawn<F>(&self, future: F) -> tokio_with_wasm::task::JoinHandle<F::Output>
     where
         F: Future + 'static,

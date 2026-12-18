@@ -255,9 +255,8 @@ impl XetDownloadStreamGroup {
     /// The returned stream yields data chunks as they are reconstructed,
     /// with built-in progress tracking via
     /// [`progress`](XetDownloadStream::progress).
-    /// The reconstruction task is spawned on the session's runtime but
-    /// paused until [`start`](XetDownloadStream::start) is called (or the
-    /// first [`next`](XetDownloadStream::next) /
+    /// The download starts when [`start`](XetDownloadStream::start) is
+    /// called (or the first [`next`](XetDownloadStream::next) /
     /// [`blocking_next`](XetDownloadStream::blocking_next)).
     ///
     /// If `range` is `Some`, only the specified byte range of the file is
@@ -344,9 +343,8 @@ impl XetDownloadStreamGroup {
     /// The returned stream yields `(offset, Bytes)` chunks in whatever
     /// order they complete, with built-in progress tracking via
     /// [`progress`](XetUnorderedDownloadStream::progress).
-    /// The reconstruction task is spawned on the session's runtime but
-    /// paused until [`start`](XetUnorderedDownloadStream::start) is called
-    /// (or the first [`next`](XetUnorderedDownloadStream::next) /
+    /// The download starts when [`start`](XetUnorderedDownloadStream::start)
+    /// is called (or the first [`next`](XetUnorderedDownloadStream::next) /
     /// [`blocking_next`](XetUnorderedDownloadStream::blocking_next)).
     ///
     /// If `range` is `Some`, only the specified byte range of the file is
