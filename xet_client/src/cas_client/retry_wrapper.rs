@@ -5,7 +5,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use reqwest::{Error as ReqwestError, Response, StatusCode};
 use tokio::sync::Mutex;
-use tokio::time::{Instant, sleep_until};
 use tokio_retry::RetryIf;
 use tokio_retry::strategy::{ExponentialBackoff, jitter};
 use tracing::{error, info};
@@ -333,7 +332,16 @@ impl RetryWrapper {
         ProcFn: Fn(Response) -> ProcFut + Send + 'static,
         ProcFut: Future<Output = std::result::Result<T, RetryableReqwestError>> + 'static,
     {
-        let strategy = exponential_retry_delays(self.base_delay, self.max_attempts, self.max_duration).map(jitter);
+        // Set by an attempt whose reply carried Retry-After.  tokio-retry asks the strategy for the next delay only
+        // after an attempt fails, so the delay is the longer of the backoff and that Retry-After.  The delay runs
+        // before the next attempt's transfer_starting(), so it is not counted in the retried transfer's RTT.
+        let retry_after_wait = Arc::new(std::sync::Mutex::new(None::<Duration>));
+        let strategy = {
+            let retry_after_wait = retry_after_wait.clone();
+            exponential_retry_delays(self.base_delay, self.max_attempts, self.max_duration)
+                .map(jitter)
+                .map(move |delay| delay.max(retry_after_wait.lock().unwrap().take().unwrap_or_default()))
+        };
 
         info!(retry=?self, "Retry strategy");
 
@@ -342,10 +350,7 @@ impl RetryWrapper {
         let self_ = Arc::new(self);
         let try_count = AtomicUsize::new(0);
 
-        // Set when a reply asks the client to wait (Retry-After); the next attempt does not start before then.
-        let retry_not_before = std::sync::Mutex::new(None::<Instant>);
-
-        let retry_info = Arc::new((make_request, process_fn, try_count, self_.clone(), retry_not_before));
+        let retry_info = Arc::new((make_request, process_fn, try_count, self_.clone(), retry_after_wait));
 
         let result = RetryIf::spawn(
             strategy,
@@ -353,14 +358,7 @@ impl RetryWrapper {
                 let retry_info = retry_info.clone();
 
                 async move {
-                    let (make_request, process_fn, try_count, self_, retry_not_before) = retry_info.as_ref();
-
-                    // The backoff delay has already run.  Waiting here, before transfer_starting(), keeps the wait
-                    // out of the transfer's measured RTT.
-                    let not_before = retry_not_before.lock().unwrap().take();
-                    if let Some(not_before) = not_before {
-                        sleep_until(not_before).await;
-                    }
+                    let (make_request, process_fn, try_count, self_, retry_after_wait) = retry_info.as_ref();
 
                     if let Some(p) = &self_.connection_permit
                         && let Some(p) = p.lock().await.permit.as_ref()
@@ -439,7 +437,7 @@ impl RetryWrapper {
                         (&processing_result, retry_after)
                     {
                         info!(api = self_.api_tag, "Retry-After: any retry waits at least {retry_after:?}");
-                        *retry_not_before.lock().unwrap() = Some(Instant::now() + retry_after);
+                        *retry_after_wait.lock().unwrap() = Some(retry_after);
                     }
 
                     processing_result
