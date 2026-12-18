@@ -19,9 +19,9 @@ use super::unordered_writer::{CompletedTerm, UnorderedWriterProgress};
 /// Created by [`FileReconstructor::reconstruct_to_unordered_stream`]. The
 /// reconstruction task is spawned immediately but pauses until
 /// [`start`](Self::start) is called (or the first [`next`](Self::next) /
-/// [`blocking_next`](Self::blocking_next)). Because the `tokio::spawn`
-/// happens at construction time, subsequent calls to `start()`, `next()`,
-/// and `blocking_next()` do **not** require a tokio runtime context.
+/// [`blocking_next`](Self::blocking_next)). The task runs on the
+/// reconstructor's runtime, so `start()`, `next()`, and `blocking_next()` do
+/// **not** require a tokio runtime context.
 ///
 /// Unlike [`DownloadStream`](super::download_stream::DownloadStream), data
 /// chunks may arrive out of order. Each chunk is returned as `(offset, Bytes)`
@@ -50,12 +50,8 @@ pub struct UnorderedDownloadStream {
 
 impl UnorderedDownloadStream {
     /// Creates a new `UnorderedDownloadStream`, immediately spawning the
-    /// reconstruction task on the current tokio runtime. The task blocks
+    /// reconstruction task on the reconstructor's runtime. The task blocks
     /// on an internal [`Notify`] until [`start`](Self::start) is called.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called outside a tokio runtime context.
     pub(crate) fn new(reconstructor: FileReconstructor, run_state: Arc<RunState>) -> Self {
         use super::unordered_writer::UnorderedWriter;
 
@@ -64,7 +60,8 @@ impl UnorderedDownloadStream {
 
         let signal = start_signal.clone();
         let rs = run_state.clone();
-        tokio::task::spawn(async move {
+        let runtime = reconstructor.ctx.runtime.clone();
+        runtime.spawn(async move {
             signal.notified().await;
             info!(file_hash = %rs.file_hash(), "Starting unordered download stream");
             let _ = reconstructor.run(writer, rs, true).await;

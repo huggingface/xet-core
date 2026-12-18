@@ -110,7 +110,7 @@ mod tests {
             .unwrap();
         let dest = temp.path().join("out.bin");
         let handle = group
-            .start_download_file_blocking(file_info, dest.clone(), FileDownloadOptions::default())
+            .start_download_file(file_info, dest.clone(), FileDownloadOptions::default())
             .unwrap();
         let py_handle = PyXetFileDownload { inner: handle };
         assert!(py_handle.task_id().0 > 0);
@@ -135,7 +135,7 @@ mod tests {
             .unwrap();
         let dest = temp.path().join("cancelled.bin");
         let handle = group
-            .start_download_file_blocking(file_info, dest, FileDownloadOptions::default())
+            .start_download_file(file_info, dest, FileDownloadOptions::default())
             .unwrap();
         let py_handle = PyXetFileDownload { inner: handle };
         // cancel should not panic

@@ -192,11 +192,7 @@ impl PyXetFileDownloadGroup {
             options = options.resume_metadata_log_path(log_path);
         }
         let inner = self.inner.clone();
-        let handle = py.detach(|| {
-            inner
-                .start_download_file_blocking(file_info, path, options)
-                .map_err(convert_xet_error)
-        })?;
+        let handle = py.detach(|| inner.start_download_file(file_info, path, options).map_err(convert_xet_error))?;
         if let Some(ref handles) = self.download_handles {
             handles
                 .write()

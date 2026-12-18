@@ -109,7 +109,7 @@ class XetDownloadStreamGroup {
     fileInfo: { hash: string; file_size: number },
     byteRangeStart?: number,
     byteRangeEnd?: number,
-  ): Promise<XetDownloadStream>;
+  ): XetDownloadStream;
 }
 
 class XetDownloadStream {

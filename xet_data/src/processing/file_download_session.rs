@@ -233,7 +233,7 @@ impl FileDownloadSession {
     ///
     /// This path does not acquire the session-level file download semaphore.
     #[instrument(skip_all, name = "FileDownloadSession::download_stream", fields(hash = file_info.hash()))]
-    pub async fn download_stream(
+    pub fn download_stream(
         &self,
         file_info: &XetFileInfo,
         source_range: Option<Range<u64>>,
@@ -264,7 +264,7 @@ impl FileDownloadSession {
     ///
     /// This path does not acquire the session-level file download semaphore.
     #[instrument(skip_all, name = "FileDownloadSession::download_unordered_stream", fields(hash = file_info.hash()))]
-    pub async fn download_unordered_stream(
+    pub fn download_unordered_stream(
         &self,
         file_info: &XetFileInfo,
         source_range: Option<Range<u64>>,
@@ -288,7 +288,7 @@ impl FileDownloadSession {
     ///
     /// This path does not acquire the session-level file download semaphore.
     #[instrument(skip_all, name = "FileDownloadSession::download_stream_range", fields(hash = file_info.hash()))]
-    pub async fn download_stream_range(
+    pub fn download_stream_range(
         &self,
         file_info: &XetFileInfo,
         range: impl RangeBounds<u64>,
@@ -420,7 +420,7 @@ impl FileDownloadSession {
     ///
     /// Acquires a permit from the global download semaphore before starting.
     /// Returns the tracking ID and the join handle for the spawned task.
-    pub async fn download_file_background(
+    pub fn download_file_background(
         self: &Arc<Self>,
         file_info: XetFileInfo,
         write_path: PathBuf,
@@ -1798,7 +1798,7 @@ mod tests {
                 let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
                 let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-                let (_id, mut stream) = session.download_stream(&xfi, None).await.unwrap();
+                let (_id, mut stream) = session.download_stream(&xfi, None).unwrap();
 
                 let mut collected = Vec::new();
                 while let Some(chunk) = stream.next().await.unwrap() {
@@ -1824,7 +1824,7 @@ mod tests {
                 let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
                 let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-                let (_id, stream) = session.download_stream(&xfi, None).await.unwrap();
+                let (_id, stream) = session.download_stream(&xfi, None).unwrap();
 
                 let collected = tokio::task::spawn_blocking(move || {
                     let mut stream = stream;
@@ -1856,7 +1856,7 @@ mod tests {
                 let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
                 let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-                let (_id, mut stream) = session.download_stream(&xfi, None).await.unwrap();
+                let (_id, mut stream) = session.download_stream(&xfi, None).unwrap();
 
                 while stream.next().await.unwrap().is_some() {}
 
@@ -1884,8 +1884,8 @@ mod tests {
                 let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
                 let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-                let (_id_a, mut stream_a) = session.download_stream(&xfi_a, None).await.unwrap();
-                let (_id_b, mut stream_b) = session.download_stream(&xfi_b, None).await.unwrap();
+                let (_id_a, mut stream_a) = session.download_stream(&xfi_a, None).unwrap();
+                let (_id_b, mut stream_b) = session.download_stream(&xfi_b, None).unwrap();
 
                 let task_a = tokio::spawn(async move {
                     let mut buf = Vec::new();
@@ -1926,7 +1926,7 @@ mod tests {
                 let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
                 let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-                let (_id, stream) = session.download_stream(&xfi, None).await.unwrap();
+                let (_id, stream) = session.download_stream(&xfi, None).unwrap();
                 drop(stream);
                 tokio::task::yield_now().await;
 
@@ -1955,7 +1955,7 @@ mod tests {
                 let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
                 for i in 0..5u32 {
-                    let (_id, mut stream) = session.download_stream(&xfi, None).await.unwrap();
+                    let (_id, mut stream) = session.download_stream(&xfi, None).unwrap();
                     if i % 3 == 0 {
                         let _ = stream.next().await;
                     }
@@ -1987,7 +1987,7 @@ mod tests {
                 let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
                 let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-                let (_id, stream) = session.download_stream(&xfi, None).await.unwrap();
+                let (_id, stream) = session.download_stream(&xfi, None).unwrap();
 
                 tokio::task::spawn_blocking(move || {
                     let mut stream = stream;
@@ -2022,7 +2022,7 @@ mod tests {
                 let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
                 let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-                let (_id, mut stream) = session.download_stream(&xfi, None).await.unwrap();
+                let (_id, mut stream) = session.download_stream(&xfi, None).unwrap();
                 stream.cancel();
                 assert!(stream.next().await.unwrap().is_none());
                 assert!(stream.next().await.unwrap().is_none());
@@ -2044,7 +2044,7 @@ mod tests {
                 let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
                 let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-                let (_id, mut stream) = session.download_stream(&xfi, None).await.unwrap();
+                let (_id, mut stream) = session.download_stream(&xfi, None).unwrap();
                 let _ = stream.next().await.unwrap();
                 stream.cancel();
                 assert!(stream.next().await.unwrap().is_none());
@@ -2179,7 +2179,7 @@ mod tests {
                 let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
                 let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-                let (_id, mut stream) = session.download_stream_range(&xfi, 4..12).await.unwrap();
+                let (_id, mut stream) = session.download_stream_range(&xfi, 4..12).unwrap();
 
                 let mut collected = Vec::new();
                 while let Some(chunk) = stream.next().await.unwrap() {
@@ -2206,7 +2206,7 @@ mod tests {
                 let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
                 let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-                let (_id, mut stream) = session.download_stream_range(&xfi, 10..).await.unwrap();
+                let (_id, mut stream) = session.download_stream_range(&xfi, 10..).unwrap();
 
                 let mut collected = Vec::new();
                 while let Some(chunk) = stream.next().await.unwrap() {
@@ -2233,7 +2233,7 @@ mod tests {
                 let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
                 let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-                let (_id, mut stream) = session.download_stream_range(&xfi, ..6).await.unwrap();
+                let (_id, mut stream) = session.download_stream_range(&xfi, ..6).unwrap();
 
                 let mut collected = Vec::new();
                 while let Some(chunk) = stream.next().await.unwrap() {
@@ -2291,7 +2291,7 @@ mod tests {
                 let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
                 let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-                let (_id, mut stream) = session.download_stream(&xfi_no_size, None).await.unwrap();
+                let (_id, mut stream) = session.download_stream(&xfi_no_size, None).unwrap();
 
                 let mut collected = Vec::new();
                 while let Some(chunk) = stream.next().await.unwrap() {
@@ -2432,10 +2432,10 @@ mod tests {
                 let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
                 let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-                let result = session.download_stream(&xfi, Some(10..5)).await;
+                let result = session.download_stream(&xfi, Some(10..5));
                 assert!(matches!(result, Err(DataError::ParameterError(_))));
 
-                let result = session.download_unordered_stream(&xfi, Some(10..5)).await;
+                let result = session.download_unordered_stream(&xfi, Some(10..5));
                 assert!(matches!(result, Err(DataError::ParameterError(_))));
                 assert_eq!(session.n_items(), 0);
             })
@@ -2457,13 +2457,13 @@ mod tests {
                 let config = TranslatorConfig::local_config(&XetContext::default().unwrap(), &cas_path).unwrap();
                 let session = FileDownloadSession::new(config.into(), None).await.unwrap();
 
-                let result = session.download_stream(&xfi, Some(16..20)).await;
+                let result = session.download_stream(&xfi, Some(16..20));
                 assert!(matches!(result, Err(DataError::ParameterError(_))));
 
-                let result = session.download_unordered_stream(&xfi, Some(16..20)).await;
+                let result = session.download_unordered_stream(&xfi, Some(16..20));
                 assert!(matches!(result, Err(DataError::ParameterError(_))));
 
-                let result = session.download_stream_range(&xfi, 16..).await;
+                let result = session.download_stream_range(&xfi, 16..);
                 assert!(matches!(result, Err(DataError::ParameterError(_))));
                 assert_eq!(session.n_items(), 0);
             })

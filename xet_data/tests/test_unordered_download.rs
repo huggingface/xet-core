@@ -81,7 +81,7 @@ mod tests {
         let (_env, download_session, xfis) = setup_various_sizes().await;
 
         for (name, data, xfi) in &xfis {
-            let (_id, mut stream) = download_session.download_unordered_stream(xfi, None).await.unwrap();
+            let (_id, mut stream) = download_session.download_unordered_stream(xfi, None).unwrap();
 
             let mut chunks = Vec::new();
             while let Some((offset, chunk)) = stream.next().await.unwrap() {
@@ -94,12 +94,34 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_streams_created_outside_tokio_context() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let data = vec![0x5A; 64 * 1024];
+        let (_env, download_session, xfi) = rt.block_on(setup_single("no_context", &data));
+        assert!(tokio::runtime::Handle::try_current().is_err());
+
+        let (_id, mut stream) = download_session.download_stream(&xfi, None).unwrap();
+        let mut ordered = Vec::new();
+        while let Some(chunk) = stream.blocking_next().unwrap() {
+            ordered.extend_from_slice(&chunk);
+        }
+        assert_eq!(ordered, data);
+
+        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
+        let mut chunks = Vec::new();
+        while let Some((offset, chunk)) = stream.blocking_next().unwrap() {
+            chunks.push((offset, chunk));
+        }
+        assert_eq!(reassemble(chunks, data.len()), data);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn test_unordered_stream_blocking_various_sizes() {
         let (_env, download_session, xfis) = setup_various_sizes().await;
 
         for (name, data, xfi) in &xfis {
-            let (_id, stream) = download_session.download_unordered_stream(xfi, None).await.unwrap();
+            let (_id, stream) = download_session.download_unordered_stream(xfi, None).unwrap();
 
             let expected_data = data.clone();
             let collected = tokio::task::spawn_blocking(move || {
@@ -121,7 +143,7 @@ mod tests {
     async fn test_unordered_stream_reassemble_to_file() {
         let (env, download_session, xfi) = setup_single("file_to_disk", &vec![0xEF; 64 * 1024]).await;
 
-        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
 
         let mut chunks = Vec::new();
         while let Some((offset, chunk)) = stream.next().await.unwrap() {
@@ -140,7 +162,7 @@ mod tests {
         let original_data = b"total bytes tracking test";
         let (_env, download_session, xfi) = setup_single("tracking", original_data).await;
 
-        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
 
         assert_eq!(stream.total_bytes_expected(), original_data.len() as u64);
 
@@ -157,7 +179,7 @@ mod tests {
         let original_data: Vec<u8> = (0..131072u32).map(|i| (i % 251) as u8).collect();
         let (_env, download_session, xfi) = setup_single("is_complete_loop", &original_data).await;
 
-        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
 
         let mut chunks = Vec::new();
         while !stream.is_complete() {
@@ -176,7 +198,7 @@ mod tests {
         let original_data = b"extra none calls";
         let (_env, download_session, xfi) = setup_single("none_test", original_data).await;
 
-        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
 
         while stream.next().await.unwrap().is_some() {}
 
@@ -189,7 +211,7 @@ mod tests {
         let original_data = b"cancel before start";
         let (_env, download_session, xfi) = setup_single("cancel_pre", original_data).await;
 
-        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
 
         stream.cancel();
         assert!(stream.next().await.unwrap().is_none());
@@ -201,13 +223,13 @@ mod tests {
         let original_data = b"cancel after partial read test data";
         let (_env, download_session, xfi) = setup_single("cancel_mid", original_data).await;
 
-        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
 
         let _ = stream.next().await.unwrap();
         stream.cancel();
         assert!(stream.next().await.unwrap().is_none());
 
-        let (_id2, mut stream2) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+        let (_id2, mut stream2) = download_session.download_unordered_stream(&xfi, None).unwrap();
         let mut chunks = Vec::new();
         while let Some((offset, chunk)) = stream2.next().await.unwrap() {
             chunks.push((offset, chunk));
@@ -222,8 +244,8 @@ mod tests {
         let data_b = b"Unordered stream B for concurrent download - different content";
         let (_env, download_session, xfi_a, xfi_b) = setup_two("concurrent_a", data_a, "concurrent_b", data_b).await;
 
-        let (_id_a, mut stream_a) = download_session.download_unordered_stream(&xfi_a, None).await.unwrap();
-        let (_id_b, mut stream_b) = download_session.download_unordered_stream(&xfi_b, None).await.unwrap();
+        let (_id_a, mut stream_a) = download_session.download_unordered_stream(&xfi_a, None).unwrap();
+        let (_id_b, mut stream_b) = download_session.download_unordered_stream(&xfi_b, None).unwrap();
 
         let len_a = data_a.len();
         let task_a = tokio::spawn(async move {
@@ -255,7 +277,7 @@ mod tests {
         let original_data = b"drop without reading cleanup test";
         let (env, download_session, xfi) = setup_single("drop_test", original_data).await;
 
-        let (_id, stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+        let (_id, stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
         drop(stream);
         tokio::task::yield_now().await;
 
@@ -280,7 +302,7 @@ mod tests {
             .unwrap();
         let sequential_result = fs::read(&out_path).unwrap();
 
-        let (_id2, mut stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+        let (_id2, mut stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
         let mut chunks = Vec::new();
         while let Some((offset, chunk)) = stream.next().await.unwrap() {
             chunks.push((offset, chunk));
@@ -297,7 +319,7 @@ mod tests {
         let (_env, download_session, xfi) = setup_single("stress_blocking", &original_data).await;
 
         for _ in 0..30 {
-            let (_id, stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+            let (_id, stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
             let expected_len = original_data.len();
             let result = tokio::task::spawn_blocking(move || {
                 let mut stream = stream;
@@ -319,7 +341,7 @@ mod tests {
         let (_env, download_session, xfi) = setup_single("stress_async", &original_data).await;
 
         for _ in 0..30 {
-            let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+            let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
             let mut chunks = Vec::new();
             while let Some((offset, chunk)) = stream.next().await.unwrap() {
                 chunks.push((offset, chunk));
@@ -336,7 +358,7 @@ mod tests {
 
         let mut handles = Vec::new();
         for _ in 0..8 {
-            let (_id, stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+            let (_id, stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
             let expected_len = original_data.len();
             handles.push(tokio::task::spawn_blocking(move || {
                 let mut stream = stream;
@@ -362,7 +384,7 @@ mod tests {
         let (_env, download_session, xfi) = setup_single("stress_large", &original_data).await;
 
         {
-            let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+            let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
             let mut chunks = Vec::new();
             while let Some((offset, chunk)) = stream.next().await.unwrap() {
                 chunks.push((offset, chunk));
@@ -371,7 +393,7 @@ mod tests {
         }
 
         {
-            let (_id, stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+            let (_id, stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
             let expected_len = original_data.len();
             let expected_data = original_data.clone();
             let result = tokio::task::spawn_blocking(move || {
@@ -397,7 +419,7 @@ mod tests {
 
         for i in 0..8 {
             if i % 2 == 0 {
-                let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+                let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
                 let expected_len = original_data.len();
                 handles.push(tokio::spawn(async move {
                     let mut chunks = Vec::new();
@@ -407,7 +429,7 @@ mod tests {
                     reassemble(chunks, expected_len)
                 }));
             } else {
-                let (_id, stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+                let (_id, stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
                 let expected_len = original_data.len();
                 handles.push(tokio::task::spawn_blocking(move || {
                     let mut stream = stream;
@@ -432,12 +454,12 @@ mod tests {
         let (_env, download_session, xfi) = setup_single("stress_drop", &original_data).await;
 
         for _ in 0..20 {
-            let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+            let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
             let _ = stream.next().await;
             drop(stream);
         }
 
-        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).await.unwrap();
+        let (_id, mut stream) = download_session.download_unordered_stream(&xfi, None).unwrap();
         let mut chunks = Vec::new();
         while let Some((offset, chunk)) = stream.next().await.unwrap() {
             chunks.push((offset, chunk));

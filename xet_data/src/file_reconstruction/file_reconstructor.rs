@@ -31,7 +31,7 @@ use crate::progress_tracking::ItemProgressUpdater;
 /// and writing the reassembled data to an output. Supports byte range requests and
 /// uses memory-limited buffering with adaptive prefetching.
 pub struct FileReconstructor {
-    ctx: XetContext,
+    pub(super) ctx: XetContext,
     client: Arc<dyn Client>,
     file_hash: MerkleHash,
     file_size: Option<u64>,
@@ -233,11 +233,6 @@ impl FileReconstructor {
     /// internal [`tokio::sync::Notify`] until [`DownloadStream::start`] is
     /// called (or the first [`DownloadStream::next`] /
     /// [`DownloadStream::blocking_next`]).
-    ///
-    /// # Panics
-    ///
-    /// Panics if called outside a tokio runtime context (the constructor
-    /// uses [`tokio::spawn`]).
     pub fn reconstruct_to_stream(self) -> DownloadStream {
         let run_state = RunState::new(self.cancellation_token.clone(), self.file_hash, self.progress_updater.clone());
 
@@ -253,11 +248,6 @@ impl FileReconstructor {
     /// [`UnorderedDownloadStream::start`] is called (or the first
     /// [`UnorderedDownloadStream::next`] /
     /// [`UnorderedDownloadStream::blocking_next`]).
-    ///
-    /// # Panics
-    ///
-    /// Panics if called outside a tokio runtime context (the constructor
-    /// uses [`tokio::spawn`]).
     pub fn reconstruct_to_unordered_stream(self) -> UnorderedDownloadStream {
         let run_state = RunState::new(self.cancellation_token.clone(), self.file_hash, self.progress_updater.clone());
 

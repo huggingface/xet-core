@@ -86,7 +86,7 @@ fn finish_blocking_emits_a_download_document() {
         .build_blocking()
         .unwrap();
     group
-        .start_download_file_blocking(file_info, dest.clone(), FileDownloadOptions::default())
+        .start_download_file(file_info, dest.clone(), FileDownloadOptions::default())
         .unwrap();
     group.finish_blocking().unwrap();
 
@@ -123,7 +123,7 @@ fn finishing_then_dropping_emits_one_document() {
             .build_blocking()
             .unwrap();
         group
-            .start_download_file_blocking(file_info, temp.path().join("g.out"), FileDownloadOptions::default())
+            .start_download_file(file_info, temp.path().join("g.out"), FileDownloadOptions::default())
             .unwrap();
         group.finish_blocking().unwrap();
     }
@@ -159,7 +159,7 @@ fn stream_group_finish_emits_a_clean_document() {
         .build_blocking()
         .unwrap();
 
-    let mut stream = group.download_stream_blocking(file_info, None).unwrap();
+    let mut stream = group.open_stream(file_info, None).unwrap();
     let mut received = 0usize;
     while let Some(chunk) = stream.blocking_next().unwrap() {
         received += chunk.len();
@@ -200,7 +200,7 @@ fn stream_group_without_finish_reports_ok_when_fully_read() {
             .build_blocking()
             .unwrap();
 
-        let mut stream = group.download_stream_blocking(file_info, None).unwrap();
+        let mut stream = group.open_stream(file_info, None).unwrap();
         let mut received = 0usize;
         while let Some(chunk) = stream.blocking_next().unwrap() {
             received += chunk.len();
@@ -238,7 +238,7 @@ fn stream_group_abandoned_part_way_reports_dropped() {
             .build_blocking()
             .unwrap();
 
-        let mut stream = group.download_stream_blocking(file_info, None).unwrap();
+        let mut stream = group.open_stream(file_info, None).unwrap();
         let first = stream
             .blocking_next()
             .unwrap()
@@ -278,7 +278,7 @@ fn stream_group_abort_does_not_report_success() {
             .build_blocking()
             .unwrap();
 
-        let mut stream = group.download_stream_blocking(file_info, None).unwrap();
+        let mut stream = group.open_stream(file_info, None).unwrap();
         stream
             .blocking_next()
             .unwrap()
@@ -314,8 +314,5 @@ fn stream_group_rejects_new_streams_after_finish() {
         .unwrap();
     group.finish_blocking().unwrap();
 
-    assert!(
-        group.download_stream_blocking(file_info, None).is_err(),
-        "a finished group must not hand out new streams"
-    );
+    assert!(group.open_stream(file_info, None).is_err(), "a finished group must not hand out new streams");
 }

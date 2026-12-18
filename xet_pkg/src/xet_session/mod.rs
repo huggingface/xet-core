@@ -50,8 +50,7 @@
 //! Call [`XetSession::new_file_download_group`] to obtain an [`AuthGroupBuilder`].
 //! Configure auth similarly, then call [`build`](AuthGroupBuilder::build) (async) or
 //! [`build_blocking`](AuthGroupBuilder::build_blocking) (sync).
-//! Queue files with [`start_download_file`](XetFileDownloadGroup::start_download_file) /
-//! [`start_download_file_blocking`](XetFileDownloadGroup::start_download_file_blocking),
+//! Queue files with [`start_download_file`](XetFileDownloadGroup::start_download_file),
 //! passing per-file [`FileDownloadOptions`] (for example to resume an interrupted download),
 //! then call [`finish`](XetFileDownloadGroup::finish) (async) or
 //! [`finish_blocking`](XetFileDownloadGroup::finish_blocking) (sync) to wait for all
@@ -64,12 +63,9 @@
 //! Configure auth similarly, then call [`build`](AuthGroupBuilder::build) (async) or
 //! [`build_blocking`](AuthGroupBuilder::build_blocking) (sync).
 //! Create individual streams with
-//! [`download_stream`](XetDownloadStreamGroup::download_stream) /
-//! [`download_stream_blocking`](XetDownloadStreamGroup::download_stream_blocking) for
-//! ordered byte delivery, or
-//! [`download_unordered_stream`](XetDownloadStreamGroup::download_unordered_stream) /
-//! [`download_unordered_stream_blocking`](XetDownloadStreamGroup::download_unordered_stream_blocking)
-//! for out-of-order `(offset, bytes)` chunks.  Multiple streams can be active
+//! [`open_stream`](XetDownloadStreamGroup::open_stream) for ordered byte delivery, or
+//! [`open_unordered_stream`](XetDownloadStreamGroup::open_unordered_stream)
+//! for out-of-order `(offset, bytes)` chunks; both are synchronous and never block.  Multiple streams can be active
 //! concurrently from the same group; they share a single CAS connection pool and
 //! auth token.
 //!
@@ -127,11 +123,8 @@
 //!     .with_token_info("read-token", 1_700_000_000)
 //!     .build_blocking()?;
 //! let info = meta.xet_info.clone();
-//! let dl_handle = group.start_download_file_blocking(
-//!     info,
-//!     "out/file.bin".into(),
-//!     FileDownloadOptions::default(),
-//! )?;
+//! let dl_handle =
+//!     group.start_download_file(info, "out/file.bin".into(), FileDownloadOptions::default())?;
 //! let finish_report = group.finish_blocking()?;
 //! let r = finish_report.downloads.get(&dl_handle.task_id()).unwrap();
 //! # Ok(())
@@ -167,9 +160,8 @@
 //!     .build()
 //!     .await?;
 //! let info = meta.xet_info.clone();
-//! let dl_handle = group
-//!     .start_download_file(info, "out/file.bin".into(), FileDownloadOptions::default())
-//!     .await?;
+//! let dl_handle =
+//!     group.start_download_file(info, "out/file.bin".into(), FileDownloadOptions::default())?;
 //! let finish_report = group.finish().await?;
 //! let r = finish_report.downloads.get(&dl_handle.task_id()).unwrap();
 //! # Ok(())
@@ -221,9 +213,9 @@
 //! byte stream rather than writing it to disk.  This is useful for serving
 //! data over HTTP, piping it to another process, or processing it on the fly.
 //!
-//! [`download_stream`](XetDownloadStreamGroup::download_stream) returns
+//! [`open_stream`](XetDownloadStreamGroup::open_stream) returns
 //! chunks in file order.
-//! [`download_unordered_stream`](XetDownloadStreamGroup::download_unordered_stream)
+//! [`open_unordered_stream`](XetDownloadStreamGroup::open_unordered_stream)
 //! returns `(offset, Bytes)` chunks in completion order for higher throughput
 //! when the consumer can handle out-of-order data.
 //!
@@ -239,7 +231,7 @@
 //!     .await?;
 //!
 //! // Ordered stream — chunks arrive in file order
-//! let mut stream = group.download_stream(file_info.clone(), None).await?;
+//! let mut stream = group.open_stream(file_info.clone(), None)?;
 //! let mut total = 0u64;
 //! while let Some(chunk) = stream.next().await? {
 //!     total += chunk.len() as u64;
@@ -248,7 +240,7 @@
 //! println!("received {total} bytes");
 //!
 //! // Byte-range request — only download bytes 1000..2000
-//! let mut range_stream = group.download_stream(file_info.clone(), Some(1000..2000)).await?;
+//! let mut range_stream = group.open_stream(file_info.clone(), Some(1000..2000))?;
 //! while let Some(chunk) = range_stream.next().await? {
 //!     // process partial data...
 //! }
