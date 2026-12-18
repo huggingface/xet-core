@@ -18,6 +18,7 @@ use xet_runtime::utils::UniqueId;
 
 use crate::constants::GIT_XET_PROGRAM;
 use crate::file_cache::FileCache;
+use crate::progress::{Progress, Total};
 use crate::utils::crlf_to_lf;
 use crate::{GitXetError, MAX_POINTER_SIZE, Result, XetPointer};
 
@@ -120,16 +121,25 @@ impl CheckoutPlan {
 
         let mut summary = CheckoutSummary::default();
         let mut written = Vec::new();
+        let total = Total {
+            files: Some(self.selected.len() as u64),
+            bytes: self.selected.iter().map(|(target, _)| target.pointer.size).sum(),
+        };
+        let progress = Progress::start("Checking out Xet files", Some(total), None);
         for (target, dest) in self.selected {
             let expected = (!self.force).then_some(target.blob_data.as_slice());
             // A file that changed since it was selected is left untouched.
-            if let Some(cloned) = materialize(&cache.path(&target.pointer.hash), &dest, expected)? {
+            let materialized = materialize(&cache.path(&target.pointer.hash), &dest, expected)?;
+            progress.add_file();
+            progress.add_bytes(target.pointer.size);
+            if let Some(cloned) = materialized {
                 summary.files += 1;
                 summary.bytes += target.pointer.size;
                 summary.copied += usize::from(!cloned);
                 written.push((target, dest));
             }
         }
+        progress.finish();
         refresh_index(&self.repo, &written)?;
         Ok(summary)
     }

@@ -22,6 +22,7 @@ use xet_runtime::core::XetContext;
 use crate::auth::resolve_credential;
 use crate::constants::GIT_XET_PROGRAM;
 use crate::hook::ensure_installed;
+use crate::progress::Progress;
 use crate::staging::{StagedDedupSource, StagingClient, lock_shared, staging_dir};
 use crate::utils::path_from_bytes;
 use crate::{GitXetError, Result, cas_token};
@@ -34,6 +35,8 @@ pub(crate) struct CleanSession {
 pub(crate) struct CleanSessionState {
     pub(crate) session: Arc<FileUploadSession>,
     pub(crate) dedup: Arc<StagedDedupSource>,
+    /// Files and bytes cleaned so far; Git sends files one at a time, so there is no known total.
+    pub(crate) progress: Progress,
     // Paths of the returned pointers that depend on this session's finalization.
     files: Mutex<Vec<PathBuf>>,
     // Keep temporary metadata alive until all file cleaners and finalization finish.
@@ -160,6 +163,7 @@ impl CleanSession {
         Ok(Arc::new(CleanSessionState {
             session,
             dedup,
+            progress: Progress::start("Staging Xet files", None, None),
             files: Mutex::new(Vec::new()),
             _scratch: scratch,
             staging,
@@ -175,6 +179,7 @@ impl CleanSession {
             return Ok(());
         };
         let Err(error) = state.session.clone().finalize().await else {
+            state.progress.finish();
             return Ok(());
         };
         let files = state
