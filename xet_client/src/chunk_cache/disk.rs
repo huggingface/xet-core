@@ -4,6 +4,7 @@ use std::io::{self, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use base64::Engine;
@@ -125,6 +126,9 @@ pub struct DiskCache {
     cache_root: PathBuf,
     capacity: u64,
     state: Arc<RwLock<CacheState>>,
+    /// set once a failed delete of an evicted item has been logged as a warning; later ones are logged at debug
+    /// level, as a file that cannot be deleted is tried again by later evictions
+    delete_failure_warned: Arc<AtomicBool>,
 }
 
 // helper for analysis binary to print inner state
@@ -212,6 +216,7 @@ impl DiskCache {
             state: Arc::new(RwLock::new(state)),
             cache_root: config.cache_directory.clone(),
             capacity,
+            delete_failure_warned: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -458,18 +463,23 @@ impl DiskCache {
     ///
     /// A failed delete (e.g. the file is open elsewhere on Windows) does not fail the eviction: the item is set
     /// aside and tracked again before returning, so the in-memory accounting keeps matching the directory, and
-    /// other items are evicted instead.
+    /// other items are evicted instead. Eviction stops as soon as the items that could not be deleted leave no room
+    /// for the new item, rather than deleting the rest of the cache for nothing.
     fn evict_to_fit(&self, state: &mut CacheState, new_item_len: u64) -> bool {
         let original_num_items = state.num_items;
         let original_total_bytes = state.total_bytes;
         let mut undeletable = Vec::new();
         let mut undeletable_bytes = 0;
-        let mut has_room = true;
 
-        while state.total_bytes + undeletable_bytes + new_item_len > self.capacity {
+        let has_room = loop {
+            if state.total_bytes + undeletable_bytes + new_item_len <= self.capacity {
+                break true;
+            }
+            if undeletable_bytes + new_item_len > self.capacity {
+                break false;
+            }
             let Some((key, cache_item)) = state.remove_random() else {
-                has_room = false;
-                break;
+                break false;
             };
             let deleted = self.item_path(&key, &cache_item).and_then(|path| {
                 remove_file(&path)?;
@@ -477,11 +487,18 @@ impl DiskCache {
                 Ok(())
             });
             if let Err(e) = deleted {
-                warn!("failed to delete evicted cache item {key}/{cache_item}, keeping it: {e}");
+                if self.delete_failure_warned.swap(true, Ordering::Relaxed) {
+                    debug!("failed to delete evicted cache item {key}/{cache_item}, keeping it: {e}");
+                } else {
+                    warn!(
+                        "failed to delete evicted cache item {key}/{cache_item}, keeping it: {e}; \
+                         further failed deletes are logged at debug level"
+                    );
+                }
                 undeletable_bytes += cache_item.len;
                 undeletable.push((key, cache_item));
             }
-        }
+        };
 
         for (key, cache_item) in undeletable {
             state.insert(key, cache_item);
@@ -1617,6 +1634,53 @@ mod concurrency_tests {
         assert_eq!(state.num_items, num_keys);
         assert_eq!(state.inner.len(), num_keys);
         assert_eq!(state.total_bytes, cache.capacity);
+    }
+
+    // Many threads put new items into a full cache where half of the files cannot be deleted, so evictions keep
+    // running into failed deletes while other puts and gets are in flight.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn test_parallel_evictions_with_failed_deletes() {
+        const NUM_ITEMS: usize = 6;
+        const NUM_UNDELETABLE: usize = 3;
+        const NUM_TASKS: u64 = 16;
+        const NUM_PUTS_PER_TASK: usize = 50;
+
+        let cache_root = TempDir::new().unwrap();
+        let full = Arc::new(full_cache(&cache_root, NUM_ITEMS).await);
+        let undeletable_keys = &full.keys[..NUM_UNDELETABLE];
+        make_items_undeletable(&full.cache, undeletable_keys).await;
+
+        let mut handles = Vec::new();
+        for task in 0..NUM_TASKS {
+            let full = full.clone();
+            handles.push(tokio::spawn(async move {
+                let mut rng = StdRng::seed_from_u64(RANDOM_SEED + task);
+                for _ in 0..NUM_PUTS_PER_TASK {
+                    let key = random_key(&mut rng);
+                    full.cache.put(&key, &full.range, &full.offsets, &full.data).await.unwrap();
+                    // the item may already have been evicted again
+                    if let Some(cache_range) = full.cache.get(&key, &full.range).await.unwrap() {
+                        assert_eq!(cache_range.data, full.data);
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("join should not error");
+        }
+
+        // every put evicted one deletable item to make room, so the cache is still exactly full, and the items
+        // that cannot be deleted are all still tracked
+        let cache = &full.cache;
+        let state = cache.state.read().await;
+        let tracked_keys: Vec<Key> = state.inner.keys().cloned().collect();
+        assert_full_with(cache, &state, &tracked_keys);
+        assert_eq!(state.num_items, NUM_ITEMS);
+        for key in undeletable_keys {
+            assert!(state.inner.contains_key(key));
+        }
+        // the blocker files plus the deletable items: no leftover evicted or temporary files
+        assert_eq!(count_files(cache_root.path()).0, NUM_ITEMS);
     }
 
     #[tokio::test]
