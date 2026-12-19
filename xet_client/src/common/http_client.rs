@@ -74,7 +74,8 @@ fn redact_headers(headers: &HeaderMap) -> HeaderMap {
 /// hashed rather than included verbatim to avoid persisting auth tokens (e.g.
 /// `Authorization: Bearer …`) as plaintext in a long-lived map key.
 fn headers_tag(headers: Option<&HeaderMap>) -> String {
-    let Some(headers) = headers else {
+    // An empty map builds the same client as no map at all.
+    let Some(headers) = headers.filter(|headers| !headers.is_empty()) else {
         return String::new();
     };
     let mut pairs: Vec<(&str, &[u8])> = headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes())).collect();
@@ -119,14 +120,14 @@ fn reqwest_client_raw(
 
 /// Creates a reqwest client with no read_timeout. Used for shard uploads where server-side
 /// processing time is unbounded and would otherwise be killed by the global read_timeout.
-/// Not cached — uses a separate connection pool from the main client.
+/// Uses a separate connection pool from the main client.
 #[cfg(not(target_family = "wasm"))]
 #[allow(unused_variables)]
 fn reqwest_client_no_read_timeout(
     config: &XetConfig,
     unix_socket_path: Option<&str>,
     custom_headers: Option<Arc<HeaderMap>>,
-) -> Result<reqwest::Client> {
+) -> std::result::Result<reqwest::Client, reqwest::Error> {
     let socket_path = unix_socket_path
         .map(|s| s.to_string())
         .or_else(|| config.client.unix_socket_path.clone());
@@ -170,8 +171,19 @@ fn reqwest_client_raw(
     builder.build()
 }
 
+/// Key under which a raw client is cached in the context. It covers everything that is built into
+/// the client: the socket it connects through, its default headers, and whether it has a read
+/// timeout. Clients that differ in any of these get different tags and are never shared.
+fn client_cache_tag(socket_path: Option<&str>, custom_headers: Option<&HeaderMap>, read_timeout: bool) -> String {
+    let timeout_class = if read_timeout {
+        "read-timeout"
+    } else {
+        "no-read-timeout"
+    };
+    format!("{}|{}|{timeout_class}", socket_path.unwrap_or("tcp"), headers_tag(custom_headers))
+}
+
 /// Builds authenticated HTTP Client to talk to CAS.
-#[allow(unused_mut)]
 pub fn build_auth_http_client(
     ctx: &XetContext,
     auth_config: &Option<AuthConfig>,
@@ -179,20 +191,49 @@ pub fn build_auth_http_client(
     unix_socket_path: Option<&str>,
     custom_headers: Option<Arc<HeaderMap>>,
 ) -> Result<ClientWithMiddleware> {
+    build_client_with_middleware(ctx, auth_config, session_id, unix_socket_path, custom_headers, true)
+}
+
+/// Builds an authenticated HTTP Client with no read_timeout.
+///
+/// All other settings (connect timeout, pool config, middleware) are identical
+/// to the standard client. Used for shard uploads where server-side processing time
+/// scales with file entry count and can exceed the global read_timeout. The underlying
+/// client is cached in the context separately from the standard client.
+#[cfg(not(target_family = "wasm"))]
+pub fn build_auth_http_client_no_read_timeout(
+    ctx: &XetContext,
+    auth_config: &Option<AuthConfig>,
+    session_id: &str,
+    unix_socket_path: Option<&str>,
+    custom_headers: Option<Arc<HeaderMap>>,
+) -> Result<ClientWithMiddleware> {
+    build_client_with_middleware(ctx, auth_config, session_id, unix_socket_path, custom_headers, false)
+}
+
+/// Takes the context's raw client for this socket, header set and timeout class, building it if
+/// it is not cached yet, and wraps it in the auth, logging and session middleware.
+#[allow(unused_mut)]
+fn build_client_with_middleware(
+    ctx: &XetContext,
+    auth_config: &Option<AuthConfig>,
+    session_id: &str,
+    unix_socket_path: Option<&str>,
+    custom_headers: Option<Arc<HeaderMap>>,
+    read_timeout: bool,
+) -> Result<ClientWithMiddleware> {
     let auth_middleware = auth_config.as_ref().map(AuthMiddleware::from).info_none("CAS auth disabled");
     let logging_middleware = Some(LoggingMiddleware);
     let session_middleware = (!session_id.is_empty()).then(|| SessionMiddleware(session_id.to_owned()));
 
-    let config_arc = ctx.config.clone();
-    let unix_owned = unix_socket_path.map(|s| s.to_string());
-    let custom_for_client = custom_headers.clone();
-    let socket_path = unix_socket_path
-        .map(|s| s.to_string())
-        .or_else(|| config_arc.client.unix_socket_path.clone());
-    let tag = format!("{}|{}", socket_path.as_deref().unwrap_or("tcp"), headers_tag(custom_headers.as_deref()));
-
-    let raw_client = ctx.common.get_or_create_reqwest_client(tag, move || {
-        reqwest_client_raw(config_arc.as_ref(), unix_owned.as_deref(), custom_for_client)
+    let socket_path = unix_socket_path.or(ctx.config.client.unix_socket_path.as_deref());
+    let tag = client_cache_tag(socket_path, custom_headers.as_deref(), read_timeout);
+    let raw_client = ctx.common.get_or_create_reqwest_client(tag, || {
+        #[cfg(not(target_family = "wasm"))]
+        if !read_timeout {
+            return reqwest_client_no_read_timeout(ctx.config.as_ref(), unix_socket_path, custom_headers.clone());
+        }
+        reqwest_client_raw(ctx.config.as_ref(), unix_socket_path, custom_headers.clone())
     })?;
 
     if socket_path.is_some() {
@@ -208,39 +249,6 @@ pub fn build_auth_http_client(
         );
     }
 
-    let mut builder = ClientBuilder::new(raw_client);
-
-    #[cfg(unix)]
-    if unix_socket_path.is_some() {
-        builder = builder.with(HttpsToHttpMiddleware);
-    }
-
-    Ok(builder
-        .maybe_with(auth_middleware)
-        .maybe_with(logging_middleware)
-        .maybe_with(session_middleware)
-        .build())
-}
-
-/// Builds an authenticated HTTP Client with no read_timeout.
-///
-/// All other settings (connect timeout, pool config, middleware) are identical
-/// to the standard client. Used for shard uploads where server-side processing time
-/// scales with file entry count and can exceed the global read_timeout.
-#[cfg(not(target_family = "wasm"))]
-#[allow(unused_mut)]
-pub fn build_auth_http_client_no_read_timeout(
-    ctx: &XetContext,
-    auth_config: &Option<AuthConfig>,
-    session_id: &str,
-    unix_socket_path: Option<&str>,
-    custom_headers: Option<Arc<HeaderMap>>,
-) -> Result<ClientWithMiddleware> {
-    let auth_middleware = auth_config.as_ref().map(AuthMiddleware::from).info_none("CAS auth disabled");
-    let logging_middleware = Some(LoggingMiddleware);
-    let session_middleware = (!session_id.is_empty()).then(|| SessionMiddleware(session_id.to_owned()));
-
-    let raw_client = reqwest_client_no_read_timeout(ctx.config.as_ref(), unix_socket_path, custom_headers)?;
     let mut builder = ClientBuilder::new(raw_client);
 
     #[cfg(unix)]
@@ -424,6 +432,11 @@ pub fn request_id_from_response(res: &Response) -> &str {
 #[cfg(test)]
 #[cfg(not(target_family = "wasm"))]
 mod tests {
+    use std::time::Duration;
+
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     use super::*;
 
     #[cfg(unix)]
@@ -511,6 +524,91 @@ mod tests {
     }
 
     #[test]
+    fn test_client_cache_tag_separates_socket_headers_and_timeout_class() {
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer a"));
+        let mut other_headers = HeaderMap::new();
+        other_headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer b"));
+
+        let tags = [
+            client_cache_tag(None, None, true),
+            client_cache_tag(None, None, false),
+            client_cache_tag(Some("/tmp/a.sock"), None, true),
+            client_cache_tag(Some("/tmp/b.sock"), None, true),
+            client_cache_tag(None, Some(&headers), true),
+            client_cache_tag(None, Some(&other_headers), true),
+            client_cache_tag(None, Some(&headers), false),
+        ];
+        let distinct: std::collections::HashSet<&String> = tags.iter().collect();
+        assert_eq!(distinct.len(), tags.len());
+
+        assert_eq!(client_cache_tag(None, Some(&headers), true), client_cache_tag(None, Some(&headers.clone()), true));
+        assert_eq!(client_cache_tag(None, Some(&HeaderMap::new()), true), client_cache_tag(None, None, true));
+    }
+
+    /// Two header sets and both timeout classes, built repeatedly in one context: every
+    /// request must carry the headers its client was built with. A request sent through
+    /// another tenant's cached client matches no mock and gets a 404.
+    #[tokio::test]
+    async fn test_cached_clients_send_their_own_headers() {
+        let server = MockServer::start().await;
+        for tenant in ["a", "b"] {
+            Mock::given(method("GET"))
+                .and(path(format!("/{tenant}")))
+                .and(header("x-tenant", tenant))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(6)
+                .mount(&server)
+                .await;
+        }
+
+        let ctx = XetContext::from_external(tokio::runtime::Handle::current(), XetConfig::new());
+        for _ in 0..3 {
+            for tenant in ["a", "b"] {
+                let mut headers = HeaderMap::new();
+                headers.insert("x-tenant", HeaderValue::from_static(tenant));
+                let headers = Some(Arc::new(headers));
+                let clients = [
+                    build_http_client(&ctx, "session", None, headers.clone()).unwrap(),
+                    build_auth_http_client_no_read_timeout(&ctx, &None, "session", None, headers).unwrap(),
+                ];
+                for client in clients {
+                    let response = client.get(format!("{}/{tenant}", server.uri())).send().await.unwrap();
+                    assert_eq!(response.status(), StatusCode::OK);
+                }
+            }
+        }
+        assert_eq!(ctx.common.reqwest_clients_built(), 4);
+    }
+
+    /// The standard client keeps its read timeout and the shard upload client keeps having
+    /// none, in whichever order they are built and however often they come from the cache.
+    #[tokio::test]
+    async fn test_cached_clients_keep_their_timeout_class() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_millis(200)))
+            .mount(&server)
+            .await;
+
+        let mut config = XetConfig::new();
+        config.client.read_timeout = Duration::from_millis(50);
+        let ctx = XetContext::from_external(tokio::runtime::Handle::current(), config);
+
+        for _ in 0..2 {
+            let no_timeout = build_auth_http_client_no_read_timeout(&ctx, &None, "session", None, None).unwrap();
+            let standard = build_http_client(&ctx, "session", None, None).unwrap();
+
+            let error = standard.get(server.uri()).send().await.unwrap_err();
+            assert!(matches!(&error, reqwest_middleware::Error::Reqwest(e) if e.is_timeout()), "{error:?}");
+
+            let response = no_timeout.get(server.uri()).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        assert_eq!(ctx.common.reqwest_clients_built(), 2);
+    }
+
+    #[test]
     fn test_build_http_client_without_uds() {
         let ctx = XetContext::default().expect("xet context");
         let result = build_http_client(&ctx, "test-session", None, None);
@@ -544,19 +642,6 @@ mod tests {
             let result =
                 build_auth_http_client_no_read_timeout(&ctx, &None, "test-session", None, Some(Arc::new(headers)));
             assert!(result.is_ok());
-        }
-
-        #[test]
-        fn test_no_read_timeout_client_is_distinct_from_standard_client() {
-            let ctx = XetContext::default().expect("xet context");
-            let standard = build_auth_http_client(&ctx, &None, "test-session", None, None).unwrap();
-            let no_timeout = build_auth_http_client_no_read_timeout(&ctx, &None, "test-session", None, None).unwrap();
-
-            assert_ne!(
-                format!("{:p}", &standard),
-                format!("{:p}", &no_timeout),
-                "Standard and no-timeout clients should be distinct instances"
-            );
         }
     }
 }
