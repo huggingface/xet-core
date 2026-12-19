@@ -11,7 +11,7 @@ use reqwest::{Body, Response, StatusCode, Url};
 use reqwest_middleware::ClientWithMiddleware;
 #[cfg(not(target_family = "wasm"))]
 use tokio::time::Instant;
-use tracing::{debug, event, info, instrument, warn};
+use tracing::{debug, error, event, info, instrument, warn};
 #[cfg(target_family = "wasm")]
 use web_time::Instant;
 use xet_core_structures::merklehash::MerkleHash;
@@ -39,13 +39,24 @@ use crate::cas_types::{
     QueryReconstructionResponse, QueryReconstructionResponseV2, ShardUploadEvent, UploadShardResponse,
     UploadShardResponseType, UploadXorbResponse, X_RANGE_DIRTY_HEADER, XorbUploadGrant, XorbUploadGrantRequest,
 };
-use crate::common::http_client::{self, Api};
+#[cfg(not(target_family = "wasm"))]
+use crate::common::body_excerpt::read_redacted_body_excerpt;
+use crate::common::http_client::{self, Api, request_id_from_response};
 use crate::error::{ClientError, Result};
 
 pub const CAS_ENDPOINT: &str = "http://localhost:8080";
 pub const PREFIX_DEFAULT: &str = "default";
 
 static FN_CALL_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The 403 replies seen by the attempts of one range download.
+#[derive(Default)]
+struct ForbiddenReplies {
+    /// The number of 403 replies in a row. Each one refreshes the URL, so all but the first were on a refreshed URL.
+    consecutive: usize,
+    /// The redacted body excerpt of the latest 403 reply, if it had a body.
+    last_server_response: Option<String>,
+}
 
 pub struct RemoteClient {
     pub(crate) ctx: XetContext,
@@ -1058,6 +1069,10 @@ impl Client for RemoteClient {
             transfer_reporter = transfer_reporter.with_progress_callback(cb);
         }
 
+        let max_refreshed_url_403s = self.ctx.config.client.max_refreshed_url_403s.max(1);
+        let forbidden_replies = Arc::new(std::sync::Mutex::new(ForbiddenReplies::default()));
+        let forbidden_replies_ = forbidden_replies.clone();
+
         let result = RetryWrapper::new(self.ctx.clone(), api_tag)
             .with_retry_on_403()
             .with_connection_permit(download_permit, None)
@@ -1065,6 +1080,7 @@ impl Client for RemoteClient {
                 move || {
                     let http_client = http_client.clone();
                     let url_info = url_info.clone();
+                    let forbidden_replies = forbidden_replies_.clone();
 
                     async move {
                         let (url_string, url_ranges) = url_info
@@ -1086,19 +1102,69 @@ impl Client for RemoteClient {
                             format!("bytes={joined}")
                         };
 
-                        let response = http_client
+                        #[cfg_attr(target_family = "wasm", allow(unused_mut))]
+                        let mut response = http_client
                             .get(url)
                             .header(RANGE, range_header_value)
                             .with_extension(Api(api_tag))
                             .send()
                             .await?;
 
-                        if response.status() == reqwest::StatusCode::FORBIDDEN {
-                            url_info
-                                .refresh_url()
-                                .await
-                                .map_err(|e| reqwest_middleware::Error::Middleware(e.into()))?;
+                        if response.status() != reqwest::StatusCode::FORBIDDEN {
+                            forbidden_replies.lock().unwrap().consecutive = 0;
+                            return Ok(response);
                         }
+
+                        // A 403 is what an expired presigned URL gets, so the URL is refreshed and the request
+                        // retried. A 403 on a URL that was just refreshed has another cause, which the body gives;
+                        // after `max_refreshed_url_403s` of them in a row the download fails without more retries.
+                        #[cfg(not(target_family = "wasm"))]
+                        let server_response = read_redacted_body_excerpt(&mut response).await;
+                        #[cfg(target_family = "wasm")]
+                        let server_response: Option<String> = None;
+
+                        let request_id = request_id_from_response(&response);
+                        let logged_response = server_response.as_deref().unwrap_or("(no response body)");
+                        let on_refreshed_url = {
+                            let mut forbidden_replies = forbidden_replies.lock().unwrap();
+                            forbidden_replies.consecutive += 1;
+                            forbidden_replies.consecutive - 1
+                        };
+                        if on_refreshed_url == 0 {
+                            info!(
+                                api = api_tag,
+                                request_id,
+                                server_response = logged_response,
+                                "403 (Forbidden) on a presigned URL; refreshing it in case it expired"
+                            );
+                        } else {
+                            warn!(
+                                api = api_tag,
+                                request_id,
+                                consecutive_403s_on_refreshed_url = on_refreshed_url,
+                                server_response = logged_response,
+                                "403 (Forbidden) on a presigned URL that was just refreshed; this is not an expired URL"
+                            );
+                        }
+
+                        forbidden_replies.lock().unwrap().last_server_response = server_response;
+
+                        if on_refreshed_url >= max_refreshed_url_403s
+                            && let Err(e) = response.error_for_status_ref()
+                        {
+                            error!(
+                                api = api_tag,
+                                max_refreshed_url_403s,
+                                "Refreshing the presigned URL does not help; failing the range download"
+                            );
+                            // An error that is not a transport failure ends the retries.
+                            return Err(reqwest_middleware::Error::Reqwest(e));
+                        }
+
+                        url_info
+                            .refresh_url()
+                            .await
+                            .map_err(|e| reqwest_middleware::Error::Middleware(e.into()))?;
 
                         Ok(response)
                     }
@@ -1190,9 +1256,24 @@ impl Client for RemoteClient {
                     }
                 },
             )
-            .await?;
+            .await;
 
-        Ok(result)
+        result.map_err(|e| {
+            if e.status() != Some(StatusCode::FORBIDDEN) {
+                return e;
+            }
+            // A download failed on a refreshed URL returns the status error as it left the request closure.
+            let e = match e {
+                ClientError::ReqwestMiddlewareError(reqwest_middleware::Error::Reqwest(e)) => ClientError::from(e),
+                e => e,
+            };
+            match (e, forbidden_replies.lock().unwrap().last_server_response.take()) {
+                (ClientError::ReqwestError(e, url), Some(server_response)) => {
+                    ClientError::ReqwestError(e, format!("{url}, server response: {server_response}"))
+                },
+                (e, _) => e,
+            }
+        })
     }
 
     #[instrument(skip_all, name = "RemoteClient::get_file_reconstruction", fields(file.hash = file_hash.hex()
@@ -2242,6 +2323,282 @@ mod tests {
             let client = test_client_with_config(&server.uri(), config);
             upload_test_xorb(&client, None).await.unwrap();
             assert_eq!(grant_fallbacks(&client), 0);
+        }
+    }
+
+    mod range_download_forbidden {
+        use std::time::Duration;
+
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use xet_runtime::config::XetConfig;
+
+        use super::*;
+
+        const XORB_PATH: &str = "/xorbs/default/abc";
+        const URL_SIGNATURE: &str = "url-signature-0123456789";
+        const ACCESS_KEY_ID: &str = "AKIAIOSFODNN7EXAMPLE";
+        const SIGNATURE_PROVIDED: &str = "fe5f80f77d5fa3beca038a248ff027d0445342fe2855ddc963176630326f1024";
+        const STRING_TO_SIGN_HASH: &str = "7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972";
+
+        /// What S3 replies when a presigned request's signature does not match: the body echoes the request.
+        fn s3_signature_error_body() -> String {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Error><Code>SignatureDoesNotMatch</Code>\
+                 <Message>The request signature we calculated does not match the signature you provided.</Message>\
+                 <AWSAccessKeyId>{ACCESS_KEY_ID}</AWSAccessKeyId>\
+                 <StringToSign>AWS4-HMAC-SHA256\n20261218T000000Z\n20261218/us-east-1/s3/aws4_request\n\
+                 {STRING_TO_SIGN_HASH}</StringToSign>\
+                 <SignatureProvided>{SIGNATURE_PROVIDED}</SignatureProvided>\
+                 <CanonicalRequest>GET\n{XORB_PATH}\nX-Amz-Signature={URL_SIGNATURE}</CanonicalRequest>\
+                 <RequestId>4442587FB7D0A2F9</RequestId></Error>"
+            )
+        }
+
+        /// Serves one URL and counts the refreshes asked of it.
+        struct TestUrlProvider {
+            url: String,
+            refreshes: Arc<AtomicU32>,
+        }
+
+        #[async_trait::async_trait]
+        impl URLProvider for TestUrlProvider {
+            async fn retrieve_url(&self) -> Result<(String, Vec<HttpRange>)> {
+                Ok((self.url.clone(), vec![HttpRange::new(0, 1023)]))
+            }
+
+            async fn refresh_url(&self) -> Result<()> {
+                self.refreshes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        /// Retries 5 times, as by default, with delays of milliseconds.
+        fn test_config() -> XetConfig {
+            let mut config = XetConfig::new();
+            config.client.retry_base_delay = Duration::from_millis(5);
+            config
+        }
+
+        /// Like [`test_config`], with a limit of 2 on the 403 replies on refreshed URLs whatever the default is.
+        fn test_config_with_limit_of_2() -> XetConfig {
+            let mut config = test_config();
+            config.client.max_refreshed_url_403s = 2;
+            config
+        }
+
+        /// Downloads one range of the xorb at `server`. Returns the result and the number of URL refreshes.
+        async fn download_range(server: &MockServer, config: XetConfig) -> (Result<(Bytes, Vec<u32>)>, u32) {
+            let ctx = XetContext::from_external(tokio::runtime::Handle::current(), config);
+            let client = RemoteClient::new(ctx, &server.uri(), &None, "", false, None);
+
+            let refreshes = Arc::new(AtomicU32::new(0));
+            let provider = TestUrlProvider {
+                url: format!(
+                    "{}{XORB_PATH}?X-Amz-Credential={ACCESS_KEY_ID}&X-Amz-Signature={URL_SIGNATURE}",
+                    server.uri()
+                ),
+                refreshes: refreshes.clone(),
+            };
+            let permit = client.acquire_download_permit().await.unwrap();
+            let result = client.get_file_term_data(Box::new(provider), permit, None, None).await;
+            (result, refreshes.load(Ordering::Relaxed))
+        }
+
+        /// Mounts a 403 reply with `body`, which may be empty, for every request.
+        async fn mount_forbidden_always(server: &MockServer, body: &str) {
+            Mock::given(method("GET"))
+                .and(path(XORB_PATH))
+                .respond_with(ResponseTemplate::new(403).set_body_string(body))
+                .mount(server)
+                .await;
+        }
+
+        /// Mounts `times` 403 replies with `body`, which may be empty.
+        async fn mount_forbidden(server: &MockServer, body: &str, times: u64) {
+            Mock::given(method("GET"))
+                .and(path(XORB_PATH))
+                .and(header("Range", "bytes=0-1023"))
+                .respond_with(ResponseTemplate::new(403).set_body_string(body))
+                .up_to_n_times(times)
+                .expect(times)
+                .mount(server)
+                .await;
+        }
+
+        async fn mount_xorb(server: &MockServer) -> Bytes {
+            let raw_xorb = build_raw_xorb(1, ChunkSize::Fixed(1024));
+            let data = raw_xorb.data[0].clone();
+            let xorb = build_and_verify_xorb_object(raw_xorb, CompressionScheme::LZ4);
+            let chunks_end = xorb.footer_start.map_or(xorb.serialized_data.len(), |n| n as usize);
+            Mock::given(method("GET"))
+                .and(path(XORB_PATH))
+                .respond_with(ResponseTemplate::new(206).set_body_bytes(&xorb.serialized_data[..chunks_end]))
+                .mount(server)
+                .await;
+            data
+        }
+
+        fn assert_no_signature_material(text: &str) {
+            for secret in [
+                URL_SIGNATURE,
+                ACCESS_KEY_ID,
+                SIGNATURE_PROVIDED,
+                STRING_TO_SIGN_HASH,
+                "X-Amz-",
+            ] {
+                assert!(!text.contains(secret), "{secret} in: {text}");
+            }
+        }
+
+        /// The server's reason for a 403 reaches the log and the final error, without the request details that an
+        /// S3 error body echoes and without the URL's query.
+        #[tokio::test]
+        #[traced_test]
+        async fn test_forbidden_body_is_logged_and_returned_redacted() {
+            let server = MockServer::start().await;
+            mount_forbidden_always(&server, &s3_signature_error_body()).await;
+
+            let (result, _) = download_range(&server, test_config_with_limit_of_2()).await;
+
+            let reason = "SignatureDoesNotMatch: The request signature we calculated does not match the signature you \
+                          provided.";
+            let err = result.unwrap_err();
+            assert_eq!(err.status(), Some(StatusCode::FORBIDDEN));
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "Request error: HTTP status client error (403 Forbidden), domain: {}{XORB_PATH}, server \
+                     response: {reason}",
+                    server.uri()
+                )
+            );
+            assert_no_signature_material(&err.to_string());
+            assert_no_signature_material(&format!("{err:?}"));
+
+            logs_assert(|lines: &[&str]| {
+                let with_reason = lines.iter().filter(|line| line.contains(reason)).count();
+                if with_reason != 3 {
+                    return Err(format!("{with_reason} of 3 replies were logged with the server's reason"));
+                }
+                lines.iter().for_each(|line| assert_no_signature_material(line));
+                Ok(())
+            });
+        }
+
+        /// The first 403 may be an expired URL and is logged at INFO. A 403 after the refresh is logged at WARN, and
+        /// the second of those in a row fails the download: 3 requests where the retries allow 6.
+        #[tokio::test]
+        #[traced_test]
+        async fn test_forbidden_on_refreshed_urls_warns_then_fails_without_more_retries() {
+            let server = MockServer::start().await;
+            let body = "Auth failed: ParsingError: expected range header";
+            mount_forbidden(&server, body, 3).await;
+
+            let (result, refreshes) = download_range(&server, test_config()).await;
+
+            let err = result.unwrap_err();
+            assert_eq!(err.status(), Some(StatusCode::FORBIDDEN));
+            assert!(err.to_string().ends_with(&format!(", server response: {body}")), "{err}");
+            // The URL is not refreshed for a retry that will not happen.
+            assert_eq!(refreshes, 2);
+
+            logs_assert(|lines: &[&str]| {
+                let level_of = |message: &str| {
+                    let lines = lines.iter().filter(|line| line.contains(message));
+                    lines
+                        .map(|line| if line.contains(" WARN ") { "WARN" } else { "INFO" })
+                        .collect::<Vec<_>>()
+                };
+                let first = level_of("refreshing it in case it expired");
+                let later = level_of("this is not an expired URL");
+                if first != ["INFO"] || later != ["WARN"; 2] {
+                    return Err(format!("first 403: {first:?}; 403s on a refreshed URL: {later:?}"));
+                }
+                for n in 1..=2 {
+                    let field = format!("consecutive_403s_on_refreshed_url={n} ");
+                    if !lines.iter().any(|line| line.contains(&field) && line.contains(body)) {
+                        return Err(format!("no line with {field}and the server's reason"));
+                    }
+                }
+                Ok(())
+            });
+            assert!(logs_contain("Refreshing the presigned URL does not help; failing the range download"));
+            assert!(!logs_contain("No more retries"));
+        }
+
+        /// `max_refreshed_url_403s` sets how many 403s on refreshed URLs fail the download; below 1 counts as 1, and
+        /// above `retry_max_attempts` the retries run out first, as they did before the limit existed.
+        #[tokio::test]
+        #[traced_test]
+        async fn test_max_refreshed_url_403s() {
+            // max_refreshed_url_403s, requests, URL refreshes. Out of retries, the last 403 has refreshed the URL too.
+            for (max_refreshed_url_403s, n_requests, n_refreshes) in
+                [(0, 2, 1), (1, 2, 1), (3, 4, 3), (5, 6, 5), (usize::MAX, 6, 6)]
+            {
+                let server = MockServer::start().await;
+                mount_forbidden(&server, "denied", n_requests).await;
+
+                let mut config = test_config();
+                config.client.max_refreshed_url_403s = max_refreshed_url_403s;
+                let (result, refreshes) = download_range(&server, config).await;
+
+                let err = result.unwrap_err().to_string();
+                assert!(err.ends_with(", server response: denied"), "{max_refreshed_url_403s}: {err}");
+                assert_eq!(refreshes, n_refreshes, "{max_refreshed_url_403s}");
+                server.verify().await;
+            }
+            assert!(logs_contain("No more retries"));
+        }
+
+        /// A 403 with no body is reported as it was before.
+        #[tokio::test]
+        #[traced_test]
+        async fn test_forbidden_without_body_keeps_plain_error() {
+            let server = MockServer::start().await;
+            mount_forbidden_always(&server, "").await;
+
+            let (result, _) = download_range(&server, test_config_with_limit_of_2()).await;
+
+            let err = result.unwrap_err();
+            assert!(matches!(&err, ClientError::ReqwestError(_, _)), "{err:?}");
+            assert_eq!(
+                err.to_string(),
+                format!("Request error: HTTP status client error (403 Forbidden), domain: {}{XORB_PATH}", server.uri())
+            );
+            assert!(logs_contain("server_response=\"(no response body)\""));
+        }
+
+        /// An expired URL still recovers: one 403, one refresh, then the data, with nothing logged above INFO.
+        #[tokio::test]
+        #[traced_test]
+        async fn test_expired_url_recovers_after_refresh() {
+            let server = MockServer::start().await;
+            mount_forbidden(&server, "Request has expired", 1).await;
+            let data = mount_xorb(&server).await;
+
+            let (result, refreshes) = download_range(&server, test_config()).await;
+
+            let (bytes, chunk_byte_indices) = result.unwrap();
+            assert_eq!(bytes, data);
+            assert_eq!(chunk_byte_indices, [0, 1024]);
+            assert_eq!(refreshes, 1);
+            assert!(logs_contain("server_response=\"Request has expired\""));
+            assert!(!logs_contain(" WARN "));
+            assert!(!logs_contain(" ERROR "));
+        }
+
+        /// One 403 on a refreshed URL is below the limit, so the download goes on to succeed.
+        #[tokio::test]
+        async fn test_one_forbidden_on_refreshed_url_still_recovers() {
+            let server = MockServer::start().await;
+            mount_forbidden(&server, "", 2).await;
+            let data = mount_xorb(&server).await;
+
+            let (result, refreshes) = download_range(&server, test_config()).await;
+
+            assert_eq!(result.unwrap().0, data);
+            assert_eq!(refreshes, 2);
         }
     }
 }
