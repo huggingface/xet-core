@@ -1,5 +1,3 @@
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use http::{Extensions, HeaderMap, StatusCode};
@@ -8,6 +6,7 @@ use reqwest::{Error as ReqwestError, Request, Response};
 use reqwest_middleware::{ClientBuilder, ClientWithMiddleware, Middleware, Next};
 use tokio::sync::Mutex;
 use tracing::{Instrument, info, info_span, warn};
+use xet_core_structures::merklehash::compute_data_hash;
 use xet_runtime::config::XetConfig;
 use xet_runtime::core::XetContext;
 use xet_runtime::error_printer::{ErrorPrinter, OptionPrinter};
@@ -73,6 +72,9 @@ fn redact_headers(headers: &HeaderMap) -> HeaderMap {
 /// client cache key.  Header names are sorted for order-independence.  Values are
 /// hashed rather than included verbatim to avoid persisting auth tokens (e.g.
 /// `Authorization: Bearer …`) as plaintext in a long-lived map key.
+///
+/// The hash is 256 bits and collision resistant: equal tags mean equal headers, so a
+/// client built with one set of credentials is never handed out for another.
 fn headers_tag(headers: Option<&HeaderMap>) -> String {
     // An empty map builds the same client as no map at all.
     let Some(headers) = headers.filter(|headers| !headers.is_empty()) else {
@@ -80,9 +82,15 @@ fn headers_tag(headers: Option<&HeaderMap>) -> String {
     };
     let mut pairs: Vec<(&str, &[u8])> = headers.iter().map(|(k, v)| (k.as_str(), v.as_bytes())).collect();
     pairs.sort_by_key(|(k, _)| *k);
-    let mut hasher = DefaultHasher::new();
-    pairs.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+    // Length prefixes keep the encoding unambiguous across name/value boundaries.
+    let mut encoded = Vec::new();
+    for (name, value) in pairs {
+        encoded.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        encoded.extend_from_slice(name.as_bytes());
+        encoded.extend_from_slice(&(value.len() as u64).to_le_bytes());
+        encoded.extend_from_slice(value);
+    }
+    compute_data_hash(&encoded).hex()
 }
 
 #[allow(unused_variables)]
@@ -544,6 +552,15 @@ mod tests {
 
         assert_eq!(client_cache_tag(None, Some(&headers), true), client_cache_tag(None, Some(&headers.clone()), true));
         assert_eq!(client_cache_tag(None, Some(&HeaderMap::new()), true), client_cache_tag(None, None, true));
+
+        // Moving a byte between a header's name and its value changes the tag.
+        let mut short_name = HeaderMap::new();
+        short_name.insert("x-a", HeaderValue::from_static("bc"));
+        let mut long_name = HeaderMap::new();
+        long_name.insert("x-ab", HeaderValue::from_static("c"));
+        assert_ne!(headers_tag(Some(&short_name)), headers_tag(Some(&long_name)));
+        // 256 bits, hex encoded.
+        assert_eq!(headers_tag(Some(&short_name)).len(), 64);
     }
 
     /// Two header sets and both timeout classes, built repeatedly in one context: every
