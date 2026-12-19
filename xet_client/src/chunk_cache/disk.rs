@@ -4,13 +4,14 @@ use std::io::{self, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::GeneralPurpose;
 use base64::engine::general_purpose::URL_SAFE;
 use tokio::sync::RwLock;
-use tracing::{debug, error};
+use tracing::{debug, error, warn};
 use xet_core_structures::merklehash::MerkleHash;
 use xet_runtime::config::XetConfig;
 use xet_runtime::error_printer::ErrorPrinter;
@@ -61,43 +62,36 @@ impl CacheState {
         None
     }
 
-    /// removed items from the cache (including deleting from file system)
-    /// until at least to_remove number of bytes have been removed
-    ///
-    /// removes data from in memory state and returns a list of file paths to delete
-    /// (so that deletion can occur after the locked state is dropped)
-    fn evict_to_capacity(
-        &mut self,
-        max_total_bytes: u64,
-    ) -> Result<Vec<(Key, VerificationCell<CacheItem>)>, ChunkCacheError> {
-        let original_total_bytes = self.total_bytes;
-        let mut ret = Vec::new();
+    /// adds an item to the in-memory state
+    fn insert(&mut self, key: Key, cache_item: VerificationCell<CacheItem>) {
+        self.num_items += 1;
+        self.total_bytes += cache_item.len;
+        self.inner.entry(key).or_default().push(cache_item);
+    }
 
-        while self.total_bytes > max_total_bytes {
-            let Some((key, idx)) = self.random_item() else {
-                error!("attempted to evict item, but no item could be found to be evicted");
-                break;
-            };
-            let items = self.inner.get_mut(&key).ok_or(ChunkCacheError::Infallible)?;
-            let cache_item = items.swap_remove(idx);
-            let len = cache_item.len;
-
-            if items.is_empty() {
-                self.inner.remove(&key);
-            }
-
-            ret.push((key, cache_item));
-
-            self.total_bytes -= len;
-            self.num_items -= 1;
+    /// removes the item at index idx of the given key's items from the in-memory state
+    fn remove_at(&mut self, key: &Key, idx: usize) -> Option<VerificationCell<CacheItem>> {
+        let items = self.inner.get_mut(key)?;
+        if idx >= items.len() {
+            return None;
         }
-        debug!(
-            "cache evicting {} items totaling {}",
-            ret.len(),
-            output_bytes(original_total_bytes - self.total_bytes)
-        );
+        let cache_item = items.swap_remove(idx);
+        if items.is_empty() {
+            self.inner.remove(key);
+        }
+        self.total_bytes -= cache_item.len;
+        self.num_items -= 1;
+        Some(cache_item)
+    }
 
-        Ok(ret)
+    /// removes a random item from the in-memory state, returns None if the state is empty
+    fn remove_random(&mut self) -> Option<(Key, VerificationCell<CacheItem>)> {
+        if self.num_items == 0 {
+            return None;
+        }
+        let (key, idx) = self.random_item()?;
+        let cache_item = self.remove_at(&key, idx)?;
+        Some((key, cache_item))
     }
 
     /// returns the key and index within that key for a random item
@@ -132,6 +126,9 @@ pub struct DiskCache {
     cache_root: PathBuf,
     capacity: u64,
     state: Arc<RwLock<CacheState>>,
+    /// set once a failed delete of an evicted item has been logged as a warning; later ones are logged at debug
+    /// level, as a file that cannot be deleted is tried again by later evictions
+    delete_failure_warned: Arc<AtomicBool>,
 }
 
 // helper for analysis binary to print inner state
@@ -219,6 +216,7 @@ impl DiskCache {
             state: Arc::new(RwLock::new(state)),
             cache_root: config.cache_directory.clone(),
             capacity,
+            delete_failure_warned: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -416,7 +414,13 @@ impl DiskCache {
 
         // write cache item file
         let path = self.item_path(key, &cache_item)?;
-        let mut fw = SafeFileCreator::new(path)?;
+        // Emptied key directories are only removed under the state write lock. Creating the temporary file under
+        // the read lock keeps the key directory from being removed between its creation and the file's; once the
+        // temporary file exists the directory is not empty and stays.
+        let mut fw = {
+            let _state_read = self.state.read().await;
+            SafeFileCreator::new(&path)?
+        };
         fw.write_all(&header_buf)?;
         fw.write_all(data)?;
 
@@ -434,30 +438,77 @@ impl DiskCache {
             fw.abort()?;
             return Ok(());
         }
-        fw.close()?;
 
         // Evict entries to make sure we have enough room.
-        let evicted_paths = state_write.evict_to_capacity(self.capacity - cache_item.len)?;
+        if !self.evict_to_fit(&mut state_write, cache_item.len) {
+            // not enough evicted files could be deleted; skip caching this item to stay within capacity
+            fw.abort()?;
+            // the temporary file may have been the only entry in a key directory created for this item
+            remove_untracked_key_dir(&state_write, key, &path);
+            return Ok(());
+        }
+        fw.close()?;
 
         // add the item info in-memory state after evictions are done
-        state_write.num_items += 1;
-        state_write.total_bytes += cache_item.len;
-        let item_set = state_write.inner.entry(key.clone()).or_default();
-        item_set.push(VerificationCell::new_verified(cache_item));
-
-        // release lock
-        drop(state_write);
-
-        // remove files after done with modifying in memory state and releasing lock
-        for (key, cache_item) in evicted_paths {
-            let path = self.item_path(&key, &cache_item)?;
-            remove_file(&path)?;
-            // check and try to remove key path if all items evicted for key
-            let dir_path = path.parent().ok_or(ChunkCacheError::Infallible)?;
-            check_remove_dir(dir_path)?;
-        }
+        state_write.insert(key.clone(), VerificationCell::new_verified(cache_item));
 
         Ok(())
+    }
+
+    /// Evicts random items and deletes their files until a new item of `new_item_len` bytes fits within capacity.
+    /// Returns false if not enough room could be made.
+    ///
+    /// Takes the locked state so that an evicted file is gone before a concurrent put can re-add the same item:
+    /// both use the same path, and a delete after the lock is released could remove the new file.
+    ///
+    /// A failed delete (e.g. the file is open elsewhere on Windows) does not fail the eviction: the item is set
+    /// aside and tracked again before returning, so the in-memory accounting keeps matching the directory, and
+    /// other items are evicted instead. Eviction stops as soon as the items that could not be deleted leave no room
+    /// for the new item, rather than deleting the rest of the cache for nothing.
+    fn evict_to_fit(&self, state: &mut CacheState, new_item_len: u64) -> bool {
+        let original_num_items = state.num_items;
+        let original_total_bytes = state.total_bytes;
+        let mut undeletable = Vec::new();
+        let mut undeletable_bytes = 0;
+
+        let has_room = loop {
+            if state.total_bytes + undeletable_bytes + new_item_len <= self.capacity {
+                break true;
+            }
+            if undeletable_bytes + new_item_len > self.capacity {
+                break false;
+            }
+            let Some((key, cache_item)) = state.remove_random() else {
+                break false;
+            };
+            let deleted = self.item_path(&key, &cache_item).and_then(|path| {
+                remove_file(&path)?;
+                remove_untracked_key_dir(state, &key, &path);
+                Ok(())
+            });
+            if let Err(e) = deleted {
+                if self.delete_failure_warned.swap(true, Ordering::Relaxed) {
+                    debug!("failed to delete evicted cache item {key}/{cache_item}, keeping it: {e}");
+                } else {
+                    warn!(
+                        "failed to delete evicted cache item {key}/{cache_item}, keeping it: {e}; \
+                         further failed deletes are logged at debug level"
+                    );
+                }
+                undeletable_bytes += cache_item.len;
+                undeletable.push((key, cache_item));
+            }
+        };
+
+        for (key, cache_item) in undeletable {
+            state.insert(key, cache_item);
+        }
+        debug!(
+            "cache evicted {} items totaling {}",
+            original_num_items - state.num_items,
+            output_bytes(original_total_bytes - state.total_bytes)
+        );
+        has_room
     }
 
     // on a non-error case, returns true if the item is a good match and a new item should not be inserted
@@ -529,33 +580,27 @@ impl DiskCache {
     }
 
     /// removes an item from both the in-memory state of the cache and the file system
+    ///
+    /// does nothing if this exact item is no longer in the state: its file was already deleted by whoever removed
+    /// it, and an equal item now in the state, with a file at the same path, comes from a newer put
     async fn remove_item(&self, key: &Key, cache_item: &VerificationCell<CacheItem>) -> Result<(), ChunkCacheError> {
-        {
-            let mut state = self.state.write().await;
-            if let Some(items) = state.inner.get_mut(key) {
-                let idx = match index_of(items, cache_item) {
-                    Some(idx) => idx,
-                    // item is no longer in the state
-                    None => return Ok(()),
-                };
-
-                items.swap_remove(idx);
-                if items.is_empty() {
-                    state.inner.remove(key);
-                }
-                state.total_bytes -= cache_item.len;
-                state.num_items -= 1;
-            }
-        }
-
-        let path = self.item_path(key, cache_item)?;
-
-        if !path.exists() {
+        // the lock is held until the file is deleted, see `evict_to_fit`
+        let mut state = self.state.write().await;
+        let Some(idx) = state
+            .inner
+            .get(key)
+            .and_then(|items| items.iter().position(|item| item.is_same_cell(cache_item)))
+        else {
             return Ok(());
-        }
+        };
+
+        // delete before untracking: if the delete fails the item stays tracked and the error is returned, so the
+        // in-memory accounting keeps matching the directory
+        let path = self.item_path(key, cache_item)?;
         remove_file(&path)?;
-        let dir_path = path.parent().ok_or(ChunkCacheError::Infallible)?;
-        check_remove_dir(dir_path)
+        state.remove_at(key, idx);
+        remove_untracked_key_dir(&state, key, &path);
+        Ok(())
     }
 
     fn item_path(&self, key: &Key, cache_item: &CacheItem) -> Result<PathBuf, ChunkCacheError> {
@@ -575,16 +620,6 @@ fn crc32_from_reader(reader: &mut impl Read) -> Result<u32, ChunkCacheError> {
         hasher.update(&buf[..num_read])
     }
     Ok(hasher.finalize())
-}
-
-#[inline]
-fn index_of<T: PartialEq>(list: &[T], value: &T) -> Option<usize> {
-    for (i, list_value) in list.iter().enumerate() {
-        if list_value == value {
-            return Some(i);
-        }
-    }
-    None
 }
 
 fn strictly_increasing(chunk_byte_indices: &[u32]) -> bool {
@@ -781,6 +816,19 @@ fn check_remove_dir(dir_path: impl AsRef<Path>) -> Result<(), ChunkCacheError> {
     }
     // directory empty, remove it
     remove_dir(prefix_dir)
+}
+
+/// Removes the key directory holding `item_path` if it is empty, once `key` has no tracked items left.
+/// Best-effort: an empty directory left behind is harmless.
+///
+/// Must be called with the state write lock held, see `DiskCache::put_impl`.
+fn remove_untracked_key_dir(state: &CacheState, key: &Key, item_path: &Path) {
+    if state.inner.contains_key(key) {
+        return;
+    }
+    if let Some(dir_path) = item_path.parent() {
+        let _ = check_remove_dir(dir_path).debug_error("failed to remove empty cache key directory");
+    }
 }
 
 /// tries to parse just a Key from a file name encoded by fn `key_dir`
@@ -1305,12 +1353,19 @@ mod tests {
 
 #[cfg(test)]
 mod concurrency_tests {
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
     use tempfile::TempDir;
     use xet_runtime::config::XetConfig;
 
     use super::super::{CacheConfig, ChunkCache};
-    use super::DiskCache;
-    use super::test_utils::{RANGE_LEN, RandomEntryIterator};
+    use super::cache_file_header::CacheFileHeader;
+    use super::test_utils::{RANGE_LEN, RandomEntryIterator, random_bytes, random_key};
+    use super::{CacheState, DiskCache, key_dir};
+    use crate::cas_types::{ChunkRange, Key};
 
     const NUM_ITEMS_PER_TASK: usize = 20;
     const RANDOM_SEED: u64 = 878987298749287;
@@ -1426,5 +1481,282 @@ mod concurrency_tests {
 
         let num = items.iter().filter(|item| item.range == range).count();
         assert_eq!(num, 1);
+    }
+
+    /// Returns the number of files under `dir` and their total size, recursively.
+    fn count_files(dir: &Path) -> (usize, u64) {
+        let mut num_files = 0;
+        let mut total_bytes = 0;
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = entry.metadata().unwrap();
+            if metadata.is_dir() {
+                let (sub_num_files, sub_total_bytes) = count_files(&entry.path());
+                num_files += sub_num_files;
+                total_bytes += sub_total_bytes;
+            } else {
+                num_files += 1;
+                total_bytes += metadata.len();
+            }
+        }
+        (num_files, total_bytes)
+    }
+
+    /// Replaces the cache file of every tracked item with a non-empty directory, so that deleting it fails on
+    /// every platform. Stands in for a delete refused by the OS, e.g. a Windows sharing violation.
+    async fn make_items_undeletable(cache: &DiskCache, keys: &[Key]) {
+        let state = cache.state.read().await;
+        for key in keys {
+            for item in state.inner.get(key).unwrap() {
+                let path = cache.item_path(key, item).unwrap();
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join("blocker"), b"x").unwrap();
+            }
+        }
+    }
+
+    // Many threads put (and re-put) ranges of a few shared keys into a cache that only fits a fraction of them, so
+    // evictions, key directory removal and puts of just-evicted items all overlap.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn test_parallel_evictions_keep_state_and_directory_consistent() {
+        const NUM_KEYS: usize = 4;
+        const NUM_RANGES_PER_KEY: u32 = 8;
+        const NUM_TASKS: u64 = 16;
+        const NUM_PUTS_PER_TASK: usize = 200;
+        const CAPACITY: u64 = 6 * RANGE_LEN as u64;
+
+        let cache_root = TempDir::new().unwrap();
+        let config = CacheConfig {
+            cache_directory: cache_root.path().to_path_buf(),
+            cache_size: CAPACITY,
+        };
+        let cache = DiskCache::initialize(&XetConfig::new(), &config).unwrap();
+
+        // disjoint ranges per key, so no two entries overlap
+        let mut rng = StdRng::seed_from_u64(RANDOM_SEED);
+        let mut entries = Vec::new();
+        for _ in 0..NUM_KEYS {
+            let key = random_key(&mut rng);
+            for i in 0..NUM_RANGES_PER_KEY {
+                let range = ChunkRange::new(i * 10, i * 10 + 4);
+                let (chunk_byte_indices, data) = random_bytes(&mut rng, &range, RANGE_LEN);
+                entries.push((key.clone(), range, chunk_byte_indices, data));
+            }
+        }
+        let entries = Arc::new(entries);
+
+        let mut handles = Vec::new();
+        for task in 0..NUM_TASKS {
+            let cache = cache.clone();
+            let entries = entries.clone();
+            handles.push(tokio::spawn(async move {
+                let mut rng = StdRng::seed_from_u64(RANDOM_SEED + task);
+                for _ in 0..NUM_PUTS_PER_TASK {
+                    let (key, range, chunk_byte_indices, data) = &entries[rng.random_range(0..entries.len())];
+                    cache.put(key, range, chunk_byte_indices, data).await.unwrap();
+
+                    let (key, range, _, data) = &entries[rng.random_range(0..entries.len())];
+                    if let Some(cache_range) = cache.get(key, range).await.unwrap() {
+                        assert_eq!(&cache_range.data, data);
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("join should not error");
+        }
+
+        let state = cache.state.read().await;
+        assert!(state.total_bytes <= CAPACITY, "{} > {CAPACITY}", state.total_bytes);
+        let tracked_num_items: usize = state.inner.values().map(|items| items.len()).sum();
+        let tracked_total_bytes: u64 = state.inner.values().flatten().map(|item| item.len).sum();
+        assert_eq!(state.num_items, tracked_num_items);
+        assert_eq!(state.total_bytes, tracked_total_bytes);
+
+        // the directory holds exactly the tracked items: no leftover evicted or temporary files, none missing
+        assert_eq!(count_files(cache_root.path()), (state.num_items, state.total_bytes));
+        for (key, items) in state.inner.iter() {
+            for item in items {
+                assert!(cache.item_path(key, item).unwrap().is_file());
+            }
+        }
+    }
+
+    /// A cache filled to capacity with the same entry put under each of `keys`.
+    struct FullCache {
+        cache: DiskCache,
+        keys: Vec<Key>,
+        /// a key that is not in the cache
+        spare_key: Key,
+        range: ChunkRange,
+        offsets: Vec<u32>,
+        data: Vec<u8>,
+    }
+
+    /// Creates a cache whose capacity is exactly `num_items` items, and fills it.
+    async fn full_cache(cache_root: &TempDir, num_items: usize) -> FullCache {
+        let mut it = RandomEntryIterator::std_from_seed(RANDOM_SEED);
+        let (spare_key, range, offsets, data) = it.next().unwrap();
+        let item_len = (CacheFileHeader::new(offsets.clone()).header_len() + data.len()) as u64;
+        let config = CacheConfig {
+            cache_directory: cache_root.path().to_path_buf(),
+            cache_size: item_len * num_items as u64,
+        };
+        let cache = DiskCache::initialize(&XetConfig::new(), &config).unwrap();
+
+        let mut keys = Vec::new();
+        for _ in 0..num_items {
+            let key = it.next_key_range().0;
+            cache.put(&key, &range, &offsets, &data).await.unwrap();
+            keys.push(key);
+        }
+        assert_eq!(cache.total_bytes().await, cache.capacity);
+        FullCache {
+            cache,
+            keys,
+            spare_key,
+            range,
+            offsets,
+            data,
+        }
+    }
+
+    /// Asserts that the state is at capacity and tracks exactly one item for each of `keys`, each present on disk.
+    fn assert_full_with<'a>(cache: &DiskCache, state: &CacheState, keys: impl IntoIterator<Item = &'a Key>) {
+        let mut num_keys = 0;
+        for key in keys {
+            let items = state.inner.get(key).unwrap();
+            assert_eq!(items.len(), 1);
+            assert!(cache.item_path(key, &items[0]).unwrap().exists());
+            num_keys += 1;
+        }
+        assert_eq!(state.num_items, num_keys);
+        assert_eq!(state.inner.len(), num_keys);
+        assert_eq!(state.total_bytes, cache.capacity);
+    }
+
+    // Many threads put new items into a full cache where half of the files cannot be deleted, so evictions keep
+    // running into failed deletes while other puts and gets are in flight.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn test_parallel_evictions_with_failed_deletes() {
+        const NUM_ITEMS: usize = 6;
+        const NUM_UNDELETABLE: usize = 3;
+        const NUM_TASKS: u64 = 16;
+        const NUM_PUTS_PER_TASK: usize = 50;
+
+        let cache_root = TempDir::new().unwrap();
+        let full = Arc::new(full_cache(&cache_root, NUM_ITEMS).await);
+        let undeletable_keys = &full.keys[..NUM_UNDELETABLE];
+        make_items_undeletable(&full.cache, undeletable_keys).await;
+
+        let mut handles = Vec::new();
+        for task in 0..NUM_TASKS {
+            let full = full.clone();
+            handles.push(tokio::spawn(async move {
+                let mut rng = StdRng::seed_from_u64(RANDOM_SEED + task);
+                for _ in 0..NUM_PUTS_PER_TASK {
+                    let key = random_key(&mut rng);
+                    full.cache.put(&key, &full.range, &full.offsets, &full.data).await.unwrap();
+                    // the item may already have been evicted again
+                    if let Some(cache_range) = full.cache.get(&key, &full.range).await.unwrap() {
+                        assert_eq!(cache_range.data, full.data);
+                    }
+                }
+            }));
+        }
+        for handle in handles {
+            handle.await.expect("join should not error");
+        }
+
+        // every put evicted one deletable item to make room, so the cache is still exactly full, and the items
+        // that cannot be deleted are all still tracked
+        let cache = &full.cache;
+        let state = cache.state.read().await;
+        let tracked_keys: Vec<Key> = state.inner.keys().cloned().collect();
+        assert_full_with(cache, &state, &tracked_keys);
+        assert_eq!(state.num_items, NUM_ITEMS);
+        for key in undeletable_keys {
+            assert!(state.inner.contains_key(key));
+        }
+        // the blocker files plus the deletable items: no leftover evicted or temporary files
+        assert_eq!(count_files(cache_root.path()).0, NUM_ITEMS);
+    }
+
+    #[tokio::test]
+    async fn test_put_succeeds_when_no_evicted_file_can_be_deleted() {
+        const NUM_ITEMS: usize = 3;
+        let cache_root = TempDir::new().unwrap();
+        let full = full_cache(&cache_root, NUM_ITEMS).await;
+        let cache = &full.cache;
+        make_items_undeletable(cache, &full.keys).await;
+
+        // no room can be made: the put succeeds without caching the new item
+        cache
+            .put(&full.spare_key, &full.range, &full.offsets, &full.data)
+            .await
+            .unwrap();
+
+        assert_full_with(cache, &*cache.state.read().await, &full.keys);
+        // only the blocker files remain: the new item left no cache file, temporary file or directory behind
+        assert_eq!(count_files(cache_root.path()).0, NUM_ITEMS);
+        assert!(!cache_root.path().join(key_dir(&full.spare_key)).exists());
+    }
+
+    #[tokio::test]
+    async fn test_failed_delete_keeps_item_tracked_and_evicts_another() {
+        const NUM_ITEMS: usize = 4;
+        let cache_root = TempDir::new().unwrap();
+        let full = full_cache(&cache_root, NUM_ITEMS).await;
+        let cache = &full.cache;
+
+        // all but the last item cannot be deleted, so the random eviction can only ever remove the last one
+        let (undeletable_keys, deletable_key) = full.keys.split_at(NUM_ITEMS - 1);
+        make_items_undeletable(cache, undeletable_keys).await;
+
+        cache
+            .put(&full.spare_key, &full.range, &full.offsets, &full.data)
+            .await
+            .unwrap();
+
+        assert_full_with(cache, &*cache.state.read().await, undeletable_keys.iter().chain([&full.spare_key]));
+        assert!(!cache_root.path().join(key_dir(&deletable_key[0])).exists());
+        assert_eq!(cache.get(&full.spare_key, &full.range).await.unwrap().unwrap().data, full.data);
+        // the blocker files plus the new item
+        assert_eq!(count_files(cache_root.path()).0, NUM_ITEMS);
+    }
+
+    // A reader can still hold an item that was evicted after it looked it up. If the same item has been put again
+    // by the time the reader finds the file missing and removes the item, the new item must survive.
+    #[tokio::test]
+    async fn test_remove_item_with_stale_handle_keeps_newer_put() {
+        let cache_root = TempDir::new().unwrap();
+        let full = full_cache(&cache_root, 2).await;
+        let cache = &full.cache;
+        let key = &full.keys[0];
+
+        let stale_item = cache.state.read().await.find_match(key, &full.range).unwrap();
+        cache.remove_item(key, &stale_item).await.unwrap();
+        assert!(cache.get(key, &full.range).await.unwrap().is_none());
+        cache.put(key, &full.range, &full.offsets, &full.data).await.unwrap();
+
+        cache.remove_item(key, &stale_item).await.unwrap();
+
+        assert_full_with(cache, &*cache.state.read().await, &full.keys);
+        assert_eq!(cache.get(key, &full.range).await.unwrap().unwrap().data, full.data);
+    }
+
+    #[tokio::test]
+    async fn test_remove_item_keeps_item_tracked_when_delete_fails() {
+        let cache_root = TempDir::new().unwrap();
+        let full = full_cache(&cache_root, 2).await;
+        let cache = &full.cache;
+        let key = &full.keys[0];
+        make_items_undeletable(cache, &full.keys[..1]).await;
+
+        let item = cache.state.read().await.find_match(key, &full.range).unwrap();
+        assert!(cache.remove_item(key, &item).await.is_err());
+
+        assert_full_with(cache, &*cache.state.read().await, &full.keys);
     }
 }
