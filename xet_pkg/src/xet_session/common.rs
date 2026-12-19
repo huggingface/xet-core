@@ -117,6 +117,41 @@ mod tests {
         assert_eq!(config.session.endpoint, "https://cas.example.com");
     }
 
+    /// Upload commits, file download groups and download stream groups all take their HTTP
+    /// clients from the session, so building several of each builds one CAS client in total.
+    /// Nothing is sent: telemetry is off and the host is unresolvable.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_groups_of_every_kind_share_one_http_client() {
+        const ENDPOINT: &str = "https://cas.example.invalid";
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let mut config = xet_runtime::config::XetConfig::new();
+        config.telemetry.enabled = false;
+        let session = XetSessionBuilder::new_with_config(config)
+            .with_cache_dir(temp_dir.path())
+            .build()
+            .unwrap();
+
+        for _ in 0..4 {
+            let commit = session.new_upload_commit().unwrap().with_endpoint(ENDPOINT);
+            commit
+                .with_token_info("token", u64::MAX)
+                .build()
+                .await
+                .unwrap()
+                .abort()
+                .unwrap();
+
+            let files = session.new_file_download_group().unwrap().with_endpoint(ENDPOINT);
+            let _files = files.with_token_info("token", u64::MAX).build().await.unwrap();
+
+            let streams = session.new_download_stream_group().unwrap().with_endpoint(ENDPOINT);
+            let _streams = streams.with_token_info("token", u64::MAX).build().await.unwrap();
+        }
+
+        assert_eq!(session.inner.ctx.common.reqwest_clients_built(), 1);
+    }
+
     /// The session's cache directory is used as the root for the shard cache and staging data.
     #[tokio::test]
     async fn test_session_cache_dir_is_used() {

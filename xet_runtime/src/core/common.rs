@@ -1,6 +1,6 @@
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use reqwest::Client;
@@ -8,6 +8,13 @@ use tokio::sync::Semaphore;
 
 use crate::config::XetConfig;
 use crate::utils::adjustable_semaphore::AdjustableSemaphore;
+
+/// Maximum number of reqwest clients a context keeps alive for reuse.
+///
+/// A session normally needs only a handful (CAS, token refresh, Hub, shard upload), but the key
+/// includes the request headers, so a long-lived context that sees many distinct credentials would
+/// otherwise accumulate clients, and their connection pools, without bound.
+const MAX_CACHED_REQWEST_CLIENTS: usize = 16;
 
 /// Holds shared state that is common across the entire context.
 ///
@@ -29,6 +36,13 @@ pub struct XetCommon {
     /// caches here (keyed by a unique string) instead of using process-global statics,
     /// so everything is cleaned up when the runtime drops.
     runtime_cache: Mutex<HashMap<String, Box<dyn Any + Send + Sync>>>,
+
+    /// Reqwest clients keyed by tag, least recently used first. Holds at most
+    /// [`MAX_CACHED_REQWEST_CLIENTS`] entries.
+    reqwest_clients: Mutex<Vec<(String, Client)>>,
+
+    /// Number of reqwest clients built by [`Self::get_or_create_reqwest_client`].
+    reqwest_clients_built: AtomicU64,
 }
 
 impl XetCommon {
@@ -55,6 +69,8 @@ impl XetCommon {
             },
             active_downloads: Arc::new(AtomicU64::new(0)),
             runtime_cache: Mutex::new(HashMap::new()),
+            reqwest_clients: Mutex::new(Vec::new()),
+            reqwest_clients_built: AtomicU64::new(0),
         }
     }
 
@@ -79,109 +95,100 @@ impl XetCommon {
         value
     }
 
-    /// Gets or creates a reqwest client, using a tag to identify the client type.
+    /// Returns the cached reqwest client for `tag`, building and caching it with `create_client_fn`
+    /// on a miss.
     ///
-    /// # Arguments
-    /// * `tag` - A string identifier for the client (e.g., "tcp" for regular, socket path for UDS)
-    /// * `create_client_fn` - A function that creates the client if needed
-    ///
-    /// # Returns
-    /// Returns a clone of the cached client if the tag matches, or creates a new client if the tag differs.
+    /// The tag must capture everything that distinguishes one client from another (socket path,
+    /// default headers, timeout class): clients with equal tags are shared, along with their
+    /// connection pools. Clients with different tags are cached side by side; once
+    /// [`MAX_CACHED_REQWEST_CLIENTS`] are cached, the least recently used one is dropped.
     pub fn get_or_create_reqwest_client<F>(&self, tag: String, create_client_fn: F) -> crate::error::Result<Client>
     where
         F: FnOnce() -> std::result::Result<Client, reqwest::Error>,
     {
-        let client_cache: Arc<Mutex<Option<(String, Client)>>> =
-            self.cache_get_or_create("global_reqwest_client", || Arc::new(Mutex::new(None)));
-        let mut guard = client_cache.lock()?;
+        let mut clients = self.reqwest_clients.lock()?;
 
-        match guard.as_ref() {
-            Some((cached_tag, cached_client)) if cached_tag == &tag => Ok(cached_client.clone()),
-            _ => {
-                let new_client = create_client_fn()?;
-                *guard = Some((tag, new_client.clone()));
-                Ok(new_client)
-            },
+        if let Some(position) = clients.iter().position(|(cached_tag, _)| cached_tag == &tag) {
+            let entry = clients.remove(position);
+            let client = entry.1.clone();
+            clients.push(entry);
+            return Ok(client);
         }
+
+        let client = create_client_fn()?;
+        self.reqwest_clients_built.fetch_add(1, Ordering::Relaxed);
+        if clients.len() >= MAX_CACHED_REQWEST_CLIENTS {
+            clients.remove(0);
+        }
+        clients.push((tag, client.clone()));
+        Ok(client)
+    }
+
+    /// Number of reqwest clients this context has built so far. Tests use it to check that
+    /// clients are reused rather than rebuilt.
+    pub fn reqwest_clients_built(&self) -> u64 {
+        self.reqwest_clients_built.load(Ordering::Relaxed)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     use super::*;
 
-    #[test]
-    fn test_get_or_create_reqwest_client_caches_by_tag() {
-        let common = XetCommon::new(&XetConfig::new());
-        let call_count = AtomicUsize::new(0);
-
-        let _client1 = common
-            .get_or_create_reqwest_client("test-tag".to_string(), || {
-                call_count.fetch_add(1, Ordering::SeqCst);
-                reqwest::Client::builder().build()
-            })
+    fn build_client(common: &XetCommon, tag: &str) {
+        common
+            .get_or_create_reqwest_client(tag.to_string(), || reqwest::Client::builder().build())
             .unwrap();
-
-        let _client2 = common
-            .get_or_create_reqwest_client("test-tag".to_string(), || {
-                call_count.fetch_add(1, Ordering::SeqCst);
-                reqwest::Client::builder().build()
-            })
-            .unwrap();
-
-        assert_eq!(call_count.load(Ordering::SeqCst), 1);
     }
 
     #[test]
-    fn test_get_or_create_reqwest_client_creates_new_for_different_tag() {
+    fn test_alternating_tags_do_not_evict_each_other() {
         let common = XetCommon::new(&XetConfig::new());
-        let call_count = AtomicUsize::new(0);
 
-        let _client1 = common
-            .get_or_create_reqwest_client("tag1".to_string(), || {
-                call_count.fetch_add(1, Ordering::SeqCst);
-                reqwest::Client::builder().user_agent("client1").build()
-            })
-            .unwrap();
+        for _ in 0..8 {
+            build_client(&common, "tcp");
+            build_client(&common, "/tmp/socket.sock");
+        }
 
-        let _client2 = common
-            .get_or_create_reqwest_client("tag2".to_string(), || {
-                call_count.fetch_add(1, Ordering::SeqCst);
-                reqwest::Client::builder().user_agent("client2").build()
-            })
-            .unwrap();
-
-        assert_eq!(call_count.load(Ordering::SeqCst), 2);
+        assert_eq!(common.reqwest_clients_built(), 2);
     }
 
     #[test]
-    fn test_replaces_client_when_tag_changes() {
+    fn test_concurrent_requests_for_one_tag_build_one_client() {
         let common = XetCommon::new(&XetConfig::new());
 
-        let _client1 = common
-            .get_or_create_reqwest_client("tcp".to_string(), || {
-                reqwest::Client::builder().user_agent("tcp-client").build()
-            })
-            .unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| build_client(&common, "tcp"));
+            }
+        });
 
-        let _client2 = common
-            .get_or_create_reqwest_client("/tmp/socket.sock".to_string(), || {
-                reqwest::Client::builder().user_agent("uds-client").build()
-            })
-            .unwrap();
+        assert_eq!(common.reqwest_clients_built(), 1);
+    }
 
-        // Second call with a different tag should have triggered creation again;
-        // verify by calling with the new tag and confirming no creation happens.
-        let call_count = AtomicUsize::new(0);
-        let _client3 = common
-            .get_or_create_reqwest_client("/tmp/socket.sock".to_string(), || {
-                call_count.fetch_add(1, Ordering::SeqCst);
-                reqwest::Client::builder().build()
-            })
-            .unwrap();
-        assert_eq!(call_count.load(Ordering::SeqCst), 0);
+    #[test]
+    fn test_least_recently_used_client_is_dropped_at_capacity() {
+        let common = XetCommon::new(&XetConfig::new());
+        let capacity = MAX_CACHED_REQWEST_CLIENTS as u64;
+
+        for i in 0..MAX_CACHED_REQWEST_CLIENTS {
+            build_client(&common, &format!("tag{i}"));
+        }
+        // Touch the oldest entry so that "tag1" becomes the least recently used.
+        build_client(&common, "tag0");
+        assert_eq!(common.reqwest_clients_built(), capacity);
+
+        build_client(&common, "one-too-many");
+        assert_eq!(common.reqwest_clients_built(), capacity + 1);
+        assert_eq!(common.reqwest_clients.lock().unwrap().len(), MAX_CACHED_REQWEST_CLIENTS);
+
+        // "tag0" survived, "tag1" was dropped and has to be rebuilt.
+        build_client(&common, "tag0");
+        assert_eq!(common.reqwest_clients_built(), capacity + 1);
+        build_client(&common, "tag1");
+        assert_eq!(common.reqwest_clients_built(), capacity + 2);
     }
 
     #[test]

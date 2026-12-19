@@ -1,4 +1,6 @@
 use std::sync::Arc;
+#[cfg(not(target_family = "wasm"))]
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use anyhow::anyhow;
@@ -53,10 +55,15 @@ pub struct RemoteClient {
     dry_run: bool,
     http_client: Arc<ClientWithMiddleware>,
     authenticated_http_client: Arc<ClientWithMiddleware>,
-    /// Authenticated client with no read_timeout, used for shard uploads where server-side
+    /// Authenticated client with no read_timeout, used for v1 shard uploads where server-side
     /// processing time scales with file entry count and can exceed the global read_timeout.
+    /// Built on first use by [`Self::shard_upload_http_client`], so clients that never upload
+    /// a shard, such as those of download groups, do not build it.
     #[cfg(not(target_family = "wasm"))]
-    shard_upload_http_client: Arc<ClientWithMiddleware>,
+    shard_upload_http_client: OnceLock<Arc<ClientWithMiddleware>>,
+    /// What `shard_upload_http_client` is built from.
+    #[cfg(not(target_family = "wasm"))]
+    shard_upload_http_client_params: ShardUploadHttpClientParams,
     upload_concurrency_controller: Arc<AdaptiveConcurrencyController>,
     download_concurrency_controller: Arc<AdaptiveConcurrencyController>,
     /// Caches the discovered reconstruction API version (0 = not yet probed, 1 = V1, 2 = V2).
@@ -67,6 +74,15 @@ pub struct RemoteClient {
     /// run, or the endpoint is not http/https. See [`TransferTelemetry::maybe_new`].
     #[cfg(not(target_family = "wasm"))]
     telemetry: Option<Arc<TransferTelemetry>>,
+}
+
+/// The arguments of [`RemoteClient::new_with_socket`] needed to build the shard upload client later.
+#[cfg(not(target_family = "wasm"))]
+struct ShardUploadHttpClientParams {
+    auth: Option<AuthConfig>,
+    session_id: String,
+    unix_socket_path: Option<String>,
+    custom_headers: Option<Arc<HeaderMap>>,
 }
 
 impl RemoteClient {
@@ -115,16 +131,14 @@ impl RemoteClient {
                 http_client::build_http_client(&ctx, session_id, unix_socket_path, custom_headers.clone()).unwrap(),
             ),
             #[cfg(not(target_family = "wasm"))]
-            shard_upload_http_client: Arc::new(
-                http_client::build_auth_http_client_no_read_timeout(
-                    &ctx,
-                    auth,
-                    session_id,
-                    unix_socket_path,
-                    custom_headers,
-                )
-                .unwrap(),
-            ),
+            shard_upload_http_client: OnceLock::new(),
+            #[cfg(not(target_family = "wasm"))]
+            shard_upload_http_client_params: ShardUploadHttpClientParams {
+                auth: auth.clone(),
+                session_id: session_id.to_string(),
+                unix_socket_path: unix_socket_path.map(str::to_string),
+                custom_headers,
+            },
             upload_concurrency_controller: upload_controller(&ctx, endpoint),
             download_concurrency_controller: download_controller(&ctx, endpoint),
             detected_reconstruction_api_version: AtomicU32::new(0),
@@ -154,6 +168,23 @@ impl RemoteClient {
         custom_headers: Option<Arc<HeaderMap>>,
     ) -> Arc<Self> {
         Self::new_with_socket(ctx, endpoint, auth, session_id, dry_run, None, custom_headers)
+    }
+
+    /// Returns the no-read-timeout client for v1 shard uploads, building it on first use.
+    #[cfg(not(target_family = "wasm"))]
+    fn shard_upload_http_client(&self) -> Result<Arc<ClientWithMiddleware>> {
+        if let Some(client) = self.shard_upload_http_client.get() {
+            return Ok(client.clone());
+        }
+        let params = &self.shard_upload_http_client_params;
+        let client = Arc::new(http_client::build_auth_http_client_no_read_timeout(
+            &self.ctx,
+            &params.auth,
+            &params.session_id,
+            params.unix_socket_path.as_deref(),
+            params.custom_headers.clone(),
+        )?);
+        Ok(self.shard_upload_http_client.get_or_init(|| client).clone())
     }
 
     /// Get the endpoint URL.
@@ -808,7 +839,7 @@ impl RemoteClient {
         let url = Url::parse(&format!("{}/v1/shards", self.endpoint))?;
 
         #[cfg(not(target_family = "wasm"))]
-        let client = self.shard_upload_http_client.clone();
+        let client = self.shard_upload_http_client()?;
 
         #[cfg(target_family = "wasm")]
         let client = self.authenticated_http_client.clone();
@@ -1443,6 +1474,7 @@ mod tests {
     use xet_core_structures::xorb_object::xorb_format_test_utils::{
         ChunkSize, build_and_verify_xorb_object, build_raw_xorb,
     };
+    use xet_runtime::config::XetConfig;
 
     use super::*;
 
@@ -1468,6 +1500,46 @@ mod tests {
         let ctx2 = XetContext::default().unwrap();
         let c4 = RemoteClient::new(ctx2, "https://cas-a.example.com", &None, "", false, None);
         assert!(!Arc::ptr_eq(&c1.upload_concurrency_controller, &c4.upload_concurrency_controller));
+    }
+
+    #[test]
+    // Constructing clients, as every download or upload group does, builds one HTTP client per
+    // context and never the no-read-timeout one, which only a v1 shard upload needs.
+    fn test_construction_builds_one_http_client_with_read_timeout() {
+        let ctx = XetContext::default().unwrap();
+        for _ in 0..3 {
+            let client = RemoteClient::new(ctx.clone(), "https://cas.example.com", &None, "session", false, None);
+            assert!(client.shard_upload_http_client.get().is_none());
+        }
+        assert_eq!(ctx.common.reqwest_clients_built(), 1);
+    }
+
+    #[tokio::test]
+    // The no-read-timeout client is built by the first v1 shard upload and then shared by every
+    // client of the context, like the standard client.
+    async fn test_v1_shard_uploads_share_one_no_read_timeout_client() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/shards"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "result": 1 })))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let ctx = XetContext::from_external(tokio::runtime::Handle::current(), XetConfig::new());
+        for _ in 0..3 {
+            let client = RemoteClient::new(ctx.clone(), &server.uri(), &None, "session", false, None);
+            let permit = client.acquire_upload_permit().await.unwrap();
+            client
+                .upload_shard_v1(Bytes::from_static(b"shard"), permit, None)
+                .await
+                .unwrap();
+            assert!(client.shard_upload_http_client.get().is_some());
+        }
+        assert_eq!(ctx.common.reqwest_clients_built(), 2);
     }
 
     #[ignore = "requires a running CAS server"]
