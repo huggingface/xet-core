@@ -2380,6 +2380,13 @@ mod tests {
             config
         }
 
+        /// Like [`test_config`], with a limit of 2 on the 403 replies on refreshed URLs whatever the default is.
+        fn test_config_with_limit_of_2() -> XetConfig {
+            let mut config = test_config();
+            config.client.max_refreshed_url_403s = 2;
+            config
+        }
+
         /// Downloads one range of the xorb at `server`. Returns the result and the number of URL refreshes.
         async fn download_range(server: &MockServer, config: XetConfig) -> (Result<(Bytes, Vec<u32>)>, u32) {
             let ctx = XetContext::from_external(tokio::runtime::Handle::current(), config);
@@ -2396,6 +2403,15 @@ mod tests {
             let permit = client.acquire_download_permit().await.unwrap();
             let result = client.get_file_term_data(Box::new(provider), permit, None, None).await;
             (result, refreshes.load(Ordering::Relaxed))
+        }
+
+        /// Mounts a 403 reply with `body`, which may be empty, for every request.
+        async fn mount_forbidden_always(server: &MockServer, body: &str) {
+            Mock::given(method("GET"))
+                .and(path(XORB_PATH))
+                .respond_with(ResponseTemplate::new(403).set_body_string(body))
+                .mount(server)
+                .await;
         }
 
         /// Mounts `times` 403 replies with `body`, which may be empty.
@@ -2441,9 +2457,9 @@ mod tests {
         #[traced_test]
         async fn test_forbidden_body_is_logged_and_returned_redacted() {
             let server = MockServer::start().await;
-            mount_forbidden(&server, &s3_signature_error_body(), 3).await;
+            mount_forbidden_always(&server, &s3_signature_error_body()).await;
 
-            let (result, _) = download_range(&server, test_config()).await;
+            let (result, _) = download_range(&server, test_config_with_limit_of_2()).await;
 
             let reason = "SignatureDoesNotMatch: The request signature we calculated does not match the signature you \
                           provided.";
@@ -2540,9 +2556,9 @@ mod tests {
         #[traced_test]
         async fn test_forbidden_without_body_keeps_plain_error() {
             let server = MockServer::start().await;
-            mount_forbidden(&server, "", 3).await;
+            mount_forbidden_always(&server, "").await;
 
-            let (result, _) = download_range(&server, test_config()).await;
+            let (result, _) = download_range(&server, test_config_with_limit_of_2()).await;
 
             let err = result.unwrap_err();
             assert!(matches!(&err, ClientError::ReqwestError(_, _)), "{err:?}");

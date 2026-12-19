@@ -6,10 +6,16 @@
 //!
 //! Not built for wasm: there a body can only be read by consuming the response, which the retry code still needs.
 
+use std::time::Duration;
+
 use reqwest::Response;
 
 /// The most body bytes read to build an excerpt. An S3-style error has its code and message well within this.
 const MAX_BODY_READ_BYTES: usize = 4096;
+
+/// The longest the body read may take. Without it a reply whose body stalls would hold up the caller, and the retry
+/// it is about to make, for the client's `read_timeout`.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The most characters of body text kept in an excerpt.
 const MAX_EXCERPT_CHARS: usize = 256;
@@ -19,32 +25,56 @@ const REDACTED: &str = "[REDACTED]";
 /// A `key=value` whose key contains one of these (ignoring case) has its value redacted.
 const SENSITIVE_KEY_PARTS: [&str; 7] = ["sig", "policy", "key", "token", "credential", "secret", "auth"];
 
-/// A run of token characters at least this long is redacted if it has a digit or a base64 / URL-encoding symbol.
+/// A run of token characters at least this long is redacted if it has a digit or a base64 / URL-encoding symbol, or
+/// has no lowercase letter (an access key id can be capitals only).
 const MIN_OPAQUE_RUN_CHARS: usize = 20;
 
 /// A run of token characters at least this long is redacted whatever it contains.
 const MIN_LONG_RUN_CHARS: usize = 40;
 
-/// Reads at most [`MAX_BODY_READ_BYTES`] of the body of `response` and returns its redacted excerpt, or `None` if
-/// the body is empty or cannot be read. The response keeps its status and headers.
+/// Reads at most [`MAX_BODY_READ_BYTES`] of the body of `response`, for at most [`BODY_READ_TIMEOUT`], and returns
+/// its redacted excerpt, or `None` if nothing usable was read. The response keeps its status and headers.
 pub(crate) async fn read_redacted_body_excerpt(response: &mut Response) -> Option<String> {
+    let (body, is_complete) = read_body_prefix(response, BODY_READ_TIMEOUT).await;
+    redacted_body_excerpt(&body, is_complete)
+}
+
+/// Reads the body of `response` until it ends, [`MAX_BODY_READ_BYTES`] are read, a read fails or `timeout` passes.
+/// Returns the bytes read and whether they are known to be the whole body.
+async fn read_body_prefix(response: &mut Response, timeout: Duration) -> (Vec<u8>, bool) {
     let mut body = Vec::new();
-    while body.len() < MAX_BODY_READ_BYTES {
-        let Ok(Some(chunk)) = response.chunk().await else {
-            break;
-        };
-        let n_bytes = chunk.len().min(MAX_BODY_READ_BYTES - body.len());
-        body.extend_from_slice(&chunk[..n_bytes]);
-    }
-    redacted_body_excerpt(&body)
+    let read = async {
+        while body.len() < MAX_BODY_READ_BYTES {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let n_bytes = chunk.len().min(MAX_BODY_READ_BYTES - body.len());
+                    body.extend_from_slice(&chunk[..n_bytes]);
+                },
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        }
+        false
+    };
+    let is_complete = tokio::time::timeout(timeout, read).await.unwrap_or(false);
+    (body, is_complete)
 }
 
 /// Builds the excerpt of an error body: at most [`MAX_EXCERPT_CHARS`] characters on one line, with presigned-URL
-/// queries, credential-like `key=value` values and long opaque strings replaced by `[REDACTED]`.
+/// queries, credential-like `key=value` pairs and long opaque strings replaced by `[REDACTED]`.
 ///
 /// From an S3-style XML error only `<Code>` and `<Message>` are used; its other elements are the ones that echo the
 /// request. From any other body the markup is dropped and the text is kept.
-fn redacted_body_excerpt(body: &[u8]) -> Option<String> {
+///
+/// `is_complete` says that `body` is the whole body. If it may have been cut short, the run of token characters at
+/// its end is dropped: it could be the start of a secret, too short by now to be recognized as one.
+fn redacted_body_excerpt(body: &[u8], is_complete: bool) -> Option<String> {
+    let body = if is_complete {
+        body
+    } else {
+        let end = body.iter().rposition(|&b| !is_token_char(b as char)).map_or(0, |i| i + 1);
+        &body[..end]
+    };
     let text = String::from_utf8_lossy(body);
 
     let text = match (xml_element_text(&text, "Code"), xml_element_text(&text, "Message")) {
@@ -53,7 +83,8 @@ fn redacted_body_excerpt(body: &[u8]) -> Option<String> {
         (None, None) => strip_markup(&text),
     };
 
-    let text = text.replace(|c: char| c.is_control() || c == char::REPLACEMENT_CHARACTER, " ");
+    let text =
+        text.replace(|c: char| c.is_control() || c == char::REPLACEMENT_CHARACTER || is_text_direction_mark(c), " ");
     let redacted = text.split_whitespace().map(redact_word).collect::<Vec<_>>().join(" ");
     if redacted.is_empty() {
         return None;
@@ -73,22 +104,25 @@ fn xml_element_text<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     Some(&text[start..start + len])
 }
 
-/// Replaces every `<...>` tag in `text` with a space.
+/// Replaces every `<...>` tag in `text` with a space. A `<` with no `>` after it is text.
 fn strip_markup(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut in_tag = false;
-    for c in text.chars() {
-        match c {
-            '<' => {
-                in_tag = true;
-                out.push(' ');
-            },
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {},
-        }
+    let mut rest = text;
+    while let Some(open) = rest.find('<') {
+        let Some(len) = rest[open..].find('>') else {
+            break;
+        };
+        out.push_str(&rest[..open]);
+        out.push(' ');
+        rest = &rest[open + len + 1..];
     }
+    out.push_str(rest);
     out
+}
+
+/// Characters that change the direction text is shown in, and so can make a log line read as something else.
+fn is_text_direction_mark(c: char) -> bool {
+    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Redacts one whitespace-delimited word.
@@ -105,7 +139,8 @@ fn redact_word(word: &str) -> String {
         let part = &part[..part.len() - separator.len()];
         match part.split_once('=') {
             Some((key, value)) if !value.is_empty() && is_sensitive_key(key) => {
-                out.push_str(key);
+                // What stands before the `=` is not always a name: base64 padded with `==` splits the same way.
+                redact_opaque_runs(key, &mut out);
                 out.push('=');
                 out.push_str(REDACTED);
             },
@@ -125,12 +160,18 @@ fn is_sensitive_key(key: &str) -> bool {
     SENSITIVE_KEY_PARTS.iter().any(|part| key.contains(part))
 }
 
-/// Appends `text` to `out`, replacing each long run of token characters (the base64, hex and URL-encoded alphabets)
-/// that looks like a key, signature, policy or hash.
-fn redact_opaque_runs(text: &str, out: &mut String) {
-    let is_symbol = |c: char| matches!(c, '+' | '/' | '=' | '_' | '-' | '%' | '~');
-    let is_token_char = |c: char| c.is_ascii_alphanumeric() || is_symbol(c);
+fn is_token_symbol(c: char) -> bool {
+    matches!(c, '+' | '/' | '=' | '_' | '-' | '%' | '~')
+}
 
+/// Whether `c` belongs to the base64, hex and URL-encoded alphabets.
+fn is_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || is_token_symbol(c)
+}
+
+/// Appends `text` to `out`, replacing each long run of token characters that looks like a key, signature, policy or
+/// hash.
+fn redact_opaque_runs(text: &str, out: &mut String) {
     let mut rest = text;
     while !rest.is_empty() {
         let in_run = rest.starts_with(is_token_char);
@@ -140,7 +181,9 @@ fn redact_opaque_runs(text: &str, out: &mut String) {
         let n_chars = piece.len();
         let is_opaque = in_run
             && (n_chars >= MIN_LONG_RUN_CHARS
-                || (n_chars >= MIN_OPAQUE_RUN_CHARS && piece.contains(|c: char| c.is_ascii_digit() || is_symbol(c))));
+                || (n_chars >= MIN_OPAQUE_RUN_CHARS
+                    && (piece.contains(|c: char| c.is_ascii_digit() || is_token_symbol(c))
+                        || !piece.contains(|c: char| c.is_ascii_lowercase()))));
         out.push_str(if is_opaque { REDACTED } else { piece });
         rest = tail;
     }
@@ -151,7 +194,7 @@ mod tests {
     use super::*;
 
     fn excerpt(body: &str) -> Option<String> {
-        redacted_body_excerpt(body.as_bytes())
+        redacted_body_excerpt(body.as_bytes(), true)
     }
 
     #[test]
@@ -165,6 +208,9 @@ mod tests {
             Some("Auth failed: SignatureError: invalid key pair id")
         );
         assert_eq!(excerpt("Range: bytes=0-1023 not allowed").as_deref(), Some("Range: bytes=0-1023 not allowed"));
+        // A `<` that opens no tag does not hide the text after it.
+        assert_eq!(excerpt("denied: 5 < 10 requests allowed").as_deref(), Some("denied: 5 < 10 requests allowed"));
+        assert_eq!(excerpt("<b>denied</b>: 5 < 10").as_deref(), Some("denied : 5 < 10"));
     }
 
     #[test]
@@ -226,6 +272,81 @@ mod tests {
         assert_eq!(excerpt("got dGhpcyBpcyBhIHNpZ25hdHVyZQ+/ back").as_deref(), Some("got [REDACTED] back"));
         assert_eq!(excerpt(&"a".repeat(MIN_LONG_RUN_CHARS)).as_deref(), Some(REDACTED));
         assert_eq!(excerpt("SignatureDoesNotMatch").as_deref(), Some("SignatureDoesNotMatch"));
+
+        // An access key id of capitals only, where the one above has a digit.
+        assert_eq!(excerpt("key AKIAIOSFODNNSEXAMPLE denied").as_deref(), Some("key [REDACTED] denied"));
+
+        // Base64 padded with `==` that happens to spell a sensitive key name ("KeY") is not a `key=value` pair.
+        assert_eq!(
+            excerpt("got dGhpcyBpcyBhKeYzaWduYXR1cmUgdGhhdCBpcyBsb25nZXIgdGhhbiBmb3J0eQ== back").as_deref(),
+            Some("got [REDACTED]=[REDACTED] back")
+        );
+    }
+
+    #[test]
+    fn test_cut_off_body_drops_its_last_token_run() {
+        // The first 12 characters of a signature, which whole would be redacted and cut short would pass as a word.
+        let body = b"<Error><Sent>fe5f80f77d5f";
+        assert_eq!(redacted_body_excerpt(body, true).as_deref(), Some("fe5f80f77d5f"));
+        assert_eq!(redacted_body_excerpt(body, false), None);
+
+        assert_eq!(
+            redacted_body_excerpt(b"denied by policy: fe5f80f77d5f", false).as_deref(),
+            Some("denied by policy:")
+        );
+        assert_eq!(redacted_body_excerpt(b"denied by policy. ", false).as_deref(), Some("denied by policy."));
+        assert_eq!(redacted_body_excerpt(b"fe5f80f77d5f", false), None);
+    }
+
+    /// Serves one reply, written as given, on a local port and then keeps the connection open without sending more.
+    fn serve_then_stall(reply: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+            stream.write_all(&reply).unwrap();
+            std::thread::sleep(Duration::from_secs(10));
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn test_stalled_body_is_given_up_on() {
+        // 9 of the 100 bytes promised arrive.
+        let reply = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\ndenied fe".to_vec();
+        let mut response = reqwest::get(serve_then_stall(reply)).await.unwrap();
+
+        let start = std::time::Instant::now();
+        let (body, is_complete) = read_body_prefix(&mut response, Duration::from_millis(100)).await;
+
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        assert_eq!(body, b"denied fe");
+        assert!(!is_complete);
+        assert_eq!(redacted_body_excerpt(&body, is_complete).as_deref(), Some("denied"));
+        assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn test_body_read_stops_at_the_cap() {
+        let mut reply = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 10000\r\n\r\n".to_vec();
+        reply.extend_from_slice(&b"denied ".repeat(1000));
+        let mut response = reqwest::get(serve_then_stall(reply)).await.unwrap();
+
+        let (body, is_complete) = read_body_prefix(&mut response, Duration::from_secs(5)).await;
+
+        assert_eq!(body.len(), MAX_BODY_READ_BYTES);
+        assert!(!is_complete);
+    }
+
+    #[tokio::test]
+    async fn test_whole_body_is_read() {
+        let reply = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\n\r\ndenied".to_vec();
+        let mut response = reqwest::get(serve_then_stall(reply)).await.unwrap();
+
+        assert_eq!(read_body_prefix(&mut response, Duration::from_secs(5)).await, (b"denied".to_vec(), true));
     }
 
     #[test]
@@ -240,6 +361,9 @@ mod tests {
         assert_eq!(redacted.chars().count(), MAX_EXCERPT_CHARS + 3);
 
         // Bytes that are not UTF-8 are dropped.
-        assert_eq!(redacted_body_excerpt(b"denied \xff\xfe").as_deref(), Some("denied"));
+        assert_eq!(redacted_body_excerpt(b"denied \xff\xfe", true).as_deref(), Some("denied"));
+
+        // Nor do characters that reorder the text shown stay.
+        assert_eq!(excerpt("denied\u{202e}dellac").as_deref(), Some("denied dellac"));
     }
 }
