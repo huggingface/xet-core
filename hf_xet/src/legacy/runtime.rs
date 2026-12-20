@@ -14,7 +14,7 @@ static SIGINT_DETECTED: LazyLock<Arc<AtomicBool>> = LazyLock::new(|| Arc::new(At
 static SIGINT_HANDLER_INSTALL_PID: (AtomicU32, Mutex<()>) = (AtomicU32::new(0), Mutex::new(()));
 static MULTITHREADED_RUNTIME: RwLock<Option<(u32, XetContext)>> = RwLock::new(None);
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "emscripten")))]
 fn install_sigint_handler() -> Result<(), RuntimeError> {
     use signal_hook::consts::SIGINT;
     use signal_hook::flag;
@@ -41,6 +41,11 @@ extern "system" fn console_ctrl_handler(
 
     // Always return false so the python signal handler still gets the signal.
     winapi::shared::minwindef::FALSE
+}
+
+#[cfg(target_os = "emscripten")]
+fn install_sigint_handler() -> Result<(), RuntimeError> {
+    Ok(()) // no signal handlers in the browser sandbox
 }
 
 #[cfg(windows)]
