@@ -300,11 +300,10 @@ impl TaskRuntime {
     }
 
     /// Spawns `fut` on the session runtime.
-    #[cfg(not(target_family = "wasm"))]
     pub(super) fn spawn<F>(&self, fut: F) -> JoinHandle<F::Output>
     where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
+        F: Future + MaybeSend + 'static,
+        F::Output: MaybeSend + 'static,
     {
         self.runtime.spawn(fut)
     }

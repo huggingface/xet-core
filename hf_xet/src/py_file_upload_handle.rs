@@ -79,7 +79,7 @@ mod tests {
             .build_blocking()
             .unwrap();
         let handle = commit
-            .upload_bytes_blocking(b"hello world".to_vec(), Sha256Policy::Compute, Some("test.bin".into()))
+            .start_upload_bytes(b"hello world".to_vec(), Sha256Policy::Compute, Some("test.bin".into()))
             .unwrap();
         let py_handle = PyXetFileUpload { inner: handle };
         assert!(py_handle.task_id().0 > 0);
@@ -103,7 +103,7 @@ mod tests {
             .build_blocking()
             .unwrap();
         let handle = commit
-            .upload_bytes_blocking(b"data".to_vec(), Sha256Policy::Compute, None)
+            .start_upload_bytes(b"data".to_vec(), Sha256Policy::Compute, None)
             .unwrap();
         let py_handle = PyXetFileUpload { inner: handle };
         // Before commit, ingestion may not be finalized yet

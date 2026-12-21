@@ -78,7 +78,7 @@ class XetUploadCommit {
   uploadStream(
     trackingName?: string,
     sha256Policy?: Sha256Policy,
-  ): Promise<XetStreamUpload>;
+  ): XetStreamUpload;
 
   // Push xorbs + shard to CAS and finalize. Returns a commit report with
   // `dedup_metrics` and `uploads` (keyed by stringified task id). The

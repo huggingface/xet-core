@@ -68,7 +68,7 @@ async fn upload_files(files: Vec<PathBuf>, endpoint: Option<String>) -> Result<(
 
     let n_files = files.len();
     for f in &files {
-        commit.upload_from_path(f.clone(), Sha256Policy::Compute).await?;
+        commit.start_upload_file(f.clone(), Sha256Policy::Compute)?;
     }
 
     // Spawn a task to print progress while the main task awaits commit().

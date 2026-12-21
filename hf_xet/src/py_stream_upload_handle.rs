@@ -148,7 +148,7 @@ mod tests {
             .build_blocking()
             .unwrap();
         let stream_handle = commit
-            .upload_stream_blocking(Some("stream.bin".into()), Sha256Policy::Compute)
+            .start_upload_stream(Some("stream.bin".into()), Sha256Policy::Compute)
             .unwrap();
         let py_stream = PyXetStreamUpload { inner: stream_handle };
         assert!(py_stream.task_id().0 > 0);
@@ -171,7 +171,7 @@ mod tests {
             .with_endpoint(&endpoint)
             .build_blocking()
             .unwrap();
-        let stream_handle = commit.upload_stream_blocking(None, Sha256Policy::Compute).unwrap();
+        let stream_handle = commit.start_upload_stream(None, Sha256Policy::Compute).unwrap();
         let py_stream = PyXetStreamUpload { inner: stream_handle };
         // Before finish(), try_finish() should return None
         assert!(py_stream.try_finish().is_none());

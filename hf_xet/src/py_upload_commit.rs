@@ -233,7 +233,7 @@ impl PyXetUploadCommit {
     ) -> PyResult<PyXetFileUpload> {
         let policy = parse_sha256(py, sha256)?;
         let inner = self.inner.clone();
-        let handle = py.detach(|| inner.upload_from_path_blocking(path.into(), policy).map_err(convert_xet_error))?;
+        let handle = py.detach(|| inner.start_upload_file(path.into(), policy).map_err(convert_xet_error))?;
         if let Some(ref handles) = self.upload_handles {
             handles
                 .write()
@@ -257,7 +257,7 @@ impl PyXetUploadCommit {
     ) -> PyResult<PyXetFileUpload> {
         let policy = parse_sha256(py, sha256)?;
         let inner = self.inner.clone();
-        let handle = py.detach(|| inner.upload_bytes_blocking(data, policy, name).map_err(convert_xet_error))?;
+        let handle = py.detach(|| inner.start_upload_bytes(data, policy, name).map_err(convert_xet_error))?;
         if let Some(ref handles) = self.upload_handles {
             handles
                 .write()
@@ -294,7 +294,7 @@ impl PyXetUploadCommit {
     ) -> PyResult<PyXetStreamUpload> {
         let policy = parse_sha256(py, sha256)?;
         let inner = self.inner.clone();
-        let handle = py.detach(|| inner.upload_stream_blocking(name, policy).map_err(convert_xet_error))?;
+        let handle = py.detach(|| inner.start_upload_stream(name, policy).map_err(convert_xet_error))?;
         Ok(PyXetStreamUpload { inner: handle })
     }
 
