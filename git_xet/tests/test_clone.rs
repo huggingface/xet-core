@@ -177,3 +177,97 @@ fn clone_ignores_the_callers_repository_environment() -> Result<()> {
     assert!(!other.join(".git/hooks/pre-push").exists());
     Ok(())
 }
+
+fn git_xet_clone_with_env(cwd: &Path, args: &[&OsStr], env: &[(&str, &str)]) -> Result<std::process::Output> {
+    Ok(Command::new(env!("CARGO_BIN_EXE_git-xet"))
+        .current_dir(cwd)
+        .arg("clone")
+        .args(args)
+        .envs(env.iter().copied())
+        .output()?)
+}
+
+/// With either skip variable set, a repository that uses the filter is set up but keeps its pointers:
+/// clone succeeds because it never tries the download that fails for a local source.
+#[test]
+#[serial(env_var_write_read)]
+fn clone_skips_xet_downloads_when_asked() -> Result<()> {
+    let _path = git_xet_on_path()?;
+    let source = TestRepo::new("main")?;
+    let pointer = git_xet_v2::XetPointer::new(git_xet_v2::HexHash::from_hex(&"1".repeat(64)).unwrap(), 5).to_string();
+    commit(
+        &source,
+        &[
+            (".gitattributes", "* filter=xet -text\n.gitattributes filter=\n"),
+            ("large", &pointer),
+        ],
+    )?;
+    let parent = tempfile::tempdir()?;
+    for (i, variable) in ["GIT_XET_SKIP_SMUDGE", "GIT_LFS_SKIP_SMUDGE"].into_iter().enumerate() {
+        let copy = parent.path().join(format!("copy{i}"));
+        let output =
+            git_xet_clone_with_env(parent.path(), &[source.path().as_os_str(), copy.as_os_str()], &[(variable, "1")])?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{variable}: {stderr}");
+        assert_eq!(fs::read_to_string(copy.join("large"))?, pointer);
+        assert_eq!(local_config(&copy, "filter.xet.process")?, "git-xet filter-process --smudge-passthrough");
+        assert!(copy.join(".git/hooks/pre-push").exists());
+    }
+
+    // A false value downloads as usual, which fails for a local source.
+    let copy = parent.path().join("downloaded");
+    let output = git_xet_clone_with_env(
+        parent.path(),
+        &[source.path().as_os_str(), copy.as_os_str()],
+        &[("GIT_XET_SKIP_SMUDGE", "0")],
+    )?;
+    assert!(!output.status.success());
+    Ok(())
+}
+
+/// `GIT_XET_SKIP_SMUDGE` also keeps git-lfs from downloading LFS files during the clone.
+#[test]
+#[serial(env_var_write_read)]
+fn clone_skips_lfs_downloads_with_the_xet_variable() -> Result<()> {
+    let _path = git_xet_on_path()?;
+    let source = TestRepo::new("main")?;
+    if run_git_captured(source.path(), "lfs", ["version"]).is_err() {
+        return Ok(());
+    }
+    let pointer = format!("version https://git-lfs.github.com/spec/v1\noid sha256:{}\nsize 5\n", "1".repeat(64));
+    // The source has no LFS filter configured, so these commit as written.
+    commit(
+        &source,
+        &[
+            (".gitattributes", "*.bin filter=lfs diff=lfs merge=lfs -text\n"),
+            ("a.bin", &pointer),
+        ],
+    )?;
+    let parent = tempfile::tempdir()?;
+    // Configure the LFS filter in the clone only; its object is missing, so a smudge fails.
+    let clone_args = |copy: &Path| {
+        [
+            OsStr::new("--config").to_owned(),
+            "filter.lfs.process=git-lfs filter-process".into(),
+            "--config".into(),
+            "filter.lfs.required=true".into(),
+            source.path().as_os_str().to_owned(),
+            copy.as_os_str().to_owned(),
+        ]
+    };
+
+    let copy = parent.path().join("skipped");
+    let args = clone_args(&copy);
+    let args: Vec<&OsStr> = args.iter().map(|arg| arg.as_os_str()).collect();
+    let output = git_xet_clone_with_env(parent.path(), &args, &[("GIT_XET_SKIP_SMUDGE", "1")])?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(fs::read_to_string(copy.join("a.bin"))?, pointer);
+    assert_eq!(local_config(&copy, "filter.xet.process")?, "");
+
+    // Without it, git-lfs tries the download and the checkout fails.
+    let copy = parent.path().join("downloaded");
+    let args = clone_args(&copy);
+    let args: Vec<&OsStr> = args.iter().map(|arg| arg.as_os_str()).collect();
+    assert!(!git_xet_clone_with_env(parent.path(), &args, &[])?.status.success());
+    Ok(())
+}

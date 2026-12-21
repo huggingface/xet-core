@@ -18,6 +18,9 @@ pub mod uninstall;
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Clone a V2 repository and materialize its Xet files.
+    ///
+    /// With GIT_XET_SKIP_SMUDGE=1 or GIT_LFS_SKIP_SMUDGE=1, leaves Xet and LFS files as pointers; run `pull`
+    /// later to download them.
     Clone(CloneArgs),
     /// Download the Xet files of a local Git revision into the repository's cache, without checkout.
     ///

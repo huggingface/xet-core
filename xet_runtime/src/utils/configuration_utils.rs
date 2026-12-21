@@ -110,14 +110,14 @@ impl ParsableConfigValue for ByteSize {
 }
 
 /// Special handling for bool:
-/// - true: "1","true","yes","y","on"  -> true
-/// - false: "0","false","no","n","off" -> false
+/// - true: "1","true","t","yes","y","on"  -> true
+/// - false: "0","false","f","no","n","off" -> false
 pub(crate) fn parse_bool_value(value: &str) -> Option<bool> {
     let t = value.trim().to_ascii_lowercase();
 
     match t.as_str() {
-        "0" | "false" | "no" | "n" | "off" => Some(false),
-        "1" | "true" | "yes" | "y" | "on" => Some(true),
+        "0" | "false" | "f" | "no" | "n" | "off" => Some(false),
+        "1" | "true" | "t" | "yes" | "y" | "on" => Some(true),
         _ => None,
     }
 }
@@ -536,9 +536,16 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_bool_empty_string_as_none() {
-        assert_eq!(bool::parse_user_value(""), None);
-        assert_eq!(bool::parse_user_value("   "), None);
+    fn test_parse_bool_values() {
+        for value in ["1", "true", "t", "T", "yes", "y", "on", " On "] {
+            assert_eq!(bool::parse_user_value(value), Some(true), "{value}");
+        }
+        for value in ["0", "false", "f", "F", "no", "n", "off"] {
+            assert_eq!(bool::parse_user_value(value), Some(false), "{value}");
+        }
+        for value in ["2", "", "   "] {
+            assert_eq!(bool::parse_user_value(value), None, "{value:?}");
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
