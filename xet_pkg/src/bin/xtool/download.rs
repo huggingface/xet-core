@@ -89,10 +89,7 @@ pub async fn run_download(
         group_builder = group_builder.with_token_refresh_url(refresh_url, refresh_headers);
     }
     let group = group_builder.build().await.map_err(|e| anyhow::anyhow!(e))?;
-    let mut stream = group
-        .download_stream(file_info, source_range)
-        .await
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let mut stream = group.open_stream(file_info, source_range).map_err(|e| anyhow::anyhow!(e))?;
 
     let mut total_bytes: u64 = 0;
 

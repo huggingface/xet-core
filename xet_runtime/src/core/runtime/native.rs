@@ -385,6 +385,22 @@ impl XetRuntime {
         }
     }
 
+    /// Rejects use after a SIGINT shutdown or from a process other than the one that created the runtime.
+    ///
+    /// Synchronous callers that only [`spawn`](Self::spawn) call this first, as the bridges do: a task spawned in a
+    /// forked child never runs, because the parent's worker threads do not exist there.
+    pub fn check_usable(&self) -> Result<(), RuntimeError> {
+        self.check_sigint()?;
+        if std::process::id() != self.creation_pid {
+            return Err(RuntimeError::InvalidRuntime(format!(
+                "XetRuntime was created in process {} but is being used in process {}",
+                self.creation_pid,
+                std::process::id(),
+            )));
+        }
+        Ok(())
+    }
+
     /// This function should ONLY be used by threads outside of tokio; it should not be called
     /// from within a task running on the runtime worker pool.  Doing so can lead to deadlocking.
     pub fn external_run_async_task<F>(&self, future: F) -> Result<F::Output, RuntimeError>
@@ -428,14 +444,7 @@ impl XetRuntime {
         F: Future<Output = T> + Send + 'static,
         T: Send + 'static,
     {
-        self.check_sigint()?;
-        if std::process::id() != self.creation_pid {
-            return Err(RuntimeError::InvalidRuntime(format!(
-                "XetRuntime was created in process {} but is being used in process {}",
-                self.creation_pid,
-                std::process::id(),
-            )));
-        }
+        self.check_usable()?;
         match &self.backend {
             RuntimeBackend::External { .. } => Ok(fut.await),
             RuntimeBackend::OwnedThreadPool { .. } => self.bridge_to_owned(task_name, fut).await,
@@ -457,14 +466,7 @@ impl XetRuntime {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        self.check_sigint()?;
-        if std::process::id() != self.creation_pid {
-            return Err(RuntimeError::InvalidRuntime(format!(
-                "XetRuntime was created in process {} but is being used in process {}",
-                self.creation_pid,
-                std::process::id(),
-            )));
-        }
+        self.check_usable()?;
         if matches!(self.backend, RuntimeBackend::External { .. }) {
             return Err(RuntimeError::InvalidRuntime(
                 "bridge_sync() cannot be called on an External-mode runtime; \

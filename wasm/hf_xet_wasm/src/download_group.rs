@@ -33,7 +33,7 @@ impl XetDownloadStreamGroup {
     /// `byteRangeStart` / `byteRangeEnd` are optional; when both are given, only
     /// that byte range is downloaded.
     #[wasm_bindgen(js_name = "downloadStream")]
-    pub async fn download_stream(
+    pub fn download_stream(
         &self,
         file_info: JsValue,
         byte_range_start: Option<f64>,
@@ -46,7 +46,7 @@ impl XetDownloadStreamGroup {
             _ => None,
         };
 
-        let stream = self.inner.download_stream(file_info, range).await.map_err(js_err)?;
+        let stream = self.inner.open_stream(file_info, range).map_err(js_err)?;
 
         Ok(XetDownloadStream::new(stream))
     }

@@ -177,7 +177,7 @@ impl PyXetDownloadStreamGroup {
             (s, e) => Some(s.unwrap_or(0)..e.unwrap_or(u64::MAX)),
         };
         let inner = self.inner.clone();
-        let stream = py.detach(|| inner.download_stream_blocking(file_info, byte_range).map_err(convert_xet_error))?;
+        let stream = py.detach(|| inner.open_stream(file_info, byte_range).map_err(convert_xet_error))?;
         Ok(PyXetDownloadStream { inner: stream })
     }
 
@@ -204,11 +204,7 @@ impl PyXetDownloadStreamGroup {
             (s, e) => Some(s.unwrap_or(0)..e.unwrap_or(u64::MAX)),
         };
         let inner = self.inner.clone();
-        let stream = py.detach(|| {
-            inner
-                .download_unordered_stream_blocking(file_info, byte_range)
-                .map_err(convert_xet_error)
-        })?;
+        let stream = py.detach(|| inner.open_unordered_stream(file_info, byte_range).map_err(convert_xet_error))?;
         Ok(PyXetUnorderedDownloadStream { inner: stream })
     }
 }

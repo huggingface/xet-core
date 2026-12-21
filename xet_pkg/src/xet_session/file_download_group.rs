@@ -209,7 +209,7 @@ impl XetFileDownloadGroup {
     /// Returns [`XetError::UserCancelled`] if the session has been aborted, or
     /// [`XetError::AlreadyCompleted`] if [`finish`](Self::finish) has already
     /// been called.
-    pub async fn start_download_file(
+    pub fn start_download_file(
         &self,
         file_info: XetFileInfo,
         dest_path: PathBuf,
@@ -222,15 +222,10 @@ impl XetFileDownloadGroup {
             options = ?options,
             "Start download file"
         );
-        let inner = self.inner.clone();
-        let task_runtime = self.task_runtime.clone();
-        self.task_runtime
-            .bridge_async("start_download_file", async move {
-                inner
-                    .start_download_file_to_path(file_info, dest_path, options, &task_runtime)
-                    .await
-            })
-            .await
+        self.task_runtime.run_sync("start_download_file", || {
+            self.inner
+                .start_download_file_to_path(file_info, dest_path, options, &self.task_runtime)
+        })
     }
 
     /// Queue a file for download to `dest_path`, starting the transfer immediately if system resource permits.
@@ -259,21 +254,7 @@ impl XetFileDownloadGroup {
         file_info: XetFileInfo,
         dest_path: PathBuf,
     ) -> Result<XetFileDownload, XetError> {
-        info!(
-            group_id = %self.id(),
-            dest_path = ?dest_path,
-            hash = %file_info.hash,
-            "Download file to path"
-        );
-        let inner = self.inner.clone();
-        let task_runtime = self.task_runtime.clone();
-        self.task_runtime
-            .bridge_async("download_file_to_path", async move {
-                inner
-                    .start_download_file_to_path(file_info, dest_path, FileDownloadOptions::default(), &task_runtime)
-                    .await
-            })
-            .await
+        self.start_download_file(file_info, dest_path, FileDownloadOptions::default())
     }
 
     /// Return a snapshot of progress for every queued download.
@@ -328,72 +309,17 @@ impl XetFileDownloadGroup {
         matches!(self.task_runtime.status(), Ok(XetTaskState::Completed))
     }
 
-    /// Blocking version of [`start_download_file`](Self::start_download_file).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`XetError::WrongRuntimeMode`] if the session was created with an external
-    /// tokio runtime. Use [`start_download_file`](Self::start_download_file)`.await`
-    /// instead.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called from within a tokio async runtime on an Owned-mode session.
-    pub fn start_download_file_blocking(
-        &self,
-        file_info: XetFileInfo,
-        dest_path: PathBuf,
-        options: FileDownloadOptions,
-    ) -> Result<XetFileDownload, XetError> {
-        info!(
-            group_id = %self.id(),
-            dest_path = ?dest_path,
-            hash = %file_info.hash,
-            options = ?options,
-            "Start download file"
-        );
-        let inner = self.inner.clone();
-        let task_runtime = self.task_runtime.clone();
-        self.task_runtime.bridge_sync("start_download_file_blocking", async move {
-            inner
-                .start_download_file_to_path(file_info, dest_path, options, &task_runtime)
-                .await
-        })
-    }
-
-    /// Blocking version of [`download_file_to_path`](Self::download_file_to_path).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`XetError::WrongRuntimeMode`] if the session was created with an external
-    /// tokio runtime. Use [`download_file_to_path`](Self::download_file_to_path)`.await`
-    /// instead.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called from within a tokio async runtime on an Owned-mode session.
+    /// Same as [`start_download_file`](Self::start_download_file) with [`FileDownloadOptions::default`].
     #[deprecated(
         since = "1.9.0",
-        note = "use `start_download_file_blocking` with `FileDownloadOptions::default()` instead for the same behaviour"
+        note = "use `start_download_file` with `FileDownloadOptions::default()` instead for the same behaviour"
     )]
     pub fn download_file_to_path_blocking(
         &self,
         file_info: XetFileInfo,
         dest_path: PathBuf,
     ) -> Result<XetFileDownload, XetError> {
-        info!(
-            group_id = %self.id(),
-            dest_path = ?dest_path,
-            hash = %file_info.hash,
-            "Download file to path"
-        );
-        let inner = self.inner.clone();
-        let task_runtime = self.task_runtime.clone();
-        self.task_runtime.bridge_sync("download_file_to_path_blocking", async move {
-            inner
-                .start_download_file_to_path(file_info, dest_path, FileDownloadOptions::default(), &task_runtime)
-                .await
-        })
+        self.start_download_file(file_info, dest_path, FileDownloadOptions::default())
     }
 
     /// Blocking version of [`finish`](Self::finish).
@@ -441,7 +367,7 @@ pub(super) struct XetFileDownloadGroupInner {
 }
 
 impl XetFileDownloadGroupInner {
-    async fn start_download_file_to_path(
+    fn start_download_file_to_path(
         self: &Arc<Self>,
         file_info: XetFileInfo,
         dest_path: PathBuf,
@@ -449,10 +375,9 @@ impl XetFileDownloadGroupInner {
         parent_task_runtime: &Arc<TaskRuntime>,
     ) -> Result<XetFileDownload, XetError> {
         let absolute_path = std::path::absolute(dest_path)?;
-        let (task_id, join_handle) = self
-            .download_session
-            .download_file_background(file_info.clone(), absolute_path.clone(), options)
-            .await?;
+        let (task_id, join_handle) =
+            self.download_session
+                .download_file_background(file_info.clone(), absolute_path.clone(), options)?;
 
         let task_runtime = parent_task_runtime.child()?;
         let token = task_runtime.cancellation_token();
@@ -461,7 +386,7 @@ impl XetFileDownloadGroupInner {
         let dp = absolute_path.clone();
         let ds = self.download_session.clone();
         let mut download_join_handle = join_handle;
-        let mapped_handle = tokio::spawn(async move {
+        let mapped_handle = task_runtime.spawn(async move {
             tokio::select! {
                 // Propagate TaskRuntime cancellation through the mapped background task.
                 // We abort the owned download join handle here so cancellation does not
@@ -537,7 +462,6 @@ impl XetFileDownloadGroupInner {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -699,7 +623,6 @@ mod tests {
                 std::path::PathBuf::from("dest.bin"),
                 FileDownloadOptions::default(),
             )
-            .await
             .unwrap_err();
         assert!(matches!(err, XetError::UserCancelled(_)));
     }
@@ -721,7 +644,6 @@ mod tests {
                 std::path::PathBuf::from("dest.bin"),
                 FileDownloadOptions::default(),
             )
-            .await
             .unwrap_err();
         assert!(matches!(err, XetError::AlreadyCompleted));
     }
@@ -742,7 +664,6 @@ mod tests {
                 std::path::PathBuf::from("dest.bin"),
                 FileDownloadOptions::default(),
             )
-            .await
             .unwrap_err();
         assert!(matches!(err, XetError::UserCancelled(_)));
     }
@@ -780,7 +701,6 @@ mod tests {
             .unwrap();
         let handle = group
             .start_download_file(file_info, dest.clone(), FileDownloadOptions::default())
-            .await
             .unwrap();
         assert!(matches!(handle.status().unwrap(), XetTaskState::Running | XetTaskState::Completed));
         group.finish().await.unwrap();
@@ -812,7 +732,6 @@ mod tests {
                 temp.path().join("missing.bin"),
                 FileDownloadOptions::default(),
             )
-            .await
             .unwrap();
         let err = group.finish().await.unwrap_err();
         assert!(matches!(err, XetError::TaskError(_)));
@@ -838,7 +757,6 @@ mod tests {
             .unwrap();
         let handle = group
             .start_download_file(file_info, dest, FileDownloadOptions::default())
-            .await
             .unwrap();
 
         let mut reports = HashMap::new();
@@ -899,11 +817,9 @@ mod tests {
             .unwrap();
         group
             .start_download_file(file_a_info, dest_a.clone(), FileDownloadOptions::default())
-            .await
             .unwrap();
         group
             .start_download_file(file_b_info, dest_b.clone(), FileDownloadOptions::default())
-            .await
             .unwrap();
         group.finish().await.unwrap();
 
@@ -931,7 +847,6 @@ mod tests {
         let progress_observer = group.clone();
         group
             .start_download_file(file_info, dest, FileDownloadOptions::default())
-            .await
             .unwrap();
         let finish_report = group.finish().await.unwrap();
         assert_eq!(finish_report.progress.total_bytes, original.len() as u64);
@@ -974,7 +889,6 @@ mod tests {
             .unwrap();
         let handle = group
             .start_download_file(file_info, dest, FileDownloadOptions::default())
-            .await
             .unwrap();
         let report = group.finish().await.unwrap();
         let result = report
@@ -1001,7 +915,6 @@ mod tests {
             .unwrap();
         let handle = group
             .start_download_file(file_info, dest, FileDownloadOptions::default())
-            .await
             .unwrap();
         assert!(handle.result().is_none(), "result must be None before finish()");
         group.finish().await.unwrap();
@@ -1025,7 +938,6 @@ mod tests {
             .unwrap();
         let handle = group
             .start_download_file(file_info.clone(), dest, FileDownloadOptions::default())
-            .await
             .unwrap();
         group.finish().await.unwrap();
         let result = handle.result().expect("result must be set after finish()");
@@ -1051,7 +963,6 @@ mod tests {
             .unwrap();
         let handle = group
             .start_download_file(file_info, dest, FileDownloadOptions::default())
-            .await
             .unwrap();
         let first = handle.finish().await.unwrap();
         let second = handle.finish().await.unwrap();
@@ -1101,7 +1012,6 @@ mod tests {
                 .unwrap();
             group
                 .start_download_file(file_info, dest.clone(), FileDownloadOptions::default())
-                .await
                 .unwrap();
             group.finish().await.unwrap();
             assert_eq!(std::fs::read(&dest).unwrap(), data);
@@ -1145,7 +1055,6 @@ mod tests {
                 .unwrap();
             group
                 .start_download_file(file_info, dest.clone(), FileDownloadOptions::default())
-                .await
                 .unwrap();
             group.finish().await.unwrap();
             assert_eq!(std::fs::read(&dest).unwrap(), data);
@@ -1172,7 +1081,7 @@ mod tests {
 
         let dest = temp.path().join("downloaded.bin");
         let group = session.new_file_download_group()?.with_endpoint(&endpoint).build_blocking()?;
-        group.start_download_file_blocking(file_info, dest.clone(), FileDownloadOptions::default())?;
+        group.start_download_file(file_info, dest.clone(), FileDownloadOptions::default())?;
         group.finish_blocking()?;
 
         assert_eq!(std::fs::read(&dest)?, original);
@@ -1204,8 +1113,8 @@ mod tests {
         let dest_a = temp.path().join("a_out.bin");
         let dest_b = temp.path().join("b_out.bin");
         let group = session.new_file_download_group()?.with_endpoint(&endpoint).build_blocking()?;
-        group.start_download_file_blocking(file_a_info, dest_a.clone(), FileDownloadOptions::default())?;
-        group.start_download_file_blocking(file_b_info, dest_b.clone(), FileDownloadOptions::default())?;
+        group.start_download_file(file_a_info, dest_a.clone(), FileDownloadOptions::default())?;
+        group.start_download_file(file_b_info, dest_b.clone(), FileDownloadOptions::default())?;
         group.finish_blocking()?;
 
         assert_eq!(std::fs::read(&dest_a)?, data_a);
@@ -1224,7 +1133,7 @@ mod tests {
         let dest = temp.path().join("out.bin");
         let group = session.new_file_download_group()?.with_endpoint(&endpoint).build_blocking()?;
         let progress_observer = group.clone();
-        group.start_download_file_blocking(file_info, dest, FileDownloadOptions::default())?;
+        group.start_download_file(file_info, dest, FileDownloadOptions::default())?;
         group.finish_blocking()?;
 
         std::thread::sleep(
@@ -1253,7 +1162,7 @@ mod tests {
         let file_info = upload_bytes_blocking(&session, &endpoint, data, "file.bin")?;
         let dest = temp.path().join("out.bin");
         let group = session.new_file_download_group()?.with_endpoint(&endpoint).build_blocking()?;
-        let handle = group.start_download_file_blocking(file_info.clone(), dest, FileDownloadOptions::default())?;
+        let handle = group.start_download_file(file_info.clone(), dest, FileDownloadOptions::default())?;
 
         // Before finish, per-task result is not available yet.
         assert!(handle.result().is_none());
@@ -1294,7 +1203,7 @@ mod tests {
                 .build_blocking()
                 .unwrap();
             group
-                .start_download_file_blocking(file_info, dest.clone(), FileDownloadOptions::default())
+                .start_download_file(file_info, dest.clone(), FileDownloadOptions::default())
                 .unwrap();
             group.finish_blocking().unwrap();
             assert_eq!(std::fs::read(&dest).unwrap(), data);
@@ -1313,49 +1222,58 @@ mod tests {
 
     // ── RuntimeMode checks ────────────────────────────────────────────────────
 
-    #[tokio::test(flavor = "multi_thread")]
-    // download_file_to_path_blocking returns WrongRuntimeMode on an External-mode session.
-    async fn test_download_file_to_path_blocking_errors_in_external_mode() {
-        let session = XetSessionBuilder::new().build().unwrap();
-        assert_eq!(session.inner.ctx.runtime.mode(), RuntimeMode::External);
-        let group = session.new_file_download_group().unwrap().build().await.unwrap();
-        let file_info = XetFileInfo {
-            hash: String::new(),
-            file_size: Some(0),
-            sha256: None,
-        };
-        let err = group
-            .start_download_file_blocking(file_info, PathBuf::from("/nonexistent"), FileDownloadOptions::default())
-            .err()
-            .unwrap();
-        assert!(matches!(err, XetError::WrongRuntimeMode(_)));
+    #[test]
+    // The session is built inside `rt`, so it runs in External mode. start_download_file only spawns on
+    // the session's runtime, so it can be called from a thread without a tokio context.
+    fn test_start_download_file_in_external_mode_from_thread_without_tokio_context() -> Result<()> {
+        let temp = tempdir()?;
+        let endpoint = format!("local://{}", temp.path().join("cas").display());
+        let data = b"start_download_file from a thread without a tokio context";
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        let (_session, file_info, group) = rt.block_on(async {
+            let session = XetSessionBuilder::new().build()?;
+            assert_eq!(session.inner.ctx.runtime.mode(), RuntimeMode::External);
+            let file_info = upload_bytes(&session, &endpoint, data, "no_ctx.bin").await?;
+            let group = session.new_file_download_group()?.with_endpoint(&endpoint).build().await?;
+            anyhow::Ok((session, file_info, group))
+        })?;
+
+        let dest = temp.path().join("no_ctx_out.bin");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert!(tokio::runtime::Handle::try_current().is_err());
+                group.start_download_file(file_info, dest.clone(), FileDownloadOptions::default())
+            })
+            .join()
+            .unwrap()
+        })?;
+
+        rt.block_on(group.finish())?;
+        assert_eq!(std::fs::read(&dest)?, data);
+        Ok(())
     }
 
-    // ── Owned-mode _blocking panic guard ─────────────────────────────────────
+    // ── Owned mode inside another tokio runtime ──────────────────────────────
 
     #[test]
-    // download_file_to_path_blocking panics when called from within a tokio runtime on an
-    // Owned-mode session: bridge_sync uses handle.block_on(), which panics
-    // because tokio sets a thread-local runtime context that it detects and rejects.
-    fn test_download_file_to_path_blocking_panics_in_async_context() {
-        let session = XetSessionBuilder::new().build().unwrap();
+    // An Owned-mode session can queue a download from inside another tokio runtime. The download
+    // task runs on the session's runtime, so it completes after that other runtime is dropped.
+    fn test_start_download_file_inside_foreign_tokio_runtime() -> Result<()> {
+        let temp = tempdir()?;
+        let session = XetSessionBuilder::new().build()?;
         assert_eq!(session.inner.ctx.runtime.mode(), RuntimeMode::Owned);
-        let group = session.new_file_download_group().unwrap().build_blocking().unwrap();
-        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-        let file_info = XetFileInfo {
-            hash: String::new(),
-            file_size: Some(0),
-            sha256: None,
-        };
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rt.block_on(async {
-                group.start_download_file_blocking(
-                    file_info,
-                    PathBuf::from("/nonexistent"),
-                    FileDownloadOptions::default(),
-                )
-            })
-        }));
-        assert!(result.is_err(), "download_file_to_path_blocking() must panic when called from async");
+        let endpoint = format!("local://{}", temp.path().join("cas").display());
+        let data = b"start_download_file inside a foreign tokio runtime";
+        let file_info = upload_bytes_blocking(&session, &endpoint, data, "foreign_rt.bin")?;
+
+        let dest = temp.path().join("foreign_rt_out.bin");
+        let group = session.new_file_download_group()?.with_endpoint(&endpoint).build_blocking()?;
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        rt.block_on(async { group.start_download_file(file_info, dest.clone(), FileDownloadOptions::default()) })?;
+        drop(rt);
+
+        group.finish_blocking()?;
+        assert_eq!(std::fs::read(&dest)?, data);
+        Ok(())
     }
 }

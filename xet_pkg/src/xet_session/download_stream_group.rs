@@ -7,8 +7,8 @@
 //!
 //! Individual stream handles ([`XetDownloadStream`] and [`XetUnorderedDownloadStream`])
 //! are defined in [`super::download_stream_handle`] and returned by
-//! [`XetDownloadStreamGroup::download_stream`] /
-//! [`XetDownloadStreamGroup::download_unordered_stream`].
+//! [`XetDownloadStreamGroup::open_stream`] /
+//! [`XetDownloadStreamGroup::open_unordered_stream`].
 
 use std::io::Write;
 use std::ops::Range;
@@ -100,11 +100,9 @@ impl AuthGroupBuilder<XetDownloadStreamGroup> {
 /// [`build`](XetDownloadStreamGroupBuilder::build) (async) or
 /// [`build_blocking`](XetDownloadStreamGroupBuilder::build_blocking) (sync).
 ///
-/// Create streams with [`download_stream`](Self::download_stream) /
-/// [`download_stream_blocking`](Self::download_stream_blocking) for ordered
-/// byte output, or [`download_unordered_stream`](Self::download_unordered_stream) /
-/// [`download_unordered_stream_blocking`](Self::download_unordered_stream_blocking)
-/// for out-of-order chunk delivery.
+/// Create streams with [`open_stream`](Self::open_stream) for ordered byte
+/// output, or [`open_unordered_stream`](Self::open_unordered_stream) for
+/// out-of-order chunk delivery. Both are synchronous and never block.
 ///
 /// Each stream is independent — multiple streams can be active concurrently
 /// from the same group.  All streams created from the same group share the
@@ -228,7 +226,7 @@ impl XetDownloadStreamGroup {
     /// completing - notably a `with` block exiting on an exception.
     ///
     /// The group is **closed** afterwards, like [`finish`](Self::finish): this cancels the group's
-    /// task subtree, so `download_stream`, `download_unordered_stream`, and `finish` all return
+    /// task subtree, so `open_stream`, `open_unordered_stream`, and `finish` all return
     /// [`XetError::UserCancelled`]. Only the subtree under this group is cancelled, so the rest of
     /// the session keeps running.
     ///
@@ -257,31 +255,38 @@ impl XetDownloadStreamGroup {
     /// The returned stream yields data chunks as they are reconstructed,
     /// with built-in progress tracking via
     /// [`progress`](XetDownloadStream::progress).
-    /// The reconstruction task is spawned on the session's runtime but
-    /// paused until [`start`](XetDownloadStream::start) is called (or the
-    /// first [`next`](XetDownloadStream::next) /
-    /// [`blocking_next`](XetDownloadStream::blocking_next)). Because the
-    /// spawn happens during creation, `start()` and `next()` work from any
-    /// executor (tokio, smol, async-std, futures).
+    /// The download starts when [`start`](XetDownloadStream::start) is
+    /// called (or the first [`next`](XetDownloadStream::next) /
+    /// [`blocking_next`](XetDownloadStream::blocking_next)).
     ///
     /// If `range` is `Some`, only the specified byte range of the file is
     /// reconstructed.
     ///
     /// Returns `Err(XetError::UserCancelled)` if the session or this group has been aborted.
+    pub fn open_stream(
+        &self,
+        file_info: XetFileInfo,
+        range: Option<Range<u64>>,
+    ) -> Result<XetDownloadStream, XetError> {
+        self.task_runtime.run_sync("open_stream", || {
+            let download_session = self.inner.download_session.clone();
+            let (id, stream) = download_session.download_stream(&file_info, range)?;
+            let stream_runtime = self.new_stream_runtime()?;
+            Ok(XetDownloadStream::new(stream, download_session, id, stream_runtime))
+        })
+    }
+
+    /// Same as [`open_stream`](Self::open_stream).
+    #[deprecated(
+        since = "1.9.0",
+        note = "use `open_stream`, which is synchronous and works in every runtime mode"
+    )]
     pub async fn download_stream(
         &self,
         file_info: XetFileInfo,
         range: Option<Range<u64>>,
     ) -> Result<XetDownloadStream, XetError> {
-        let group = self.clone();
-        let download_session = self.inner.download_session.clone();
-        self.task_runtime
-            .bridge_async("download_stream", async move {
-                let (id, stream) = download_session.download_stream(&file_info, range).await?;
-                let stream_runtime = group.new_stream_runtime()?;
-                Ok(XetDownloadStream::new(stream, download_session, id, stream_runtime))
-            })
-            .await
+        self.open_stream(file_info, range)
     }
 
     /// Downloads a file (optionally a byte range) fully into memory and returns
@@ -291,7 +296,7 @@ impl XetDownloadStreamGroup {
     /// [`FileDownloadSession::download_to_writer`](xet_data::processing::FileDownloadSession::download_to_writer)
     /// that collects output into an in-memory buffer. Intended for callers (e.g.
     /// wasm/JS) that cannot supply a `std::io::Write` sink directly; for large
-    /// files prefer [`download_stream`](Self::download_stream).
+    /// files prefer [`open_stream`](Self::open_stream).
     ///
     /// If `range` is `Some`, only that byte range of the file is downloaded.
     pub async fn download_to_bytes(
@@ -318,35 +323,18 @@ impl XetDownloadStreamGroup {
         Ok(bytes)
     }
 
-    /// Blocking version of [`download_stream`](Self::download_stream).
-    ///
-    /// The reconstruction task is spawned on the session's runtime but
-    /// paused until [`start`](XetDownloadStream::start) is called (or the
-    /// first [`blocking_next`](XetDownloadStream::blocking_next)). No
-    /// tokio runtime context is required on the calling thread after this
-    /// method returns.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`XetError::WrongRuntimeMode`] if the session wraps an external
-    /// tokio runtime.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called from within a tokio async runtime on an Owned-mode session.
+    /// Same as [`open_stream`](Self::open_stream).
     #[cfg(not(target_family = "wasm"))]
+    #[deprecated(
+        since = "1.9.0",
+        note = "use `open_stream`, which does not block and works in every runtime mode"
+    )]
     pub fn download_stream_blocking(
         &self,
         file_info: XetFileInfo,
         range: Option<Range<u64>>,
     ) -> Result<XetDownloadStream, XetError> {
-        let group = self.clone();
-        let download_session = self.inner.download_session.clone();
-        self.task_runtime.bridge_sync("download_stream_blocking", async move {
-            let (id, stream) = download_session.download_stream(&file_info, range).await?;
-            let stream_runtime = group.new_stream_runtime()?;
-            Ok(XetDownloadStream::new(stream, download_session, id, stream_runtime))
-        })
+        self.open_stream(file_info, range)
     }
 
     /// Create an [`XetUnorderedDownloadStream`] for the given file,
@@ -355,58 +343,52 @@ impl XetDownloadStreamGroup {
     /// The returned stream yields `(offset, Bytes)` chunks in whatever
     /// order they complete, with built-in progress tracking via
     /// [`progress`](XetUnorderedDownloadStream::progress).
+    /// The download starts when [`start`](XetUnorderedDownloadStream::start)
+    /// is called (or the first [`next`](XetUnorderedDownloadStream::next) /
+    /// [`blocking_next`](XetUnorderedDownloadStream::blocking_next)).
     ///
     /// If `range` is `Some`, only the specified byte range of the file is
     /// reconstructed.
     ///
-    /// Can be awaited from any async executor (tokio, smol, async-std, futures).
-    ///
     /// Returns `Err(XetError::UserCancelled)` if the session or this group has been aborted.
+    pub fn open_unordered_stream(
+        &self,
+        file_info: XetFileInfo,
+        range: Option<Range<u64>>,
+    ) -> Result<XetUnorderedDownloadStream, XetError> {
+        self.task_runtime.run_sync("open_unordered_stream", || {
+            let download_session = self.inner.download_session.clone();
+            let (id, stream) = download_session.download_unordered_stream(&file_info, range)?;
+            let stream_runtime = self.new_stream_runtime()?;
+            Ok(XetUnorderedDownloadStream::new(stream, download_session, id, stream_runtime))
+        })
+    }
+
+    /// Same as [`open_unordered_stream`](Self::open_unordered_stream).
+    #[deprecated(
+        since = "1.9.0",
+        note = "use `open_unordered_stream`, which is synchronous and works in every runtime mode"
+    )]
     pub async fn download_unordered_stream(
         &self,
         file_info: XetFileInfo,
         range: Option<Range<u64>>,
     ) -> Result<XetUnorderedDownloadStream, XetError> {
-        let group = self.clone();
-        let download_session = self.inner.download_session.clone();
-        self.task_runtime
-            .bridge_async("download_unordered_stream", async move {
-                let (id, stream) = download_session.download_unordered_stream(&file_info, range).await?;
-                let stream_runtime = group.new_stream_runtime()?;
-                Ok(XetUnorderedDownloadStream::new(stream, download_session, id, stream_runtime))
-            })
-            .await
+        self.open_unordered_stream(file_info, range)
     }
 
-    /// Blocking version of [`download_unordered_stream`](Self::download_unordered_stream).
-    ///
-    /// The reconstruction task is spawned on the session's runtime but
-    /// paused until [`start`](XetUnorderedDownloadStream::start) is called
-    /// (or the first [`blocking_next`](XetUnorderedDownloadStream::blocking_next)).
-    /// No tokio runtime context is required on the calling thread after
-    /// this method returns.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`XetError::WrongRuntimeMode`] if the session wraps an external
-    /// tokio runtime.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called from within a tokio async runtime on an Owned-mode session.
+    /// Same as [`open_unordered_stream`](Self::open_unordered_stream).
     #[cfg(not(target_family = "wasm"))]
+    #[deprecated(
+        since = "1.9.0",
+        note = "use `open_unordered_stream`, which does not block and works in every runtime mode"
+    )]
     pub fn download_unordered_stream_blocking(
         &self,
         file_info: XetFileInfo,
         range: Option<Range<u64>>,
     ) -> Result<XetUnorderedDownloadStream, XetError> {
-        let group = self.clone();
-        let download_session = self.inner.download_session.clone();
-        self.task_runtime.bridge_sync("download_unordered_stream_blocking", async move {
-            let (id, stream) = download_session.download_unordered_stream(&file_info, range).await?;
-            let stream_runtime = group.new_stream_runtime()?;
-            Ok(XetUnorderedDownloadStream::new(stream, download_session, id, stream_runtime))
-        })
+        self.open_unordered_stream(file_info, range)
     }
 }
 
@@ -523,7 +505,7 @@ mod tests {
         let file_info = upload_bytes(&session, &endpoint, original, "stream.bin").await.unwrap();
 
         let group = stream_group_async(&session, &endpoint).await;
-        let mut stream = group.download_stream(file_info, None).await.unwrap();
+        let mut stream = group.open_stream(file_info, None).unwrap();
         let mut collected = Vec::new();
         while let Some(chunk) = stream.next().await.unwrap() {
             collected.extend_from_slice(&chunk);
@@ -533,7 +515,7 @@ mod tests {
 
     #[test]
     // Blocking streaming download round-trip: upload, stream, verify content.
-    fn test_download_stream_blocking_round_trip() {
+    fn test_open_stream_blocking_round_trip() {
         let temp = tempdir().unwrap();
         let session = XetSessionBuilder::new().build().unwrap();
         let endpoint = format!("local://{}", temp.path().join("cas").display());
@@ -541,7 +523,7 @@ mod tests {
         let file_info = upload_bytes_blocking(&session, &endpoint, original, "stream.bin").unwrap();
 
         let group = stream_group_sync(&session, &endpoint);
-        let mut stream = group.download_stream_blocking(file_info, None).unwrap();
+        let mut stream = group.open_stream(file_info, None).unwrap();
 
         let mut collected = Vec::new();
         while let Some(chunk) = stream.blocking_next().unwrap() {
@@ -560,7 +542,7 @@ mod tests {
         let file_info = upload_bytes(&session, &endpoint, original, "progress.bin").await.unwrap();
 
         let group = stream_group_async(&session, &endpoint).await;
-        let mut stream = group.download_stream(file_info, None).await.unwrap();
+        let mut stream = group.open_stream(file_info, None).unwrap();
         let initial = stream.progress().unwrap();
         assert_eq!(initial.total_bytes, original.len() as u64);
         assert_eq!(initial.bytes_completed, 0);
@@ -578,7 +560,7 @@ mod tests {
 
     #[test]
     // get_progress() works correctly in blocking mode.
-    fn test_download_stream_blocking_progress_reports_completion() {
+    fn test_open_stream_blocking_progress_reports_completion() {
         let temp = tempdir().unwrap();
         let session = XetSessionBuilder::new().build().unwrap();
         let endpoint = format!("local://{}", temp.path().join("cas").display());
@@ -586,7 +568,7 @@ mod tests {
         let file_info = upload_bytes_blocking(&session, &endpoint, original, "progress.bin").unwrap();
 
         let group = stream_group_sync(&session, &endpoint);
-        let mut stream = group.download_stream_blocking(file_info, None).unwrap();
+        let mut stream = group.open_stream(file_info, None).unwrap();
 
         let mut collected = Vec::new();
         while let Some(chunk) = stream.blocking_next().unwrap() {
@@ -611,14 +593,14 @@ mod tests {
         let info_b = upload_bytes(&session, &endpoint, data_b, "b.bin").await.unwrap();
 
         let group = stream_group_async(&session, &endpoint).await;
-        let mut stream_a = group.download_stream(info_a, None).await.unwrap();
+        let mut stream_a = group.open_stream(info_a, None).unwrap();
         let mut collected_a = Vec::new();
         while let Some(chunk) = stream_a.next().await.unwrap() {
             collected_a.extend_from_slice(&chunk);
         }
         assert_eq!(collected_a, data_a);
 
-        let mut stream_b = group.download_stream(info_b, None).await.unwrap();
+        let mut stream_b = group.open_stream(info_b, None).unwrap();
         let mut collected_b = Vec::new();
         while let Some(chunk) = stream_b.next().await.unwrap() {
             collected_b.extend_from_slice(&chunk);

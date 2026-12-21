@@ -28,6 +28,14 @@ impl XetRuntime {
         tokio_with_wasm::task::spawn_blocking(f)
     }
 
+    pub fn spawn<F>(&self, future: F) -> tokio_with_wasm::task::JoinHandle<F::Output>
+    where
+        F: Future + 'static,
+        F::Output: 'static,
+    {
+        tokio_with_wasm::task::spawn(future)
+    }
+
     pub fn current_if_exists() -> Option<Arc<Self>> {
         None
     }

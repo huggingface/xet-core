@@ -82,7 +82,6 @@ async fn assert_roundtrip_async(session: &XetSession, endpoint: &str, temp: &Tem
         .unwrap();
     group
         .start_download_file(file_info, dest.clone(), FileDownloadOptions::default())
-        .await
         .unwrap();
     group.finish().await.unwrap();
     assert_eq!(fs::read(&dest).unwrap(), data);
@@ -100,7 +99,7 @@ fn assert_roundtrip_sync(session: &XetSession, endpoint: &str, temp: &TempDir, d
         .build_blocking()
         .unwrap();
     group
-        .start_download_file_blocking(file_info, dest.clone(), FileDownloadOptions::default())
+        .start_download_file(file_info, dest.clone(), FileDownloadOptions::default())
         .unwrap();
     group.finish_blocking().unwrap();
     assert_eq!(fs::read(&dest).unwrap(), data);
@@ -141,7 +140,6 @@ async fn assert_upload_from_path_roundtrip_async(
         .unwrap();
     group
         .start_download_file(to_file_info(&file_meta), dest.clone(), FileDownloadOptions::default())
-        .await
         .unwrap();
     group.finish().await.unwrap();
     assert_eq!(fs::read(&dest).unwrap(), data);
@@ -179,7 +177,7 @@ fn assert_upload_from_path_roundtrip_sync(
         .build_blocking()
         .unwrap();
     group
-        .start_download_file_blocking(to_file_info(&file_meta), dest.clone(), FileDownloadOptions::default())
+        .start_download_file(to_file_info(&file_meta), dest.clone(), FileDownloadOptions::default())
         .unwrap();
     group.finish_blocking().unwrap();
     assert_eq!(fs::read(&dest).unwrap(), data);
@@ -327,7 +325,6 @@ async fn async_upload_from_path_roundtrip() {
         .unwrap();
     group
         .start_download_file(file_meta.xet_info.clone(), dest.clone(), FileDownloadOptions::default())
-        .await
         .unwrap();
     group.finish().await.unwrap();
     assert_eq!(fs::read(&dest).unwrap(), data);
@@ -377,7 +374,6 @@ async fn async_multiple_files_in_one_commit() {
         let dest = temp.path().join(format!("out_{i}.bin"));
         group
             .start_download_file(file_meta.xet_info.clone(), dest.clone(), FileDownloadOptions::default())
-            .await
             .unwrap();
         dest_paths.push(dest);
     }
@@ -459,7 +455,6 @@ async fn async_multiple_commits_and_groups() {
         .unwrap();
     group1
         .start_download_file(info_a, dest_a.clone(), FileDownloadOptions::default())
-        .await
         .unwrap();
     group1.finish().await.unwrap();
 
@@ -472,7 +467,6 @@ async fn async_multiple_commits_and_groups() {
         .unwrap();
     group2
         .start_download_file(info_b, dest_b.clone(), FileDownloadOptions::default())
-        .await
         .unwrap();
     group2.finish().await.unwrap();
 
@@ -554,7 +548,6 @@ async fn async_download_unknown_size_roundtrip() {
         .unwrap();
     group
         .start_download_file(hash_only, dest.clone(), FileDownloadOptions::default())
-        .await
         .unwrap();
     let report = group.finish().await.unwrap();
 
@@ -587,7 +580,6 @@ async fn async_download_invalid_hash_fails() {
             temp.path().join("missing.bin"),
             FileDownloadOptions::default(),
         )
-        .await
         .unwrap();
     let err = group.finish().await.unwrap_err();
     assert!(matches!(err, SessionError::TaskError(_)));
@@ -632,11 +624,9 @@ async fn async_upload_from_path_multiple_files() {
         .unwrap();
     group
         .start_download_file(info_a, dest_a.clone(), FileDownloadOptions::default())
-        .await
         .unwrap();
     group
         .start_download_file(info_b, dest_b.clone(), FileDownloadOptions::default())
-        .await
         .unwrap();
     group.finish().await.unwrap();
 
@@ -706,10 +696,10 @@ fn blocking_multiple_files_roundtrip() {
         .build_blocking()
         .unwrap();
     group
-        .start_download_file_blocking(info_a, dest_a.clone(), FileDownloadOptions::default())
+        .start_download_file(info_a, dest_a.clone(), FileDownloadOptions::default())
         .unwrap();
     group
-        .start_download_file_blocking(info_b, dest_b.clone(), FileDownloadOptions::default())
+        .start_download_file(info_b, dest_b.clone(), FileDownloadOptions::default())
         .unwrap();
     group.finish_blocking().unwrap();
 
@@ -787,7 +777,7 @@ fn blocking_multiple_commits_and_groups() {
         .build_blocking()
         .unwrap();
     group1
-        .start_download_file_blocking(info_a, dest_a.clone(), FileDownloadOptions::default())
+        .start_download_file(info_a, dest_a.clone(), FileDownloadOptions::default())
         .unwrap();
     group1.finish_blocking().unwrap();
     assert_eq!(fs::read(&dest_a).unwrap(), b"blocking commit A");
@@ -800,7 +790,7 @@ fn blocking_multiple_commits_and_groups() {
         .build_blocking()
         .unwrap();
     group2
-        .start_download_file_blocking(info_b, dest_b.clone(), FileDownloadOptions::default())
+        .start_download_file(info_b, dest_b.clone(), FileDownloadOptions::default())
         .unwrap();
     group2.finish_blocking().unwrap();
     assert_eq!(fs::read(&dest_b).unwrap(), b"blocking commit B");
@@ -873,7 +863,6 @@ fn bridge_multiple_files() {
                 let dest = temp.path().join(format!("{tag}_out_{index}.bin"));
                 group
                     .start_download_file(info, dest.clone(), FileDownloadOptions::default())
-                    .await
                     .unwrap();
                 outputs.push(dest);
             }
@@ -985,11 +974,9 @@ fn deficient_tokio_no_drivers_multiple_files() {
             .unwrap();
         group
             .start_download_file(info_a, dest_a.clone(), FileDownloadOptions::default())
-            .await
             .unwrap();
         group
             .start_download_file(info_b, dest_b.clone(), FileDownloadOptions::default())
-            .await
             .unwrap();
         group.finish().await.unwrap();
 
@@ -1167,7 +1154,6 @@ async fn async_abort_rejects_download_on_existing_group() {
             PathBuf::from("dest.bin"),
             FileDownloadOptions::default(),
         )
-        .await
         .err()
         .unwrap();
     assert!(matches!(err, SessionError::UserCancelled(_)));
@@ -1212,7 +1198,6 @@ async fn async_separate_sessions_are_isolated() {
         .unwrap();
     group
         .start_download_file(info1, temp2.path().join("cross.bin"), FileDownloadOptions::default())
-        .await
         .unwrap();
     assert!(group.finish().await.is_err());
 }
@@ -1263,7 +1248,7 @@ async fn async_stream_roundtrip() {
     let file_info = upload_bytes_async(&session, &endpoint, data, "stream.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_stream(file_info, None).await.unwrap();
+    let mut stream = group.open_stream(file_info, None).unwrap();
     assert_eq!(collect_stream(&mut stream).await, data);
 }
 
@@ -1276,7 +1261,7 @@ async fn async_stream_large_file() {
     let file_info = upload_bytes_async(&session, &endpoint, &data, "large_stream.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_stream(file_info, None).await.unwrap();
+    let mut stream = group.open_stream(file_info, None).unwrap();
     assert_eq!(collect_stream(&mut stream).await, data);
 }
 
@@ -1289,7 +1274,7 @@ async fn async_stream_progress_tracking() {
     let file_info = upload_bytes_async(&session, &endpoint, data, "progress_stream.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_stream(file_info, None).await.unwrap();
+    let mut stream = group.open_stream(file_info, None).unwrap();
 
     let initial = stream.progress().unwrap();
     assert_eq!(initial.total_bytes, data.len() as u64);
@@ -1314,10 +1299,10 @@ async fn async_stream_multiple_sequential() {
     let info_b = upload_bytes_async(&session, &endpoint, data_b, "seq_b.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream_a = group.download_stream(info_a, None).await.unwrap();
+    let mut stream_a = group.open_stream(info_a, None).unwrap();
     assert_eq!(collect_stream(&mut stream_a).await, data_a);
 
-    let mut stream_b = group.download_stream(info_b, None).await.unwrap();
+    let mut stream_b = group.open_stream(info_b, None).unwrap();
     assert_eq!(collect_stream(&mut stream_b).await, data_b);
 }
 
@@ -1330,7 +1315,7 @@ async fn async_stream_cancel_before_consuming() {
     let file_info = upload_bytes_async(&session, &endpoint, data, "cancel_stream.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_stream(file_info, None).await.unwrap();
+    let mut stream = group.open_stream(file_info, None).unwrap();
     stream.cancel();
     assert!(stream.next().await.unwrap().is_none());
 }
@@ -1358,7 +1343,7 @@ async fn async_stream_abort_cancels_active_stream() {
         .build()
         .await
         .unwrap();
-    let mut stream = group.download_stream(file_info, None).await.unwrap();
+    let mut stream = group.open_stream(file_info, None).unwrap();
     session.abort().unwrap();
 
     let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
@@ -1378,7 +1363,7 @@ fn blocking_stream_roundtrip() {
     let file_info = upload_bytes_sync(&session, &endpoint, data, "stream.bin");
 
     let group = sync_stream_group(&session, &endpoint);
-    let mut stream = group.download_stream_blocking(file_info, None).unwrap();
+    let mut stream = group.open_stream(file_info, None).unwrap();
     assert_eq!(collect_stream_blocking(&mut stream), data);
 }
 
@@ -1391,7 +1376,7 @@ fn blocking_stream_large_file() {
     let file_info = upload_bytes_sync(&session, &endpoint, &data, "large_stream.bin");
 
     let group = sync_stream_group(&session, &endpoint);
-    let mut stream = group.download_stream_blocking(file_info, None).unwrap();
+    let mut stream = group.open_stream(file_info, None).unwrap();
     assert_eq!(collect_stream_blocking(&mut stream), data);
 }
 
@@ -1404,7 +1389,7 @@ fn blocking_stream_progress_tracking() {
     let file_info = upload_bytes_sync(&session, &endpoint, data, "progress_stream.bin");
 
     let group = sync_stream_group(&session, &endpoint);
-    let mut stream = group.download_stream_blocking(file_info, None).unwrap();
+    let mut stream = group.open_stream(file_info, None).unwrap();
     let _ = collect_stream_blocking(&mut stream);
 
     let final_progress = stream.progress().unwrap();
@@ -1424,10 +1409,10 @@ fn blocking_stream_multiple_sequential() {
     let info_b = upload_bytes_sync(&session, &endpoint, data_b, "seq_b.bin");
 
     let group = sync_stream_group(&session, &endpoint);
-    let mut stream_a = group.download_stream_blocking(info_a, None).unwrap();
+    let mut stream_a = group.open_stream(info_a, None).unwrap();
     assert_eq!(collect_stream_blocking(&mut stream_a), data_a);
 
-    let mut stream_b = group.download_stream_blocking(info_b, None).unwrap();
+    let mut stream_b = group.open_stream(info_b, None).unwrap();
     assert_eq!(collect_stream_blocking(&mut stream_b), data_b);
 }
 
@@ -1439,21 +1424,50 @@ fn blocking_stream_aborted_session() {
     assert!(matches!(result, Err(SessionError::UserCancelled(_))));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn external_mode_blocking_stream_returns_wrong_mode() {
+// The session is built inside `rt`, so it runs in External mode. open_stream only spawns on the session's
+// runtime, so it works from a thread without a tokio context.
+#[test]
+fn external_mode_open_stream_from_thread_without_tokio_context() {
+    let temp = tempdir().unwrap();
+    let endpoint = local_endpoint(&temp);
+    let data = b"open_stream from a thread without a tokio context";
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (_session, file_info, group) = rt.block_on(async {
+        let session = XetSessionBuilder::new().build().unwrap();
+        let file_info = upload_bytes_async(&session, &endpoint, data, "no_ctx_stream.bin").await;
+        let group = async_stream_group(&session, &endpoint).await;
+        (session, file_info, group)
+    });
+
+    let received = std::thread::scope(|s| {
+        s.spawn(|| {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            let mut stream = group.open_stream(file_info, None).unwrap();
+            collect_stream_blocking(&mut stream)
+        })
+        .join()
+        .unwrap()
+    });
+    assert_eq!(received, data);
+}
+
+// open_stream never blocks on the session runtime, so an Owned-mode session can open a stream from inside
+// another tokio runtime.
+#[test]
+fn owned_mode_open_stream_inside_foreign_tokio_runtime() {
     let temp = tempdir().unwrap();
     let session = XetSessionBuilder::new().build().unwrap();
-    let endpoint = format!("local://{}", temp.path().join("cas").display());
-    let group = async_stream_group(&session, &endpoint).await;
-    let result = group.download_stream_blocking(
-        XetFileInfo {
-            hash: "abc".to_string(),
-            file_size: Some(1),
-            sha256: None,
-        },
-        None,
-    );
-    assert!(matches!(result, Err(SessionError::WrongRuntimeMode(_))));
+    let endpoint = local_endpoint(&temp);
+    let data = b"open_stream inside a foreign tokio runtime";
+    let file_info = upload_bytes_sync(&session, &endpoint, data, "foreign_rt_stream.bin");
+    let group = sync_stream_group(&session, &endpoint);
+
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let received = rt.block_on(async {
+        let mut stream = group.open_stream(file_info, None).unwrap();
+        collect_stream(&mut stream).await
+    });
+    assert_eq!(received, data);
 }
 
 #[test]
@@ -1469,7 +1483,7 @@ fn bridge_stream_roundtrip() {
                 upload_bytes_async(&session, &endpoint, payload.as_bytes(), &format!("{tag}_stream.bin")).await;
 
             let group = async_stream_group(&session, &endpoint).await;
-            let mut stream = group.download_stream(file_info, None).await.unwrap();
+            let mut stream = group.open_stream(file_info, None).unwrap();
             assert_eq!(collect_stream(&mut stream).await, payload.as_bytes());
         })
     });
@@ -1488,7 +1502,7 @@ fn deficient_tokio_stream_roundtrip() {
                 upload_bytes_async(&session, &endpoint, payload.as_bytes(), &format!("{label}_stream.bin")).await;
 
             let group = async_stream_group(&session, &endpoint).await;
-            let mut stream = group.download_stream(file_info, None).await.unwrap();
+            let mut stream = group.open_stream(file_info, None).unwrap();
             assert_eq!(collect_stream(&mut stream).await, payload.as_bytes());
         });
     }
@@ -1506,7 +1520,7 @@ fn blocking_stream_in_non_tokio_executor() {
             let file_info = upload_bytes_sync(&session, &endpoint, payload.as_bytes(), &format!("{tag}_stream.bin"));
 
             let group = sync_stream_group(&session, &endpoint);
-            let mut stream = group.download_stream_blocking(file_info, None).unwrap();
+            let mut stream = group.open_stream(file_info, None).unwrap();
             assert_eq!(collect_stream_blocking(&mut stream), payload.as_bytes());
         })
     });
@@ -1547,7 +1561,7 @@ async fn async_unordered_stream_roundtrip() {
     let file_info = upload_bytes_async(&session, &endpoint, data, "unordered.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_unordered_stream(file_info, None).await.unwrap();
+    let mut stream = group.open_unordered_stream(file_info, None).unwrap();
     assert_eq!(collect_unordered_stream(&mut stream, data.len()).await, data);
 }
 
@@ -1560,7 +1574,7 @@ async fn async_unordered_stream_large_file() {
     let file_info = upload_bytes_async(&session, &endpoint, &data, "large_unordered.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_unordered_stream(file_info, None).await.unwrap();
+    let mut stream = group.open_unordered_stream(file_info, None).unwrap();
     assert_eq!(collect_unordered_stream(&mut stream, data.len()).await, data);
 }
 
@@ -1573,7 +1587,7 @@ async fn async_unordered_stream_progress_tracking() {
     let file_info = upload_bytes_async(&session, &endpoint, data, "progress_unordered.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_unordered_stream(file_info, None).await.unwrap();
+    let mut stream = group.open_unordered_stream(file_info, None).unwrap();
 
     let initial = stream.progress().unwrap();
     assert_eq!(initial.total_bytes, data.len() as u64);
@@ -1595,7 +1609,7 @@ async fn async_unordered_stream_cancel_before_consuming() {
     let file_info = upload_bytes_async(&session, &endpoint, data, "cancel_unordered.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_unordered_stream(file_info, None).await.unwrap();
+    let mut stream = group.open_unordered_stream(file_info, None).unwrap();
     stream.cancel();
     assert!(stream.next().await.unwrap().is_none());
 }
@@ -1623,7 +1637,7 @@ async fn async_unordered_stream_abort_cancels_active_stream() {
         .build()
         .await
         .unwrap();
-    let mut stream = group.download_unordered_stream(file_info, None).await.unwrap();
+    let mut stream = group.open_unordered_stream(file_info, None).unwrap();
     session.abort().unwrap();
 
     let first = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
@@ -1643,7 +1657,7 @@ fn blocking_unordered_stream_roundtrip() {
     let file_info = upload_bytes_sync(&session, &endpoint, data, "unordered.bin");
 
     let group = sync_stream_group(&session, &endpoint);
-    let mut stream = group.download_unordered_stream_blocking(file_info, None).unwrap();
+    let mut stream = group.open_unordered_stream(file_info, None).unwrap();
     assert_eq!(collect_unordered_stream_blocking(&mut stream, data.len()), data);
 }
 
@@ -1656,7 +1670,7 @@ fn blocking_unordered_stream_large_file() {
     let file_info = upload_bytes_sync(&session, &endpoint, &data, "large_unordered.bin");
 
     let group = sync_stream_group(&session, &endpoint);
-    let mut stream = group.download_unordered_stream_blocking(file_info, None).unwrap();
+    let mut stream = group.open_unordered_stream(file_info, None).unwrap();
     assert_eq!(collect_unordered_stream_blocking(&mut stream, data.len()), data);
 }
 
@@ -1669,7 +1683,7 @@ fn blocking_unordered_stream_progress_tracking() {
     let file_info = upload_bytes_sync(&session, &endpoint, data, "progress_unordered.bin");
 
     let group = sync_stream_group(&session, &endpoint);
-    let mut stream = group.download_unordered_stream_blocking(file_info, None).unwrap();
+    let mut stream = group.open_unordered_stream(file_info, None).unwrap();
     let _ = collect_unordered_stream_blocking(&mut stream, data.len());
 
     let final_progress = stream.progress().unwrap();
@@ -1685,21 +1699,50 @@ fn blocking_unordered_stream_aborted_session() {
     assert!(matches!(result, Err(SessionError::UserCancelled(_))));
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn external_mode_blocking_unordered_stream_returns_wrong_mode() {
+// The session is built inside `rt`, so it runs in External mode. open_unordered_stream only spawns on the session's
+// runtime, so it works from a thread without a tokio context.
+#[test]
+fn external_mode_open_unordered_stream_from_thread_without_tokio_context() {
+    let temp = tempdir().unwrap();
+    let endpoint = local_endpoint(&temp);
+    let data = b"open_unordered_stream from a thread without a tokio context";
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (_session, file_info, group) = rt.block_on(async {
+        let session = XetSessionBuilder::new().build().unwrap();
+        let file_info = upload_bytes_async(&session, &endpoint, data, "no_ctx_unordered.bin").await;
+        let group = async_stream_group(&session, &endpoint).await;
+        (session, file_info, group)
+    });
+
+    let received = std::thread::scope(|s| {
+        s.spawn(|| {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            let mut stream = group.open_unordered_stream(file_info, None).unwrap();
+            collect_unordered_stream_blocking(&mut stream, data.len())
+        })
+        .join()
+        .unwrap()
+    });
+    assert_eq!(received, data);
+}
+
+// open_unordered_stream never blocks on the session runtime, so an Owned-mode session can open a stream from inside
+// another tokio runtime.
+#[test]
+fn owned_mode_open_unordered_stream_inside_foreign_tokio_runtime() {
     let temp = tempdir().unwrap();
     let session = XetSessionBuilder::new().build().unwrap();
-    let endpoint = format!("local://{}", temp.path().join("cas").display());
-    let group = async_stream_group(&session, &endpoint).await;
-    let result = group.download_unordered_stream_blocking(
-        XetFileInfo {
-            hash: "abc".to_string(),
-            file_size: Some(1),
-            sha256: None,
-        },
-        None,
-    );
-    assert!(matches!(result, Err(SessionError::WrongRuntimeMode(_))));
+    let endpoint = local_endpoint(&temp);
+    let data = b"open_unordered_stream inside a foreign tokio runtime";
+    let file_info = upload_bytes_sync(&session, &endpoint, data, "foreign_rt_unordered.bin");
+    let group = sync_stream_group(&session, &endpoint);
+
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let received = rt.block_on(async {
+        let mut stream = group.open_unordered_stream(file_info, None).unwrap();
+        collect_unordered_stream(&mut stream, data.len()).await
+    });
+    assert_eq!(received, data);
 }
 
 #[test]
@@ -1715,7 +1758,7 @@ fn bridge_unordered_stream_roundtrip() {
                 upload_bytes_async(&session, &endpoint, payload.as_bytes(), &format!("{tag}_unordered.bin")).await;
 
             let group = async_stream_group(&session, &endpoint).await;
-            let mut stream = group.download_unordered_stream(file_info, None).await.unwrap();
+            let mut stream = group.open_unordered_stream(file_info, None).unwrap();
             assert_eq!(collect_unordered_stream(&mut stream, payload.len()).await, payload.as_bytes());
         })
     });
@@ -1734,7 +1777,7 @@ fn deficient_tokio_unordered_stream_roundtrip() {
                 upload_bytes_async(&session, &endpoint, payload.as_bytes(), &format!("{label}_unordered.bin")).await;
 
             let group = async_stream_group(&session, &endpoint).await;
-            let mut stream = group.download_unordered_stream(file_info, None).await.unwrap();
+            let mut stream = group.open_unordered_stream(file_info, None).unwrap();
             assert_eq!(collect_unordered_stream(&mut stream, payload.len()).await, payload.as_bytes());
         });
     }
@@ -1752,7 +1795,7 @@ fn blocking_unordered_stream_in_non_tokio_executor() {
             let file_info = upload_bytes_sync(&session, &endpoint, payload.as_bytes(), &format!("{tag}_unordered.bin"));
 
             let group = sync_stream_group(&session, &endpoint);
-            let mut stream = group.download_unordered_stream_blocking(file_info, None).unwrap();
+            let mut stream = group.open_unordered_stream(file_info, None).unwrap();
             assert_eq!(collect_unordered_stream_blocking(&mut stream, payload.len()), payload.as_bytes());
         })
     });
@@ -1778,7 +1821,7 @@ async fn async_stream_range_middle() {
     let file_info = upload_bytes_async(&session, &endpoint, RANGE_TEST_DATA, "range.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_stream(file_info, Some(64..192)).await.unwrap();
+    let mut stream = group.open_stream(file_info, Some(64..192)).unwrap();
     assert_eq!(collect_stream(&mut stream).await, &RANGE_TEST_DATA[64..192]);
 }
 
@@ -1790,7 +1833,7 @@ async fn async_stream_range_from_start() {
     let file_info = upload_bytes_async(&session, &endpoint, RANGE_TEST_DATA, "range_start.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_stream(file_info, Some(0..100)).await.unwrap();
+    let mut stream = group.open_stream(file_info, Some(0..100)).unwrap();
     assert_eq!(collect_stream(&mut stream).await, &RANGE_TEST_DATA[..100]);
 }
 
@@ -1802,7 +1845,7 @@ async fn async_stream_range_to_end() {
     let file_info = upload_bytes_async(&session, &endpoint, RANGE_TEST_DATA, "range_end.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_stream(file_info, Some(200..256)).await.unwrap();
+    let mut stream = group.open_stream(file_info, Some(200..256)).unwrap();
     assert_eq!(collect_stream(&mut stream).await, &RANGE_TEST_DATA[200..]);
 }
 
@@ -1814,7 +1857,7 @@ async fn async_stream_range_full() {
     let file_info = upload_bytes_async(&session, &endpoint, RANGE_TEST_DATA, "range_full.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_stream(file_info, Some(0..256)).await.unwrap();
+    let mut stream = group.open_stream(file_info, Some(0..256)).unwrap();
     assert_eq!(collect_stream(&mut stream).await, RANGE_TEST_DATA.as_slice());
 }
 
@@ -1826,7 +1869,7 @@ async fn async_stream_range_progress() {
     let file_info = upload_bytes_async(&session, &endpoint, RANGE_TEST_DATA, "range_progress.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_stream(file_info, Some(50..150)).await.unwrap();
+    let mut stream = group.open_stream(file_info, Some(50..150)).unwrap();
 
     let initial = stream.progress().unwrap();
     assert_eq!(initial.total_bytes, 100);
@@ -1847,7 +1890,7 @@ fn blocking_stream_range_middle() {
     let file_info = upload_bytes_sync(&session, &endpoint, RANGE_TEST_DATA, "range.bin");
 
     let group = sync_stream_group(&session, &endpoint);
-    let mut stream = group.download_stream_blocking(file_info, Some(64..192)).unwrap();
+    let mut stream = group.open_stream(file_info, Some(64..192)).unwrap();
     assert_eq!(collect_stream_blocking(&mut stream), &RANGE_TEST_DATA[64..192]);
 }
 
@@ -1859,7 +1902,7 @@ fn blocking_stream_range_progress() {
     let file_info = upload_bytes_sync(&session, &endpoint, RANGE_TEST_DATA, "range_progress.bin");
 
     let group = sync_stream_group(&session, &endpoint);
-    let mut stream = group.download_stream_blocking(file_info, Some(10..110)).unwrap();
+    let mut stream = group.open_stream(file_info, Some(10..110)).unwrap();
     let _ = collect_stream_blocking(&mut stream);
 
     let final_progress = stream.progress().unwrap();
@@ -1875,7 +1918,7 @@ async fn async_unordered_stream_range_middle() {
     let file_info = upload_bytes_async(&session, &endpoint, RANGE_TEST_DATA, "unord_range.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_unordered_stream(file_info, Some(64..192)).await.unwrap();
+    let mut stream = group.open_unordered_stream(file_info, Some(64..192)).unwrap();
     assert_eq!(collect_unordered_stream(&mut stream, 128).await, &RANGE_TEST_DATA[64..192]);
 }
 
@@ -1887,7 +1930,7 @@ async fn async_unordered_stream_range_from_start() {
     let file_info = upload_bytes_async(&session, &endpoint, RANGE_TEST_DATA, "unord_range_start.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_unordered_stream(file_info, Some(0..100)).await.unwrap();
+    let mut stream = group.open_unordered_stream(file_info, Some(0..100)).unwrap();
     assert_eq!(collect_unordered_stream(&mut stream, 100).await, &RANGE_TEST_DATA[..100]);
 }
 
@@ -1899,7 +1942,7 @@ async fn async_unordered_stream_range_to_end() {
     let file_info = upload_bytes_async(&session, &endpoint, RANGE_TEST_DATA, "unord_range_end.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_unordered_stream(file_info, Some(200..256)).await.unwrap();
+    let mut stream = group.open_unordered_stream(file_info, Some(200..256)).unwrap();
     assert_eq!(collect_unordered_stream(&mut stream, 56).await, &RANGE_TEST_DATA[200..]);
 }
 
@@ -1911,7 +1954,7 @@ async fn async_unordered_stream_range_progress() {
     let file_info = upload_bytes_async(&session, &endpoint, RANGE_TEST_DATA, "unord_range_progress.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_unordered_stream(file_info, Some(50..150)).await.unwrap();
+    let mut stream = group.open_unordered_stream(file_info, Some(50..150)).unwrap();
 
     let initial = stream.progress().unwrap();
     assert_eq!(initial.total_bytes, 100);
@@ -1932,7 +1975,7 @@ fn blocking_unordered_stream_range_middle() {
     let file_info = upload_bytes_sync(&session, &endpoint, RANGE_TEST_DATA, "unord_range.bin");
 
     let group = sync_stream_group(&session, &endpoint);
-    let mut stream = group.download_unordered_stream_blocking(file_info, Some(64..192)).unwrap();
+    let mut stream = group.open_unordered_stream(file_info, Some(64..192)).unwrap();
     assert_eq!(collect_unordered_stream_blocking(&mut stream, 128), &RANGE_TEST_DATA[64..192]);
 }
 
@@ -1944,7 +1987,7 @@ fn blocking_unordered_stream_range_progress() {
     let file_info = upload_bytes_sync(&session, &endpoint, RANGE_TEST_DATA, "unord_range_progress.bin");
 
     let group = sync_stream_group(&session, &endpoint);
-    let mut stream = group.download_unordered_stream_blocking(file_info, Some(10..110)).unwrap();
+    let mut stream = group.open_unordered_stream(file_info, Some(10..110)).unwrap();
     let _ = collect_unordered_stream_blocking(&mut stream, 100);
 
     let final_progress = stream.progress().unwrap();
@@ -1964,7 +2007,7 @@ fn bridge_stream_range_roundtrip() {
                 upload_bytes_async(&session, &endpoint, RANGE_TEST_DATA, &format!("{tag}_range_stream.bin")).await;
 
             let group = async_stream_group(&session, &endpoint).await;
-            let mut stream = group.download_stream(file_info, Some(30..200)).await.unwrap();
+            let mut stream = group.open_stream(file_info, Some(30..200)).unwrap();
             assert_eq!(collect_stream(&mut stream).await, &RANGE_TEST_DATA[30..200]);
         })
     });
@@ -1982,7 +2025,7 @@ fn bridge_unordered_stream_range_roundtrip() {
                 upload_bytes_async(&session, &endpoint, RANGE_TEST_DATA, &format!("{tag}_range_unord.bin")).await;
 
             let group = async_stream_group(&session, &endpoint).await;
-            let mut stream = group.download_unordered_stream(file_info, Some(30..200)).await.unwrap();
+            let mut stream = group.open_unordered_stream(file_info, Some(30..200)).unwrap();
             assert_eq!(collect_unordered_stream(&mut stream, 170).await, &RANGE_TEST_DATA[30..200]);
         })
     });
@@ -2000,7 +2043,7 @@ fn deficient_tokio_stream_range_roundtrip() {
                 upload_bytes_async(&session, &endpoint, RANGE_TEST_DATA, &format!("{label}_range_stream.bin")).await;
 
             let group = async_stream_group(&session, &endpoint).await;
-            let mut stream = group.download_stream(file_info, Some(40..180)).await.unwrap();
+            let mut stream = group.open_stream(file_info, Some(40..180)).unwrap();
             assert_eq!(collect_stream(&mut stream).await, &RANGE_TEST_DATA[40..180]);
         });
     }
@@ -2018,7 +2061,7 @@ fn deficient_tokio_unordered_stream_range_roundtrip() {
                 upload_bytes_async(&session, &endpoint, RANGE_TEST_DATA, &format!("{label}_range_unord.bin")).await;
 
             let group = async_stream_group(&session, &endpoint).await;
-            let mut stream = group.download_unordered_stream(file_info, Some(40..180)).await.unwrap();
+            let mut stream = group.open_unordered_stream(file_info, Some(40..180)).unwrap();
             assert_eq!(collect_unordered_stream(&mut stream, 140).await, &RANGE_TEST_DATA[40..180]);
         });
     }
@@ -2035,7 +2078,7 @@ fn blocking_stream_range_in_non_tokio_executor() {
             let file_info = upload_bytes_sync(&session, &endpoint, RANGE_TEST_DATA, &format!("{tag}_range_stream.bin"));
 
             let group = sync_stream_group(&session, &endpoint);
-            let mut stream = group.download_stream_blocking(file_info, Some(20..220)).unwrap();
+            let mut stream = group.open_stream(file_info, Some(20..220)).unwrap();
             assert_eq!(collect_stream_blocking(&mut stream), &RANGE_TEST_DATA[20..220]);
         })
     });
@@ -2052,7 +2095,7 @@ fn blocking_unordered_stream_range_in_non_tokio_executor() {
             let file_info = upload_bytes_sync(&session, &endpoint, RANGE_TEST_DATA, &format!("{tag}_range_unord.bin"));
 
             let group = sync_stream_group(&session, &endpoint);
-            let mut stream = group.download_unordered_stream_blocking(file_info, Some(20..220)).unwrap();
+            let mut stream = group.open_unordered_stream(file_info, Some(20..220)).unwrap();
             assert_eq!(collect_unordered_stream_blocking(&mut stream, 200), &RANGE_TEST_DATA[20..220]);
         })
     });
@@ -2067,7 +2110,7 @@ async fn async_stream_range_large_file() {
     let file_info = upload_bytes_async(&session, &endpoint, &data, "range_large.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_stream(file_info, Some(10000..50000)).await.unwrap();
+    let mut stream = group.open_stream(file_info, Some(10000..50000)).unwrap();
     assert_eq!(collect_stream(&mut stream).await, &data[10000..50000]);
 }
 
@@ -2080,7 +2123,7 @@ async fn async_unordered_stream_range_large_file() {
     let file_info = upload_bytes_async(&session, &endpoint, &data, "range_large_unord.bin").await;
 
     let group = async_stream_group(&session, &endpoint).await;
-    let mut stream = group.download_unordered_stream(file_info, Some(10000..50000)).await.unwrap();
+    let mut stream = group.open_unordered_stream(file_info, Some(10000..50000)).unwrap();
     assert_eq!(collect_unordered_stream(&mut stream, 40000).await, &data[10000..50000]);
 }
 
@@ -2209,7 +2252,7 @@ fn fd_leak_isolate_components() {
                 .unwrap();
             let dest = temp.path().join("leak.out");
             group
-                .start_download_file_blocking(file_info, dest, FileDownloadOptions::default())
+                .start_download_file(file_info, dest, FileDownloadOptions::default())
                 .unwrap();
             group.finish_blocking().unwrap();
         }
@@ -2289,7 +2332,7 @@ fn fd_leak_session_components_breakdown() {
         report_fd_count("breakdown: after download group build");
 
         group
-            .start_download_file_blocking(file_meta.xet_info, dest.clone(), FileDownloadOptions::default())
+            .start_download_file(file_meta.xet_info, dest.clone(), FileDownloadOptions::default())
             .unwrap();
         report_fd_count("breakdown: after download_file");
 

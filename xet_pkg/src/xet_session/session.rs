@@ -327,8 +327,8 @@ impl XetSession {
     /// [`build_blocking`](XetDownloadStreamGroupBuilder::build_blocking) (sync).
     ///
     /// Use the resulting [`XetDownloadStreamGroup`] to create individual streams via
-    /// [`download_stream`](XetDownloadStreamGroup::download_stream) and
-    /// [`download_unordered_stream`](XetDownloadStreamGroup::download_unordered_stream).
+    /// [`open_stream`](XetDownloadStreamGroup::open_stream) and
+    /// [`open_unordered_stream`](XetDownloadStreamGroup::open_unordered_stream).
     ///
     /// Returns `Err(SessionError::UserCancelled)` if the session has been aborted.
     pub fn new_download_stream_group(&self) -> Result<XetDownloadStreamGroupBuilder, SessionError> {
@@ -824,8 +824,7 @@ mod tests {
             .build()
             .await
             .unwrap()
-            .download_stream(file_info, None)
-            .await
+            .open_stream(file_info, None)
             .unwrap();
         let mut collected = Vec::new();
         while let Some(chunk) = stream.next().await.unwrap() {
@@ -836,7 +835,7 @@ mod tests {
 
     #[test]
     // Blocking streaming download round-trip: upload, stream, verify content.
-    fn test_download_stream_blocking_round_trip() {
+    fn test_open_stream_blocking_round_trip() {
         let temp = tempdir().unwrap();
         let session = XetSessionBuilder::new().build().unwrap();
         let endpoint = format!("local://{}", temp.path().join("cas").display());
@@ -849,7 +848,7 @@ mod tests {
             .with_endpoint(&endpoint)
             .build_blocking()
             .unwrap()
-            .download_stream_blocking(file_info, None)
+            .open_stream(file_info, None)
             .unwrap();
 
         let mut collected = Vec::new();
@@ -875,8 +874,7 @@ mod tests {
             .build()
             .await
             .unwrap()
-            .download_stream(file_info, None)
-            .await
+            .open_stream(file_info, None)
             .unwrap();
         let initial = stream.progress().unwrap();
         assert_eq!(initial.total_bytes, original.len() as u64);
@@ -895,7 +893,7 @@ mod tests {
 
     #[test]
     // progress() works correctly in blocking mode.
-    fn test_download_stream_blocking_progress_reports_completion() {
+    fn test_open_stream_blocking_progress_reports_completion() {
         let temp = tempdir().unwrap();
         let session = XetSessionBuilder::new().build().unwrap();
         let endpoint = format!("local://{}", temp.path().join("cas").display());
@@ -908,7 +906,7 @@ mod tests {
             .with_endpoint(&endpoint)
             .build_blocking()
             .unwrap()
-            .download_stream_blocking(file_info, None)
+            .open_stream(file_info, None)
             .unwrap();
 
         let mut collected = Vec::new();
@@ -941,14 +939,14 @@ mod tests {
             .await
             .unwrap();
 
-        let mut stream_a = group.download_stream(info_a, None).await.unwrap();
+        let mut stream_a = group.open_stream(info_a, None).unwrap();
         let mut collected_a = Vec::new();
         while let Some(chunk) = stream_a.next().await.unwrap() {
             collected_a.extend_from_slice(&chunk);
         }
         assert_eq!(collected_a, data_a);
 
-        let mut stream_b = group.download_stream(info_b, None).await.unwrap();
+        let mut stream_b = group.open_stream(info_b, None).unwrap();
         let mut collected_b = Vec::new();
         while let Some(chunk) = stream_b.next().await.unwrap() {
             collected_b.extend_from_slice(&chunk);
