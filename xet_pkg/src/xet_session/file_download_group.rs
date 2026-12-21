@@ -476,9 +476,7 @@ mod tests {
 
     async fn upload_bytes(session: &XetSession, endpoint: &str, data: &[u8], name: &str) -> Result<XetFileInfo> {
         let commit = session.new_upload_commit()?.with_endpoint(endpoint).build().await?;
-        let _handle = commit
-            .upload_bytes(data.to_vec(), Sha256Policy::Compute, Some(name.into()))
-            .await?;
+        let _handle = commit.start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some(name.into()))?;
         let results = commit.commit().await?;
         let meta = results.uploads.into_values().next().expect("one uploaded file");
         Ok(meta.xet_info)
@@ -793,12 +791,10 @@ mod tests {
                 .await
                 .unwrap();
             let _handle_a = commit
-                .upload_bytes(data_a.to_vec(), Sha256Policy::Compute, Some("a.bin".into()))
-                .await
+                .start_upload_bytes(data_a.to_vec(), Sha256Policy::Compute, Some("a.bin".into()))
                 .unwrap();
             let _handle_b = commit
-                .upload_bytes(data_b.to_vec(), Sha256Policy::Compute, Some("b.bin".into()))
-                .await
+                .start_upload_bytes(data_b.to_vec(), Sha256Policy::Compute, Some("b.bin".into()))
                 .unwrap();
             let results = commit.commit().await.unwrap();
             assert_eq!(results.uploads.len(), 2);
@@ -996,8 +992,7 @@ mod tests {
                     .await
                     .unwrap();
                 let _handle = commit
-                    .upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("test.bin".into()))
-                    .await
+                    .start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("test.bin".into()))
                     .unwrap();
                 let results = commit.commit().await.unwrap();
                 results.uploads.into_values().next().expect("one uploaded file").xet_info
@@ -1039,8 +1034,7 @@ mod tests {
                     .await
                     .unwrap();
                 let _handle = commit
-                    .upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("test.bin".into()))
-                    .await
+                    .start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("test.bin".into()))
                     .unwrap();
                 let results = commit.commit().await.unwrap();
                 results.uploads.into_values().next().expect("one uploaded file").xet_info
@@ -1066,7 +1060,7 @@ mod tests {
 
     fn upload_bytes_blocking(session: &XetSession, endpoint: &str, data: &[u8], name: &str) -> Result<XetFileInfo> {
         let commit = session.new_upload_commit()?.with_endpoint(endpoint).build_blocking()?;
-        let _handle = commit.upload_bytes_blocking(data.to_vec(), Sha256Policy::Compute, Some(name.into()))?;
+        let _handle = commit.start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some(name.into()))?;
         let results = commit.commit_blocking()?;
         let meta = results.uploads.into_values().next().expect("one uploaded file");
         Ok(meta.xet_info)
@@ -1100,10 +1094,8 @@ mod tests {
 
         let (file_a_info, file_b_info) = {
             let commit = session.new_upload_commit()?.with_endpoint(&endpoint).build_blocking()?;
-            let _handle_a =
-                commit.upload_bytes_blocking(data_a.to_vec(), Sha256Policy::Compute, Some("a.bin".into()))?;
-            let _handle_b =
-                commit.upload_bytes_blocking(data_b.to_vec(), Sha256Policy::Compute, Some("b.bin".into()))?;
+            let _handle_a = commit.start_upload_bytes(data_a.to_vec(), Sha256Policy::Compute, Some("a.bin".into()))?;
+            let _handle_b = commit.start_upload_bytes(data_b.to_vec(), Sha256Policy::Compute, Some("b.bin".into()))?;
             let results = commit.commit_blocking()?;
             assert_eq!(results.uploads.len(), 2);
             let mut metas: Vec<_> = results.uploads.into_values().collect();

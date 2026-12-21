@@ -28,8 +28,8 @@ pub(super) struct XetFileUploadInner {
 
 /// Handle for a background file-upload task within an [`XetUploadCommit`].
 ///
-/// Returned by [`XetUploadCommit::upload_from_path`] and
-/// [`XetUploadCommit::upload_bytes`]. Use [`finalize_ingestion`](Self::finalize_ingestion)
+/// Returned by [`XetUploadCommit::start_upload_file`] and
+/// [`XetUploadCommit::start_upload_bytes`]. Use [`finalize_ingestion`](Self::finalize_ingestion)
 /// to wait for ingestion completion.
 ///
 /// Important: ingestion completion means the file has been chunked/deduplicated.

@@ -45,8 +45,7 @@ async fn upload_bytes_async(session: &XetSession, endpoint: &str, data: &[u8], n
         .await
         .unwrap();
     let handle = commit
-        .upload_bytes(data.to_vec(), Sha256Policy::Compute, Some(name.into()))
-        .await
+        .start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some(name.into()))
         .unwrap();
     let file_meta = handle.finalize_ingestion().await.unwrap();
     commit.commit().await.unwrap();
@@ -61,7 +60,7 @@ fn upload_bytes_sync(session: &XetSession, endpoint: &str, data: &[u8], name: &s
         .build_blocking()
         .unwrap();
     let handle = commit
-        .upload_bytes_blocking(data.to_vec(), Sha256Policy::Compute, Some(name.into()))
+        .start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some(name.into()))
         .unwrap();
     let file_meta = handle.finalize_ingestion_blocking().unwrap();
     commit.commit_blocking().unwrap();
@@ -124,7 +123,7 @@ async fn assert_upload_from_path_roundtrip_async(
             .build()
             .await
             .unwrap();
-        let handle = commit.upload_from_path(src, Sha256Policy::Compute).await.unwrap();
+        let handle = commit.start_upload_file(src, Sha256Policy::Compute).unwrap();
         let file_meta = handle.finalize_ingestion().await.unwrap();
         commit.commit().await.unwrap();
         file_meta
@@ -163,7 +162,7 @@ fn assert_upload_from_path_roundtrip_sync(
             .with_endpoint(endpoint)
             .build_blocking()
             .unwrap();
-        let handle = commit.upload_from_path_blocking(src, Sha256Policy::Compute).unwrap();
+        let handle = commit.start_upload_file(src, Sha256Policy::Compute).unwrap();
         let file_meta = handle.finalize_ingestion_blocking().unwrap();
         commit.commit_blocking().unwrap();
         file_meta
@@ -307,7 +306,7 @@ async fn async_upload_from_path_roundtrip() {
             .build()
             .await
             .unwrap();
-        let handle = commit.upload_from_path(src, Sha256Policy::Compute).await.unwrap();
+        let handle = commit.start_upload_file(src, Sha256Policy::Compute).unwrap();
         let file_meta = handle.finalize_ingestion().await.unwrap();
         assert_eq!(file_meta.xet_info.file_size(), Some(data.len() as u64));
         assert!(file_meta.xet_info.sha256().is_some());
@@ -353,8 +352,7 @@ async fn async_multiple_files_in_one_commit() {
         let mut metas = Vec::new();
         for (name, data) in &files {
             let h = commit
-                .upload_bytes(data.to_vec(), Sha256Policy::Compute, Some((*name).into()))
-                .await
+                .start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some((*name).into()))
                 .unwrap();
             metas.push(h.finalize_ingestion().await.unwrap());
         }
@@ -400,16 +398,17 @@ async fn async_sha256_policy_variants() {
         .unwrap();
 
     let h_compute = commit
-        .upload_bytes(b"compute sha".to_vec(), Sha256Policy::Compute, Some("compute.bin".into()))
-        .await
+        .start_upload_bytes(b"compute sha".to_vec(), Sha256Policy::Compute, Some("compute.bin".into()))
         .unwrap();
     let h_provided = commit
-        .upload_bytes(b"provided sha".to_vec(), Sha256Policy::from_hex(&provided_sha256), Some("provided.bin".into()))
-        .await
+        .start_upload_bytes(
+            b"provided sha".to_vec(),
+            Sha256Policy::from_hex(&provided_sha256),
+            Some("provided.bin".into()),
+        )
         .unwrap();
     let h_skip = commit
-        .upload_bytes(b"skip sha".to_vec(), Sha256Policy::Skip, Some("skip.bin".into()))
-        .await
+        .start_upload_bytes(b"skip sha".to_vec(), Sha256Policy::Skip, Some("skip.bin".into()))
         .unwrap();
 
     let m_compute = h_compute.finalize_ingestion().await.unwrap();
@@ -488,8 +487,7 @@ async fn async_task_status_transitions() {
         .await
         .unwrap();
     let handle = commit
-        .upload_bytes(b"status test".to_vec(), Sha256Policy::Compute, Some("status.bin".into()))
-        .await
+        .start_upload_bytes(b"status test".to_vec(), Sha256Policy::Compute, Some("status.bin".into()))
         .unwrap();
 
     assert!(handle.progress().is_some() || handle.try_finish().is_none());
@@ -515,8 +513,7 @@ async fn async_progress_tracking() {
         .await
         .unwrap();
     commit
-        .upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("prog.bin".into()))
-        .await
+        .start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("prog.bin".into()))
         .unwrap();
     let progress_observer = commit.clone();
     commit.commit().await.unwrap();
@@ -605,8 +602,8 @@ async fn async_upload_from_path_multiple_files() {
             .build()
             .await
             .unwrap();
-        let ha = commit.upload_from_path(src_a, Sha256Policy::Compute).await.unwrap();
-        let hb = commit.upload_from_path(src_b, Sha256Policy::Compute).await.unwrap();
+        let ha = commit.start_upload_file(src_a, Sha256Policy::Compute).unwrap();
+        let hb = commit.start_upload_file(src_b, Sha256Policy::Compute).unwrap();
         let info_a = ha.finalize_ingestion().await.unwrap().xet_info;
         let info_b = hb.finalize_ingestion().await.unwrap().xet_info;
         commit.commit().await.unwrap();
@@ -676,10 +673,10 @@ fn blocking_multiple_files_roundtrip() {
             .build_blocking()
             .unwrap();
         let ha = commit
-            .upload_bytes_blocking(data_a.to_vec(), Sha256Policy::Compute, Some("a.bin".into()))
+            .start_upload_bytes(data_a.to_vec(), Sha256Policy::Compute, Some("a.bin".into()))
             .unwrap();
         let hb = commit
-            .upload_bytes_blocking(data_b.to_vec(), Sha256Policy::Compute, Some("b.bin".into()))
+            .start_upload_bytes(data_b.to_vec(), Sha256Policy::Compute, Some("b.bin".into()))
             .unwrap();
         let info_a = ha.finalize_ingestion_blocking().unwrap().xet_info;
         let info_b = hb.finalize_ingestion_blocking().unwrap().xet_info;
@@ -729,7 +726,7 @@ fn blocking_task_status_transitions() {
         .build_blocking()
         .unwrap();
     let handle = commit
-        .upload_bytes_blocking(b"status blocking".to_vec(), Sha256Policy::Compute, Some("status.bin".into()))
+        .start_upload_bytes(b"status blocking".to_vec(), Sha256Policy::Compute, Some("status.bin".into()))
         .unwrap();
     let file_meta = handle.finalize_ingestion_blocking().unwrap();
     assert!(file_meta.xet_info.file_size().is_some());
@@ -750,7 +747,7 @@ fn blocking_progress_tracking() {
         .build_blocking()
         .unwrap();
     commit
-        .upload_bytes_blocking(data.to_vec(), Sha256Policy::Compute, Some("prog.bin".into()))
+        .start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("prog.bin".into()))
         .unwrap();
     let progress_observer = commit.clone();
     commit.commit_blocking().unwrap();
@@ -841,8 +838,7 @@ fn bridge_multiple_files() {
                 let mut metas = Vec::new();
                 for (name, data) in &files {
                     let h = commit
-                        .upload_bytes(data.clone(), Sha256Policy::Compute, Some(name.clone()))
-                        .await
+                        .start_upload_bytes(data.clone(), Sha256Policy::Compute, Some(name.clone()))
                         .unwrap();
                     metas.push(h.finalize_ingestion().await.unwrap());
                 }
@@ -950,12 +946,10 @@ fn deficient_tokio_no_drivers_multiple_files() {
                 .await
                 .unwrap();
             let ha = commit
-                .upload_bytes(b"deficient A".to_vec(), Sha256Policy::Compute, Some("a.bin".into()))
-                .await
+                .start_upload_bytes(b"deficient A".to_vec(), Sha256Policy::Compute, Some("a.bin".into()))
                 .unwrap();
             let hb = commit
-                .upload_bytes(b"deficient B".to_vec(), Sha256Policy::Compute, Some("b.bin".into()))
-                .await
+                .start_upload_bytes(b"deficient B".to_vec(), Sha256Policy::Compute, Some("b.bin".into()))
                 .unwrap();
             let info_a = ha.finalize_ingestion().await.unwrap().xet_info;
             let info_b = hb.finalize_ingestion().await.unwrap().xet_info;
@@ -1132,8 +1126,7 @@ async fn async_abort_rejects_upload_on_existing_commit() {
     let commit = session.new_upload_commit().unwrap().build().await.unwrap();
     session.abort().unwrap();
     let err = commit
-        .upload_bytes(b"after abort".to_vec(), Sha256Policy::Compute, None)
-        .await
+        .start_upload_bytes(b"after abort".to_vec(), Sha256Policy::Compute, None)
         .err()
         .unwrap();
     assert!(matches!(err, SessionError::UserCancelled(_)));
@@ -2175,7 +2168,7 @@ fn fd_leak_isolate_components() {
                 .build_blocking()
                 .unwrap();
             let handle = commit
-                .upload_bytes_blocking(b"leak test".to_vec(), Sha256Policy::Compute, Some("leak.bin".into()))
+                .start_upload_bytes(b"leak test".to_vec(), Sha256Policy::Compute, Some("leak.bin".into()))
                 .unwrap();
             let meta = handle.finalize_ingestion_blocking().unwrap();
             file_info = meta.xet_info;
@@ -2257,7 +2250,7 @@ fn fd_leak_session_components_breakdown() {
         report_fd_count("breakdown: after commit build");
 
         let handle = commit
-            .upload_bytes_blocking(b"breakdown test".to_vec(), Sha256Policy::Compute, Some("bd.bin".into()))
+            .start_upload_bytes(b"breakdown test".to_vec(), Sha256Policy::Compute, Some("bd.bin".into()))
             .unwrap();
         report_fd_count("breakdown: after upload_bytes");
 
