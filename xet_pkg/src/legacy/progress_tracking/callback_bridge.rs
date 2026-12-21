@@ -342,6 +342,8 @@ mod tests {
             total_transfer_bytes_completion_rate: None,
             total_verification_bytes: 0,
             total_verification_bytes_completed: 0,
+            resumed_files_count: 0,
+            resume_fallback_count: 0,
             shard: None,
         }
     }

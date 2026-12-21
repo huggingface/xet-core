@@ -3,8 +3,8 @@ use std::sync::{Arc, RwLock};
 
 use pyo3::prelude::*;
 use xet_pkg::xet_session::{
-    GroupProgressReport, ItemProgressReport, UniqueId, XetDownloadGroupReport, XetFileDownload, XetFileDownloadGroup,
-    XetFileInfo, XetSession, XetTaskState,
+    FileDownloadOptions, GroupProgressReport, ItemProgressReport, UniqueId, XetDownloadGroupReport, XetFileDownload,
+    XetFileDownloadGroup, XetFileInfo, XetSession, XetTaskState,
 };
 
 use crate::background_progress::BackgroundProgress;
@@ -163,21 +163,38 @@ impl PyXetFileDownloadGroup {
     ///   the xet hash and downloads from scratch on a mismatch.
     ///   Without a resume log the file is downloaded in full
     ///
+    /// ``resume_metadata_log_path`` — optional path of the resume log for this download. When
+    ///   None (the default), the log is kept in the session's default location. Parent
+    ///   directories are created automatically. To resume, pass the same path the interrupted
+    ///   download used; concurrent downloads must not share a path. Only read and written when
+    ///   ``resume`` is True, and deleted once the download completes.
+    ///
+    /// ``truncate`` — when True together with ``resume``, discards what an earlier attempt left
+    ///   behind: dest_path is truncated to zero and the resume log is reset, so the file is
+    ///   downloaded in full while still being recorded, and the new attempt can itself be
+    ///   resumed. Has no effect when ``resume`` is False, which always downloads from scratch.
+    ///
     /// Returns immediately with a :class:`XetFileDownload` handle.  Call
     /// :meth:`finish` (or exit the ``with`` block) to wait for completion.
-    #[pyo3(signature = (file_info, dest_path, resume = false))]
+    #[pyo3(signature = (file_info, dest_path, resume = false, resume_metadata_log_path = None, truncate = false))]
     pub fn start_download_file(
         &self,
         py: Python<'_>,
         file_info: XetFileInfo,
         dest_path: String,
         resume: bool,
+        resume_metadata_log_path: Option<std::path::PathBuf>,
+        truncate: bool,
     ) -> PyResult<PyXetFileDownload> {
         let path: std::path::PathBuf = dest_path.into();
+        let mut options = FileDownloadOptions::new().resume(resume).truncate(truncate);
+        if let Some(log_path) = resume_metadata_log_path {
+            options = options.resume_metadata_log_path(log_path);
+        }
         let inner = self.inner.clone();
         let handle = py.detach(|| {
             inner
-                .start_download_file_blocking(file_info, path, resume)
+                .start_download_file_blocking(file_info, path, options)
                 .map_err(convert_xet_error)
         })?;
         if let Some(ref handles) = self.download_handles {

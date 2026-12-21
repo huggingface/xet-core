@@ -175,11 +175,7 @@ fn git_push_runs_git_xet_from_an_existing_hook() -> Result<()> {
     let hook = "#!/bin/sh\ntee \"$(git rev-parse --git-dir)/hook-input\" | git-xet pre-push \"$@\"\n";
     fs::write(hooks.join("pre-push"), hook)?;
     fs::set_permissions(hooks.join("pre-push"), fs::Permissions::from_mode(0o755))?;
-    let (out, _) =
-        run_git_captured_with_input_and_output(repo.path(), "xet", ["install", "--local"])?.wait_with_output()?;
-    // The hook already calls git-xet, so there is nothing to report.
-    let out = String::from_utf8(out)?;
-    assert!(!out.contains("left unchanged"), "{out}");
+    run_git_captured(repo.path(), "xet", ["install", "--local"])?;
     assert_eq!(fs::read_to_string(hooks.join("pre-push"))?, hook);
     fs::write(repo.path().join(".gitattributes"), "* filter=xet -text\n.gitattributes filter=\n")?;
 
@@ -197,7 +193,11 @@ fn git_push_runs_git_xet_from_an_existing_hook() -> Result<()> {
     let mut data = vec![b'a'; 150000];
     data[0] = 0;
     fs::write(repo.path().join("large"), &data)?;
-    run_git_captured(repo.path(), "add", ["large"])?;
+    // Storing the first pointer checks the hook; this one already calls git-xet, so there is nothing to report.
+    let (_, err) = run_git_captured_with_input_and_output(repo.path(), "add", ["large"])?.wait_with_output()?;
+    let err = String::from_utf8(err)?;
+    assert!(!err.contains("left unchanged"), "{err}");
+    assert_eq!(fs::read_to_string(hooks.join("pre-push"))?, hook);
     run_git_captured(repo.path(), "commit", ["-m", "large"])?;
     let error = run_git_captured(repo.path(), "push", [remote_path, "main"])
         .unwrap_err()

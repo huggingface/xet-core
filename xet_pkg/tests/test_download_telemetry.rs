@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use serial_test::serial;
 use tempfile::{TempDir, tempdir};
-use xet::xet_session::{Sha256Policy, XetFileInfo, XetSession, XetSessionBuilder};
+use xet::xet_session::{FileDownloadOptions, Sha256Policy, XetFileInfo, XetSession, XetSessionBuilder};
 use xet_client::cas_client::{LocalTestServer, LocalTestServerBuilder};
 
 /// Starts a simulation CAS server on its own runtime.
@@ -85,7 +85,9 @@ fn finish_blocking_emits_a_download_document() {
         .with_endpoint(endpoint)
         .build_blocking()
         .unwrap();
-    group.start_download_file_blocking(file_info, dest.clone(), false).unwrap();
+    group
+        .start_download_file_blocking(file_info, dest.clone(), FileDownloadOptions::default())
+        .unwrap();
     group.finish_blocking().unwrap();
 
     assert_eq!(fs::read(&dest).unwrap(), data, "the download itself must still work");
@@ -121,7 +123,7 @@ fn finishing_then_dropping_emits_one_document() {
             .build_blocking()
             .unwrap();
         group
-            .start_download_file_blocking(file_info, temp.path().join("g.out"), false)
+            .start_download_file_blocking(file_info, temp.path().join("g.out"), FileDownloadOptions::default())
             .unwrap();
         group.finish_blocking().unwrap();
     }
