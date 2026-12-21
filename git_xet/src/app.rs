@@ -69,35 +69,37 @@ Remove "lfs.concurrenttransfers"."#
 
 #[derive(Args, Debug)]
 struct InstallArg {
-    /// Set the "xet" transfer agent and the number of concurrent LFS transfers in the
-    /// system git config, e.g. /etc/gitconfig instead of the global git config (~/.gitconfig).
+    /// Register the "xet" filter and transfer agent in the system git config, e.g. /etc/gitconfig,
+    /// instead of the global git config (~/.gitconfig).
     #[clap(long)]
     system: bool,
 
-    /// Set the "xet" transfer agent and the number of concurrent LFS transfers in the
-    /// local repository's git config, instead of the global git config (~/.gitconfig).
+    /// Register the "xet" filter and transfer agent in the local repository's git config,
+    /// instead of the global git config (~/.gitconfig).
     #[clap(long)]
     local: bool,
 
-    /// The number of concurrent LFS uploads/downloads. Default 8.
+    /// The number of concurrent LFS uploads/downloads. Written to git-lfs's config section as
+    /// "lfs.concurrenttransfers"; 1 instead sets "lfs.customtransfer.xet.concurrent" to false.
+    /// Default 8, git-lfs's own default.
     #[clap(long)]
     concurrency: Option<u32>,
 }
 
 #[derive(Args, Debug)]
 struct UninstallArg {
-    /// Remove the "xet" transfer agent and the number of concurrent LFS transfers configuration
-    /// from all git config locations, including the system, the global and the local repository.
+    /// Remove the "xet" filter and transfer agent from all git config locations: the system,
+    /// the global and the local repository's.
     #[clap(long)]
     all: bool,
 
-    /// Remove the "xet" transfer agent and the number of concurrent LFS transfers configuration
-    /// from the system git config, e.g. /etc/gitconfig instead of the global git config (~/.gitconfig).
+    /// Remove the "xet" filter and transfer agent from the system git config, e.g. /etc/gitconfig,
+    /// instead of the global git config (~/.gitconfig).
     #[clap(long)]
     system: bool,
 
-    /// Remove the "xet" transfer agent and the number of concurrent LFS transfers configuration
-    /// from the local repository's git config, instead of the global git config (~/.gitconfig).
+    /// Remove the "xet" filter and transfer agent from the local repository's git config, and the
+    /// pre-push hook git-xet installed, instead of the global git config (~/.gitconfig).
     #[clap(long)]
     local: bool,
 }
