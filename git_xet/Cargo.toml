@@ -10,6 +10,7 @@ path = "src/bin/main.rs"
 
 [dependencies]
 git_extension_common = { path = "../git_extension_common" }
+git_xet_v2 = { path = "../git_xet_v2" }
 xet-data = { path = "../xet_data" }
 xet-runtime = { path = "../xet_runtime" }
 xet-client = { path = "../xet_client" }
@@ -31,6 +32,7 @@ tokio = { workspace = true }
 git_extension_common = { path = "../git_extension_common", features = ["test-utils"] }
 serial_test = { workspace = true }
 tempfile = { workspace = true }
+xet-core-structures = { path = "../xet_core_structures" }
 
 [features]
 smoke-test = []

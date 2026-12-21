@@ -1417,13 +1417,40 @@ fn blocking_stream_aborted_session() {
     assert!(matches!(result, Err(SessionError::UserCancelled(_))));
 }
 
-// open_stream never blocks on the session runtime, so an Owned-mode session can open a stream from
-// inside another tokio runtime, where the old download_stream_blocking panicked.
+// The session is built inside `rt`, so it runs in External mode. open_stream only spawns on the session's
+// runtime, so it works from a thread without a tokio context.
+#[test]
+fn external_mode_open_stream_from_thread_without_tokio_context() {
+    let temp = tempdir().unwrap();
+    let endpoint = local_endpoint(&temp);
+    let data = b"open_stream from a thread without a tokio context";
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (_session, file_info, group) = rt.block_on(async {
+        let session = XetSessionBuilder::new().build().unwrap();
+        let file_info = upload_bytes_async(&session, &endpoint, data, "no_ctx_stream.bin").await;
+        let group = async_stream_group(&session, &endpoint).await;
+        (session, file_info, group)
+    });
+
+    let received = std::thread::scope(|s| {
+        s.spawn(|| {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            let mut stream = group.open_stream(file_info, None).unwrap();
+            collect_stream_blocking(&mut stream)
+        })
+        .join()
+        .unwrap()
+    });
+    assert_eq!(received, data);
+}
+
+// open_stream never blocks on the session runtime, so an Owned-mode session can open a stream from inside
+// another tokio runtime.
 #[test]
 fn owned_mode_open_stream_inside_foreign_tokio_runtime() {
     let temp = tempdir().unwrap();
     let session = XetSessionBuilder::new().build().unwrap();
-    let endpoint = format!("local://{}", temp.path().join("cas").display());
+    let endpoint = local_endpoint(&temp);
     let data = b"open_stream inside a foreign tokio runtime";
     let file_info = upload_bytes_sync(&session, &endpoint, data, "foreign_rt_stream.bin");
     let group = sync_stream_group(&session, &endpoint);
@@ -1665,13 +1692,40 @@ fn blocking_unordered_stream_aborted_session() {
     assert!(matches!(result, Err(SessionError::UserCancelled(_))));
 }
 
-// open_unordered_stream never blocks on the session runtime, so an Owned-mode session can open a stream
-// from inside another tokio runtime, where the old download_unordered_stream_blocking panicked.
+// The session is built inside `rt`, so it runs in External mode. open_unordered_stream only spawns on the session's
+// runtime, so it works from a thread without a tokio context.
+#[test]
+fn external_mode_open_unordered_stream_from_thread_without_tokio_context() {
+    let temp = tempdir().unwrap();
+    let endpoint = local_endpoint(&temp);
+    let data = b"open_unordered_stream from a thread without a tokio context";
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let (_session, file_info, group) = rt.block_on(async {
+        let session = XetSessionBuilder::new().build().unwrap();
+        let file_info = upload_bytes_async(&session, &endpoint, data, "no_ctx_unordered.bin").await;
+        let group = async_stream_group(&session, &endpoint).await;
+        (session, file_info, group)
+    });
+
+    let received = std::thread::scope(|s| {
+        s.spawn(|| {
+            assert!(tokio::runtime::Handle::try_current().is_err());
+            let mut stream = group.open_unordered_stream(file_info, None).unwrap();
+            collect_unordered_stream_blocking(&mut stream, data.len())
+        })
+        .join()
+        .unwrap()
+    });
+    assert_eq!(received, data);
+}
+
+// open_unordered_stream never blocks on the session runtime, so an Owned-mode session can open a stream from inside
+// another tokio runtime.
 #[test]
 fn owned_mode_open_unordered_stream_inside_foreign_tokio_runtime() {
     let temp = tempdir().unwrap();
     let session = XetSessionBuilder::new().build().unwrap();
-    let endpoint = format!("local://{}", temp.path().join("cas").display());
+    let endpoint = local_endpoint(&temp);
     let data = b"open_unordered_stream inside a foreign tokio runtime";
     let file_info = upload_bytes_sync(&session, &endpoint, data, "foreign_rt_unordered.bin");
     let group = sync_stream_group(&session, &endpoint);

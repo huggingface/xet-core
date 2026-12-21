@@ -5,7 +5,7 @@ use xet_runtime::core::XetContext;
 use xet_runtime::utils::UniqueId;
 
 use crate::auth::resolve_credential;
-use crate::constants::GIT_HF_PROGRAM;
+use crate::constants::GIT_XET_PROGRAM;
 use crate::fetch::{FetchSummary, fetch_files, pointers_at};
 use crate::file_cache::FileCache;
 use crate::{GitXetError, Result, XetPointer, cas_token};
@@ -20,13 +20,13 @@ pub(super) fn run(remote: Option<&str>, revision: &str) -> Result<()> {
     let total = pointers.len();
     let missing: Vec<_> = pointers.into_iter().filter(|pointer| !cache.contains(pointer)).collect();
     if missing.is_empty() {
-        eprintln!("{GIT_HF_PROGRAM}: all {total} Xet files in {revision} are cached");
+        eprintln!("{GIT_XET_PROGRAM}: all {total} Xet files in {revision} are cached");
         return Ok(());
     }
 
     let summary = download(&repo, remote, &cache, missing)?;
     eprintln!(
-        "{GIT_HF_PROGRAM}: fetched {} Xet files ({} bytes); {} were already cached",
+        "{GIT_XET_PROGRAM}: fetched {} Xet files ({} bytes); {} were already cached",
         summary.files,
         summary.bytes,
         total - summary.files

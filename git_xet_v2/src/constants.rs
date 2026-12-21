@@ -1,6 +1,6 @@
-pub const GIT_HF_PROGRAM: &str = "git-hf";
+pub const GIT_XET_PROGRAM: &str = "git-xet";
 
-/// Environment variable naming the file in which `git hf clone` collects where the filter ran, so it
+/// Environment variable naming the file in which `git xet clone` collects where the filter ran, so it
 /// learns the new worktree's location from the filter Git starts for its checkout.
 pub const CLONE_REPORT_ENV: &str = "GIT_XET_CLONE_REPORT";
 

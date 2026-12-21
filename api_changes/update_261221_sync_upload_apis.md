@@ -10,7 +10,7 @@ anything. They were `async` (with `_blocking` twins that block on the runtime) f
 now plain synchronous methods. One method serves async and sync callers, works in Owned and External
 runtime mode, and can be called from inside any async runtime or executor. This follows the same
 change to the download APIs in
-[update_261216_sync_stream_and_queue_apis.md](update_261216_sync_stream_and_queue_apis.md).
+[update_261216_sync_download_apis.md](update_261216_sync_download_apis.md).
 
 ## `hf-xet`: `XetUploadCommit`
 
@@ -60,7 +60,10 @@ call the new synchronous methods.
 ## `hf_xet_wasm`
 
 `XetUploadCommit.uploadStream` returns `XetStreamUpload` instead of `Promise<XetStreamUpload>`.
-Existing `await commit.uploadStream(...)` calls keep working. `uploadBytes` stays async.
+Call it without `await`. Existing `await commit.uploadStream(...)` calls still get the stream, since
+awaiting a non-promise value returns it unchanged. Code that chains `.then()` / `.catch()` on the
+result must change: `.then` is not defined on the stream, and errors are thrown synchronously, so
+catch them with `try` / `catch`. `uploadBytes` stays async.
 
 ## `xet-data`: changed in place, no deprecation period
 

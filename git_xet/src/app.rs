@@ -1,9 +1,10 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::{ArgAction, Args, Parser, Subcommand};
+use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 use xet_agent::XetAgent;
 
-use crate::constants::{CURRENT_VERSION, GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM};
+use crate::constants::{CURRENT_VERSION, GIT_XET_PROGRAM};
 use crate::errors::Result;
 use crate::lfs_agent_protocol::lfs_protocol_loop;
 
@@ -14,34 +15,51 @@ mod xet_agent;
 #[derive(Subcommand, Debug)]
 #[non_exhaustive]
 enum Command {
-    /// Install this program as a LFS custom transfer agent.
-    #[clap(long_about = r#"Perform the following action to register Git-Xet:
+    /// Register git-xet as the "xet" Git filter and as a Git LFS custom transfer agent.
+    #[clap(
+        long_about = r#"Perform the following actions to register Git-Xet in the global Git config, or
+the config selected by "--system" or "--local":
 
-Set up the "xet" transfer agent under the name "lfs.customtransfer.xet" in
-global Git config with the below values
+Set up the required "xet" process filter under "filter.xet" with the below
+values
+    process = git-xet filter-process --smudge-passthrough
+    required = true
+
+Set up the "xet" transfer agent under the name "lfs.customtransfer.xet" with
+the below values
     path = git-xet
     args = transfer
     concurrent = <according to value from option "--concurrency" (default true)>
 
-If "--concurrency" is specified, set "lfs.concurrenttransfers" in the global
-Git config to this number."#)]
+If "--concurrency" is specified, set "lfs.concurrenttransfers" to this number."#
+    )]
     Install(InstallArg),
 
-    /// Remove the custom transfer agent configuration for this program.
-    #[clap(long_about = r#"Perform the following action to unregister Git-Xet:
+    /// Remove git-xet's "xet" Git filter and Git LFS custom transfer agent configuration.
+    #[clap(
+        long_about = r#"Perform the following actions to unregister Git-Xet from the global Git config,
+or the config selected by "--system", "--local" or "--all":
 
-Remove "lfs.customtransfer.xet" entirely from the global Git config.
+Remove "filter.xet" entirely. With "--local", also remove the pre-push hook
+git-xet installed.
 
-Remove "lfs.concurrenttransfers" from the global Git config."#)]
+Remove "lfs.customtransfer.xet" entirely.
+
+Remove "lfs.concurrenttransfers"."#
+    )]
     Uninstall(UninstallArg),
 
     /// Run this program as a LFS custom transfer agent. This is not meant
     /// to be used directly by users, but instead to be invoked by git-lfs.
+    #[command(hide = true)]
     Transfer,
 
     /// Start tracking the given patterns(s) through Git LFS. This directly
     /// calls the "git lfs track" command with the following options and args.
     Track(TrackArg),
+
+    #[command(flatten)]
+    Xet(git_xet_v2::Command),
 
     /// Run any arguments passed in as a command. This is a feature only for
     /// integration tests.
@@ -51,45 +69,39 @@ Remove "lfs.concurrenttransfers" from the global Git config."#)]
 
 #[derive(Args, Debug)]
 struct InstallArg {
-    /// Set the "xet" transfer agent and the number of concurrent LFS transfers in the
-    /// system git config, e.g. /etc/gitconfig instead of the global git config (~/.gitconfig).
+    /// Register the "xet" filter and transfer agent in the system git config, e.g. /etc/gitconfig,
+    /// instead of the global git config (~/.gitconfig).
     #[clap(long)]
     system: bool,
 
-    /// Set the "xet" transfer agent and the number of concurrent LFS transfers in the
-    /// local repository's git config, instead of the global git config (~/.gitconfig).
+    /// Register the "xet" filter and transfer agent in the local repository's git config,
+    /// instead of the global git config (~/.gitconfig).
     #[clap(long)]
     local: bool,
 
-    /// The path to the repository. This argument only applies when "--local" is specified.
-    #[clap(long)]
-    path: Option<PathBuf>,
-
-    /// The number of concurrent LFS uploads/downloads. Default 8.
+    /// The number of concurrent LFS uploads/downloads. Written to git-lfs's config section as
+    /// "lfs.concurrenttransfers"; 1 instead sets "lfs.customtransfer.xet.concurrent" to false.
+    /// Default 8, git-lfs's own default.
     #[clap(long)]
     concurrency: Option<u32>,
 }
 
 #[derive(Args, Debug)]
 struct UninstallArg {
-    /// Remove the "xet" transfer agent and the number of concurrent LFS transfers configuration
-    /// from all git config locations, including the system, the global and the local repository.
+    /// Remove the "xet" filter and transfer agent from all git config locations: the system,
+    /// the global and the local repository's.
     #[clap(long)]
     all: bool,
 
-    /// Remove the "xet" transfer agent and the number of concurrent LFS transfers configuration
-    /// from the system git config, e.g. /etc/gitconfig instead of the global git config (~/.gitconfig).
+    /// Remove the "xet" filter and transfer agent from the system git config, e.g. /etc/gitconfig,
+    /// instead of the global git config (~/.gitconfig).
     #[clap(long)]
     system: bool,
 
-    /// Remove the "xet" transfer agent and the number of concurrent LFS transfers configuration
-    /// from the local repository's git config, instead of the global git config (~/.gitconfig).
+    /// Remove the "xet" filter and transfer agent from the local repository's git config, and the
+    /// pre-push hook git-xet installed, instead of the global git config (~/.gitconfig).
     #[clap(long)]
     local: bool,
-
-    /// The path to the repository. This argument only applies when "--local" is specified.
-    #[clap(long)]
-    path: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -118,20 +130,24 @@ struct CliOverrides {
     pub log: Option<PathBuf>,
 }
 
-/// Git-Xet is a Git LFS custom transfer agent that implements upload and download of files using the Xet protocol.
+/// Git-Xet uploads and downloads the large files of Git repositories using the Xet protocol.
 /// To start, run "git-xet install".
 ///
-/// Git-Xet works by registering itself as a custom transfer agent to Git LFS by name "xet". On "git push", "git fetch"
-/// or "git pull", git-lfs negotiates with the remote server to determine the transfer agent to use. During this
-/// process, git-lfs sends to the server all locally registered agent names in the Batch API request, and the server
-/// replies with exactly one agent name in the response. Should "xet" be picked, git-lfs delegates the uploading or
-/// downloading operation to Git-Xet through a sequential protocol.
+/// In repositories whose large files are stored as Xet pointers, Git-Xet is the required "xet" Git filter:
+/// "git add" stores large files with Xet, and its pre-push hook uploads them on "git push". "git xet clone",
+/// "git xet fetch", "git xet pull" and "git xet checkout" download them.
+///
+/// In repositories that use Git LFS, Git-Xet registers itself as a custom transfer agent to Git LFS by name "xet".
+/// On "git push", "git fetch" or "git pull", git-lfs negotiates with the remote server to determine the transfer
+/// agent to use. During this process, git-lfs sends to the server all locally registered agent names in the Batch API
+/// request, and the server replies with exactly one agent name in the response. Should "xet" be picked, git-lfs
+/// delegates the uploading or downloading operation to Git-Xet through a sequential protocol.
 ///
 /// For more details, see https://github.com/git-lfs/git-lfs/blob/main/docs/api/batch.md and
 /// https://github.com/git-lfs/git-lfs/blob/main/docs/custom-transfers.md.
 #[derive(Parser, Debug)]
-#[clap(name = GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM, version = CURRENT_VERSION, propagate_version = true, verbatim_doc_comment)]
-pub struct XetAgentApp {
+#[clap(name = GIT_XET_PROGRAM, version = CURRENT_VERSION, propagate_version = true, verbatim_doc_comment)]
+pub struct GitXetApp {
     #[clap(flatten)]
     overrides: CliOverrides,
 
@@ -139,19 +155,36 @@ pub struct XetAgentApp {
     command: Command,
 }
 
-impl XetAgentApp {
-    pub async fn run(self) -> Result<()> {
-        self.command.run().await
+impl GitXetApp {
+    /// Parses process arguments, printing Clap help/version or usage errors as appropriate.
+    pub fn parse_args() -> Self {
+        Self::try_parse_args_from(std::env::args_os()).unwrap_or_else(|error| error.exit())
+    }
+
+    /// Parses arguments while preserving the original Git clone argument list.
+    pub fn try_parse_args_from(args: impl IntoIterator<Item = OsString>) -> std::result::Result<Self, clap::Error> {
+        let args: Vec<_> = args.into_iter().collect();
+        let mut app = Self::from_arg_matches(&Self::command().try_get_matches_from(&args)?)?;
+        if let Command::Xet(command) = &mut app.command {
+            command.restore_clone_args(&args);
+        }
+        Ok(app)
+    }
+
+    pub fn run(self) -> Result<()> {
+        self.command.run()
     }
 }
 
 impl Command {
-    pub async fn run(self) -> Result<()> {
+    pub fn run(self) -> Result<()> {
         match self {
             Command::Install(args) => install_command(args),
             Command::Uninstall(args) => uninstall_command(args),
-            Command::Transfer => transfer_command().await,
+            Command::Transfer => tokio::runtime::Runtime::new()?.block_on(transfer_command()),
             Command::Track(args) => track_command(args),
+            // These commands create their own runtimes.
+            Command::Xet(command) => Ok(command.run()?),
             #[cfg(feature = "git-xet-for-integration-test")]
             Command::RunAny(args) => run_any_command(args),
         }
@@ -163,6 +196,7 @@ impl Command {
             Command::Uninstall(_) => "uninstall",
             Command::Transfer => "transfer",
             Command::Track(_) => "track",
+            Command::Xet(command) => command.name(),
             #[cfg(feature = "git-xet-for-integration-test")]
             Command::RunAny(_) => "runany",
         }
@@ -183,14 +217,17 @@ fn install_command(args: InstallArg) -> Result<()> {
     }
 
     if args.system {
+        git_xet_v2::install::system()?;
         install::system(args.concurrency)?;
-        println!("{} installed to system config!", GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM);
+        println!("{} installed to system config!", GIT_XET_PROGRAM);
     } else if args.local {
-        install::local(args.path, args.concurrency)?;
-        println!("{} installed to local repository config!", GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM);
+        git_xet_v2::install::local()?;
+        install::local(args.concurrency)?;
+        println!("{} installed to local repository config!", GIT_XET_PROGRAM);
     } else {
+        git_xet_v2::install::global()?;
         install::global(args.concurrency)?;
-        println!("{} installed to global config!", GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM);
+        println!("{} installed to global config!", GIT_XET_PROGRAM);
     }
 
     Ok(())
@@ -202,19 +239,20 @@ fn uninstall_command(args: UninstallArg) -> Result<()> {
         return Ok(());
     }
 
-    if args.system {
-        uninstall::system()?;
-        println!("{} uninstalled from system config!", GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM);
+    // Remove both the "xet" filter and the LFS transfer agent, even if the first fails; the filter's error is
+    // reported first. A scope without git-xet's configuration is not an error.
+    let (v2_ret, v1_ret, scope) = if args.system {
+        (git_xet_v2::uninstall::system(), uninstall::system(), "system config")
     } else if args.local {
-        uninstall::local(args.path)?;
-        println!("{} uninstalled from local repository config!", GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM);
+        (git_xet_v2::uninstall::local(), uninstall::local(), "local repository config")
     } else if args.all {
-        uninstall::all()?;
-        println!("{} uninstalled from all config!", GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM);
+        (git_xet_v2::uninstall::all(), uninstall::all(), "all config")
     } else {
-        uninstall::global()?;
-        println!("{} uninstalled from global config!", GIT_LFS_CUSTOM_TRANSFER_AGENT_PROGRAM);
-    }
+        (git_xet_v2::uninstall::global(), uninstall::global(), "global config")
+    };
+    v2_ret?;
+    v1_ret?;
+    println!("{GIT_XET_PROGRAM} uninstalled from {scope}!");
 
     Ok(())
 }
@@ -246,4 +284,37 @@ fn run_any_command(args: RunAnyArg) -> Result<()> {
     }
     let _ = cmd.status()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
+    }
+
+    // Clap checks the command definition at run time, and only for the subcommand being run. This checks the whole
+    // tree, such as duplicate names from the flattened git_xet_v2 commands or duplicate flags, which compile fine.
+    #[test]
+    fn cli_definition_is_valid() {
+        GitXetApp::command().debug_assert();
+    }
+
+    // Git receives clone's arguments unchanged, including an initial `--`, after any git-xet options.
+    #[test]
+    fn clone_keeps_raw_git_args() {
+        for head in [
+            &["git-xet", "clone"][..],
+            &["git-xet", "-vv", "--log", "clone", "clone"],
+        ] {
+            for tail in [&["--", "-weird", "dir"][..], &["--depth", "1", "url", "dir"]] {
+                let app = GitXetApp::try_parse_args_from(args(&[head, tail].concat())).unwrap();
+                let Command::Xet(command) = app.command else {
+                    panic!("expected clone")
+                };
+                assert_eq!(format!("{command:?}"), format!("Clone(CloneArgs {{ git_args: {:?} }})", args(tail)));
+            }
+        }
+    }
 }

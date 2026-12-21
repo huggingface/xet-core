@@ -3,7 +3,7 @@ use git_extension_common::GitRepo;
 use super::checkout::report;
 use super::fetch::download;
 use crate::checkout::CheckoutPlan;
-use crate::constants::GIT_HF_PROGRAM;
+use crate::constants::GIT_XET_PROGRAM;
 use crate::file_cache::FileCache;
 use crate::{GitXetError, Result};
 
@@ -20,7 +20,7 @@ pub(super) fn run(remote: Option<&str>, force: bool) -> Result<()> {
     let missing = plan.missing(&cache);
     if !missing.is_empty() {
         let summary = download(&repo, remote, &cache, missing)?;
-        eprintln!("{GIT_HF_PROGRAM}: fetched {} Xet files ({} bytes)", summary.files, summary.bytes);
+        eprintln!("{GIT_XET_PROGRAM}: fetched {} Xet files ({} bytes)", summary.files, summary.bytes);
     }
     report(&plan.apply(&cache)?);
     Ok(())

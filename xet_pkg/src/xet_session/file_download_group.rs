@@ -462,7 +462,6 @@ impl XetFileDownloadGroupInner {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -1213,25 +1212,60 @@ mod tests {
         assert_blocking_download_round_trip(futures::executor::block_on);
     }
 
-    // ── Calling from another runtime ─────────────────────────────────────────
+    // ── RuntimeMode checks ────────────────────────────────────────────────────
 
     #[test]
-    // start_download_file never blocks on the session runtime, so an Owned-mode session can queue a
-    // download from inside another tokio runtime, where the old blocking variant panicked.
-    fn test_start_download_file_inside_foreign_tokio_runtime() {
-        let session = XetSessionBuilder::new().build().unwrap();
+    // The session is built inside `rt`, so it runs in External mode. start_download_file only spawns on
+    // the session's runtime, so it can be called from a thread without a tokio context.
+    fn test_start_download_file_in_external_mode_from_thread_without_tokio_context() -> Result<()> {
+        let temp = tempdir()?;
+        let endpoint = format!("local://{}", temp.path().join("cas").display());
+        let data = b"start_download_file from a thread without a tokio context";
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        let (_session, file_info, group) = rt.block_on(async {
+            let session = XetSessionBuilder::new().build()?;
+            assert_eq!(session.inner.ctx.runtime.mode(), RuntimeMode::External);
+            let file_info = upload_bytes(&session, &endpoint, data, "no_ctx.bin").await?;
+            let group = session.new_file_download_group()?.with_endpoint(&endpoint).build().await?;
+            anyhow::Ok((session, file_info, group))
+        })?;
+
+        let dest = temp.path().join("no_ctx_out.bin");
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert!(tokio::runtime::Handle::try_current().is_err());
+                group.start_download_file(file_info, dest.clone(), FileDownloadOptions::default())
+            })
+            .join()
+            .unwrap()
+        })?;
+
+        rt.block_on(group.finish())?;
+        assert_eq!(std::fs::read(&dest)?, data);
+        Ok(())
+    }
+
+    // ── Owned mode inside another tokio runtime ──────────────────────────────
+
+    #[test]
+    // An Owned-mode session can queue a download from inside another tokio runtime. The download
+    // task runs on the session's runtime, so it completes after that other runtime is dropped.
+    fn test_start_download_file_inside_foreign_tokio_runtime() -> Result<()> {
+        let temp = tempdir()?;
+        let session = XetSessionBuilder::new().build()?;
         assert_eq!(session.inner.ctx.runtime.mode(), RuntimeMode::Owned);
-        let group = session.new_file_download_group().unwrap().build_blocking().unwrap();
-        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-        let file_info = XetFileInfo {
-            hash: String::new(),
-            file_size: Some(0),
-            sha256: None,
-        };
-        let result = rt.block_on(async {
-            group.start_download_file(file_info, PathBuf::from("/nonexistent"), FileDownloadOptions::default())
-        });
-        assert!(result.is_ok());
-        group.abort().unwrap();
+        let endpoint = format!("local://{}", temp.path().join("cas").display());
+        let data = b"start_download_file inside a foreign tokio runtime";
+        let file_info = upload_bytes_blocking(&session, &endpoint, data, "foreign_rt.bin")?;
+
+        let dest = temp.path().join("foreign_rt_out.bin");
+        let group = session.new_file_download_group()?.with_endpoint(&endpoint).build_blocking()?;
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        rt.block_on(async { group.start_download_file(file_info, dest.clone(), FileDownloadOptions::default()) })?;
+        drop(rt);
+
+        group.finish_blocking()?;
+        assert_eq!(std::fs::read(&dest)?, data);
+        Ok(())
     }
 }
