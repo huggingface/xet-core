@@ -1550,62 +1550,98 @@ mod tests {
         assert_blocking_upload_round_trip(|fut| futures::executor::block_on(fut));
     }
 
-    // ── Calling from any runtime mode ────────────────────────────────────────
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_start_upload_methods_in_external_mode() {
-        let temp = tempdir().unwrap();
-        let file_path = temp.path().join("file.bin");
-        std::fs::write(&file_path, b"from path").unwrap();
-        let session = XetSessionBuilder::new().build().unwrap();
-        assert_eq!(session.inner.ctx.runtime.mode(), RuntimeMode::External);
-        let commit = session
-            .new_upload_commit()
-            .unwrap()
-            .with_endpoint(format!("local://{}", temp.path().join("cas").display()))
-            .build()
-            .await
-            .unwrap();
-
-        let file = commit.start_upload_file(file_path, Sha256Policy::Compute).unwrap();
-        let bytes = commit
-            .start_upload_bytes(b"bytes".to_vec(), Sha256Policy::Compute, None)
-            .unwrap();
-        let stream = commit.start_upload_stream(None, Sha256Policy::Compute).unwrap();
-        stream.write(b"stream".to_vec()).await.unwrap();
-        stream.finish().await.unwrap();
-
-        let report = commit.commit().await.unwrap();
-        for task_id in [file.task_id(), bytes.task_id(), stream.task_id()] {
-            assert!(report.uploads.contains_key(&task_id));
-        }
-    }
+    // ── RuntimeMode checks ────────────────────────────────────────────────────
 
     #[test]
-    // The start_upload_* methods never block on the session runtime, so an Owned-mode session can
-    // queue uploads from inside another tokio runtime, where the old blocking variants panicked.
-    fn test_start_upload_methods_inside_foreign_tokio_runtime() {
-        let temp = tempdir().unwrap();
+    // The session is built inside `rt`, so it runs in External mode. The start_upload_* methods only spawn
+    // on the session's runtime, so they can be called from a thread without a tokio context.
+    fn test_start_upload_methods_in_external_mode_from_thread_without_tokio_context()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let endpoint = format!("local://{}", temp.path().join("cas").display());
+        let file_data = b"start_upload_file from a thread without a tokio context";
+        let bytes_data = b"start_upload_bytes from a thread without a tokio context";
+        let stream_data = b"start_upload_stream from a thread without a tokio context";
         let file_path = temp.path().join("file.bin");
-        std::fs::write(&file_path, b"from path").unwrap();
-        let session = XetSessionBuilder::new().build().unwrap();
-        assert_eq!(session.inner.ctx.runtime.mode(), RuntimeMode::Owned);
-        let commit = session
-            .new_upload_commit()
+        std::fs::write(&file_path, file_data)?;
+
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        let (_session, commit) = rt.block_on(async {
+            let session = XetSessionBuilder::new().build()?;
+            assert_eq!(session.inner.ctx.runtime.mode(), RuntimeMode::External);
+            let commit = session.new_upload_commit()?.with_endpoint(&endpoint).build().await?;
+            Ok::<_, XetError>((session, commit))
+        })?;
+
+        let (file, bytes, stream) = std::thread::scope(|s| {
+            s.spawn(|| {
+                assert!(tokio::runtime::Handle::try_current().is_err());
+                Ok::<_, XetError>((
+                    commit.start_upload_file(file_path, Sha256Policy::Compute)?,
+                    commit.start_upload_bytes(bytes_data.to_vec(), Sha256Policy::Compute, None)?,
+                    commit.start_upload_stream(None, Sha256Policy::Compute)?,
+                ))
+            })
+            .join()
             .unwrap()
-            .with_endpoint(format!("local://{}", temp.path().join("cas").display()))
-            .build_blocking()
-            .unwrap();
-        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-        rt.block_on(async {
-            assert!(commit.start_upload_file(file_path, Sha256Policy::Compute).is_ok());
-            assert!(
-                commit
-                    .start_upload_bytes(b"bytes".to_vec(), Sha256Policy::Compute, None)
-                    .is_ok()
-            );
-            assert!(commit.start_upload_stream(None, Sha256Policy::Compute).is_ok());
-        });
-        commit.abort().unwrap();
+        })?;
+
+        let report = rt.block_on(async {
+            stream.write(stream_data.to_vec()).await?;
+            stream.finish().await?;
+            commit.commit().await
+        })?;
+        for (task_id, expected) in [
+            (file.task_id(), &file_data[..]),
+            (bytes.task_id(), &bytes_data[..]),
+            (stream.task_id(), &stream_data[..]),
+        ] {
+            let meta = &report.uploads[&task_id];
+            assert_eq!(meta.xet_info.file_size, Some(expected.len() as u64));
+            assert!(!meta.xet_info.hash.is_empty());
+        }
+        Ok(())
+    }
+
+    // ── Owned mode inside another tokio runtime ──────────────────────────────
+
+    #[test]
+    // An Owned-mode session can queue uploads from inside another tokio runtime. The upload tasks run on
+    // the session's runtime, so they complete after that other runtime is dropped.
+    fn test_start_upload_methods_inside_foreign_tokio_runtime() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let endpoint = format!("local://{}", temp.path().join("cas").display());
+        let file_data = b"start_upload_file inside a foreign tokio runtime";
+        let bytes_data = b"start_upload_bytes inside a foreign tokio runtime";
+        let stream_data = b"start_upload_stream inside a foreign tokio runtime";
+        let file_path = temp.path().join("file.bin");
+        std::fs::write(&file_path, file_data)?;
+
+        let session = XetSessionBuilder::new().build()?;
+        assert_eq!(session.inner.ctx.runtime.mode(), RuntimeMode::Owned);
+        let commit = session.new_upload_commit()?.with_endpoint(&endpoint).build_blocking()?;
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        let (file, bytes, stream) = rt.block_on(async {
+            Ok::<_, XetError>((
+                commit.start_upload_file(file_path, Sha256Policy::Compute)?,
+                commit.start_upload_bytes(bytes_data.to_vec(), Sha256Policy::Compute, None)?,
+                commit.start_upload_stream(None, Sha256Policy::Compute)?,
+            ))
+        })?;
+        drop(rt);
+
+        stream.write_blocking(stream_data.to_vec())?;
+        stream.finish_blocking()?;
+        let report = commit.commit_blocking()?;
+        for (task_id, expected) in [
+            (file.task_id(), &file_data[..]),
+            (bytes.task_id(), &bytes_data[..]),
+            (stream.task_id(), &stream_data[..]),
+        ] {
+            let meta = &report.uploads[&task_id];
+            assert_eq!(meta.xet_info.file_size, Some(expected.len() as u64));
+            assert!(!meta.xet_info.hash.is_empty());
+        }
+        Ok(())
     }
 }
