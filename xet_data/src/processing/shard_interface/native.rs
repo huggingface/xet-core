@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
@@ -15,6 +15,7 @@ use xet_core_structures::metadata_shard::session_directory::{
     ShardMergeResult, consolidate_shards_in_directory, merge_shards_background,
 };
 use xet_core_structures::metadata_shard::shard_in_memory::MDBInMemoryShard;
+use xet_core_structures::metadata_shard::utils::parse_shard_filename;
 use xet_core_structures::metadata_shard::xorb_structs::MDBXorbInfo;
 use xet_core_structures::metadata_shard::{
     ChunkIndexSizeEnforcement, MDB_SHARD_LOCAL_CACHE_EXPIRATION, MDB_SHARD_TARGET_SIZE, ShardFileManager,
@@ -27,12 +28,14 @@ use super::super::configurations::TranslatorConfig;
 use crate::error::Result;
 use crate::processing::UploadShardCachePolicy;
 use crate::progress_tracking::upload_tracking::CompletionTracker;
+use crate::telemetry::ShardCacheUsage;
 
 pub struct SessionShardInterface {
     ctx: XetContext,
     session_shard_manager: Arc<ShardFileManager>,
     cache_shard_manager: Arc<ShardFileManager>,
     cache_policy: UploadShardCachePolicy,
+    shard_cache_usage: ShardCacheUsage,
 
     client: Arc<dyn Client + Send + Sync>,
     completion_tracker: Arc<CompletionTracker>,
@@ -100,6 +103,11 @@ impl SessionShardInterface {
 
         // Load the cache and session shard managers.
         let cache_shard_manager = ShardFileManager::new_in_cache_directory(ctx, cache_dir).await?;
+        // Measured after the manager pruned the cache, so it reflects what this session dedups against.
+        let shard_cache_usage = ShardCacheUsage {
+            bytes: shard_files_size(cache_dir),
+            limit_bytes: ctx.config.shard.cache_size_limit.as_u64(),
+        };
         let session_shard_manager = ShardFileManager::new_in_session_directory(ctx, &session_dir, false).await?;
 
         // Get the new merged shard handles here.
@@ -138,6 +146,7 @@ impl SessionShardInterface {
             session_shard_manager,
             cache_shard_manager,
             cache_policy,
+            shard_cache_usage,
             xorb_metadata_staging_dir,
             staged_shards_to_remove_on_success,
             xorb_metadata_staging: Mutex::new((SystemTime::now(), MDBInMemoryShard::default())),
@@ -147,6 +156,10 @@ impl SessionShardInterface {
             client,
             completion_tracker,
         })
+    }
+
+    pub fn shard_cache_usage(&self) -> ShardCacheUsage {
+        self.shard_cache_usage
     }
 
     /// Queries the client for global deduplication metrics.
@@ -357,6 +370,19 @@ impl SessionShardInterface {
     }
 }
 
+/// Total size of the shard files in `dir`. Best-effort, for telemetry: entries that can't be read count as zero.
+fn shard_files_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| parse_shard_filename(entry.path()).is_some())
+        .filter_map(|entry| entry.metadata().ok())
+        .map(|metadata| metadata.len())
+        .sum()
+}
+
 #[cfg(test)]
 mod tests {
     use xet_client::cas_client::MemoryClient;
@@ -445,6 +471,42 @@ mod tests {
             interface.upload_and_register_session_shards().await?;
             assert_eq!(record_path.exists(), !expect_resumed);
         }
+        Ok(())
+    }
+
+    // Telemetry reports the cache's shard files only, measured when the session starts.
+    #[tokio::test]
+    async fn shard_cache_usage_counts_only_shard_files() -> Result<()> {
+        let mut runtime_config = XetConfig::new();
+        runtime_config.shard.cache_size_limit = xet_runtime::utils::ByteSize::from("3gb");
+        let ctx = XetContext::from_external(tokio::runtime::Handle::current(), runtime_config);
+        let dir = tempfile::tempdir()?;
+        let config = Arc::new(TranslatorConfig::memory_config(&ctx, dir.path())?);
+        std::fs::create_dir_all(&config.shard_cache_directory)?;
+
+        let mut shard = MDBInMemoryShard::default();
+        shard.add_xorb_block(Arc::new(MDBXorbInfo {
+            metadata: XorbChunkSequenceHeader::new(MerkleHash::from([5, 6, 7, 8]), 1, 10),
+            chunks: vec![XorbChunkSequenceEntry::new(MerkleHash::from([1, 2, 3, 4]), 10, 0)],
+        }))?;
+        let shard_path =
+            shard.write_to_directory(&config.shard_cache_directory, Some(*MDB_SHARD_LOCAL_CACHE_EXPIRATION))?;
+        std::fs::write(config.shard_cache_directory.join("not-a-shard.txt"), [0u8; 100])?;
+
+        let interface = SessionShardInterface::new(
+            &ctx,
+            config.clone(),
+            MemoryClient::new(ctx.clone()),
+            Arc::new(CompletionTracker::new(UploadGroupProgress::new())),
+            false,
+            UploadShardCachePolicy::Populate,
+        )
+        .await?;
+
+        let usage = interface.shard_cache_usage();
+        assert_eq!(usage.bytes, std::fs::metadata(&shard_path)?.len());
+        assert!(usage.bytes > 0);
+        assert_eq!(usage.limit_bytes, 3_000_000_000);
         Ok(())
     }
 }
