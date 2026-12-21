@@ -78,7 +78,10 @@ No API change. `XetDownloadStreamGroup.download_stream`, `download_unordered_str
 ## `hf_xet_wasm`
 
 `XetDownloadStreamGroup.downloadStream` returns `XetDownloadStream` instead of
-`Promise<XetDownloadStream>`. Existing `await group.downloadStream(...)` calls keep working.
+`Promise<XetDownloadStream>`. Call it without `await`. Existing `await group.downloadStream(...)`
+calls still get the stream, since awaiting a non-promise value returns it unchanged. Code that
+chains `.then()` / `.catch()` on the result must change: `.then` is not defined on the stream, and
+errors are thrown synchronously, so catch them with `try` / `catch`.
 
 ## `xet-data`: changed in place, no deprecation period
 
