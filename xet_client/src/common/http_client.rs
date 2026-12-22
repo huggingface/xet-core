@@ -73,8 +73,8 @@ fn redact_headers(headers: &HeaderMap) -> HeaderMap {
 /// hashed rather than included verbatim to avoid persisting auth tokens (e.g.
 /// `Authorization: Bearer …`) as plaintext in a long-lived map key.
 ///
-/// The hash is 256 bits and collision resistant: equal tags mean equal headers, so a
-/// client built with one set of credentials is never handed out for another.
+/// The hash is 256 bits and collision resistant: equal tags mean equal header names and
+/// value bytes, so a client built with one set of credentials is never handed out for another.
 fn headers_tag(headers: Option<&HeaderMap>) -> String {
     // An empty map builds the same client as no map at all.
     let Some(headers) = headers.filter(|headers| !headers.is_empty()) else {
@@ -561,6 +561,47 @@ mod tests {
         assert_ne!(headers_tag(Some(&short_name)), headers_tag(Some(&long_name)));
         // 256 bits, hex encoded.
         assert_eq!(headers_tag(Some(&short_name)).len(), 64);
+    }
+
+    #[test]
+    fn test_headers_tag_covers_order_multiple_values_and_raw_bytes() {
+        let value = HeaderValue::from_static;
+
+        // The order in which different names were inserted does not matter.
+        let mut forward = HeaderMap::new();
+        forward.insert("x-a", value("1"));
+        forward.insert("x-b", value("2"));
+        let mut reversed = HeaderMap::new();
+        reversed.insert("x-b", value("2"));
+        reversed.insert("x-a", value("1"));
+        assert_eq!(headers_tag(Some(&forward)), headers_tag(Some(&reversed)));
+
+        // Every value of a name counts, and so does their order, which is the order sent.
+        let mut one_value = HeaderMap::new();
+        one_value.insert("x-a", value("1"));
+        let mut two_values = HeaderMap::new();
+        two_values.append("x-a", value("1"));
+        two_values.append("x-a", value("2"));
+        let mut two_values_swapped = HeaderMap::new();
+        two_values_swapped.append("x-a", value("2"));
+        two_values_swapped.append("x-a", value("1"));
+        let mut joined_value = HeaderMap::new();
+        joined_value.insert("x-a", value("12"));
+        let tags = [
+            headers_tag(Some(&one_value)),
+            headers_tag(Some(&two_values)),
+            headers_tag(Some(&two_values_swapped)),
+            headers_tag(Some(&joined_value)),
+        ];
+        let distinct: std::collections::HashSet<&String> = tags.iter().collect();
+        assert_eq!(distinct.len(), tags.len());
+
+        // Values that are not UTF-8 are hashed as bytes, not dropped or replaced.
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert("x-a", HeaderValue::from_bytes(b"\xff").unwrap());
+        let mut other_non_utf8 = HeaderMap::new();
+        other_non_utf8.insert("x-a", HeaderValue::from_bytes(b"\xfe").unwrap());
+        assert_ne!(headers_tag(Some(&non_utf8)), headers_tag(Some(&other_non_utf8)));
     }
 
     /// Two header sets and both timeout classes, built repeatedly in one context: every
