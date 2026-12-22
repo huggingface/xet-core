@@ -2487,7 +2487,8 @@ mod tests {
         }
 
         /// The first 403 may be an expired URL and is logged at INFO. A 403 after the refresh is logged at WARN, and
-        /// the second of those in a row fails the download: 3 requests where the retries allow 6.
+        /// the second of those in a row fails the download: 3 requests where the retries allow 6. This tests the
+        /// default limit, so it uses [`test_config`] on purpose.
         #[tokio::test]
         #[traced_test]
         async fn test_forbidden_on_refreshed_urls_warns_then_fails_without_more_retries() {
@@ -2588,7 +2589,8 @@ mod tests {
             assert!(!logs_contain(" ERROR "));
         }
 
-        /// One 403 on a refreshed URL is below the limit, so the download goes on to succeed.
+        /// One 403 on a refreshed URL is below the default limit, so the download goes on to succeed. This tests the
+        /// default limit, so it uses [`test_config`] on purpose.
         #[tokio::test]
         async fn test_one_forbidden_on_refreshed_url_still_recovers() {
             let server = MockServer::start().await;

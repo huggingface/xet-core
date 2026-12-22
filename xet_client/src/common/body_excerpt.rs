@@ -66,15 +66,10 @@ async fn read_body_prefix(response: &mut Response, timeout: Duration) -> (Vec<u8
 /// From an S3-style XML error only `<Code>` and `<Message>` are used; its other elements are the ones that echo the
 /// request. From any other body the markup is dropped and the text is kept.
 ///
-/// `is_complete` says that `body` is the whole body. If it may have been cut short, the run of token characters at
-/// its end is dropped: it could be the start of a secret, too short by now to be recognized as one.
+/// `is_complete` says that `body` is the whole body. If it may have been cut short, what the cut left unfinished
+/// at its end is dropped: see [`without_cut_off_end`].
 fn redacted_body_excerpt(body: &[u8], is_complete: bool) -> Option<String> {
-    let body = if is_complete {
-        body
-    } else {
-        let end = body.iter().rposition(|&b| !is_token_char(b as char)).map_or(0, |i| i + 1);
-        &body[..end]
-    };
+    let body = if is_complete { body } else { without_cut_off_end(body) };
     let text = String::from_utf8_lossy(body);
 
     let text = match (xml_element_text(&text, "Code"), xml_element_text(&text, "Message")) {
@@ -93,6 +88,18 @@ fn redacted_body_excerpt(body: &[u8], is_complete: bool) -> Option<String> {
     match redacted.char_indices().nth(MAX_EXCERPT_CHARS) {
         Some((cut, _)) => Some(format!("{}...", &redacted[..cut])),
         None => Some(redacted),
+    }
+}
+
+/// Drops from the end of a `body` that was cut short what the cut may have left unfinished: the run of token
+/// characters there, which could be the start of a secret, too short by now to be recognized as one, and then a tag
+/// that was opened and not closed, whose attributes would otherwise read as text.
+fn without_cut_off_end(body: &[u8]) -> &[u8] {
+    let end = body.iter().rposition(|&b| !is_token_char(b as char)).map_or(0, |i| i + 1);
+    let body = &body[..end];
+    match body.iter().rposition(|&b| b == b'<' || b == b'>') {
+        Some(open) if body[open] == b'<' => &body[..open],
+        _ => body,
     }
 }
 
@@ -122,7 +129,7 @@ fn strip_markup(text: &str) -> String {
 
 /// Characters that change the direction text is shown in, and so can make a log line read as something else.
 fn is_text_direction_mark(c: char) -> bool {
-    matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Redacts one whitespace-delimited word.
@@ -138,8 +145,9 @@ fn redact_word(word: &str) -> String {
         let separator = &part[part.trim_end_matches(['&', ';', ',']).len()..];
         let part = &part[..part.len() - separator.len()];
         match part.split_once('=') {
-            Some((key, value)) if !value.is_empty() && is_sensitive_key(key) => {
-                // What stands before the `=` is not always a name: base64 padded with `==` splits the same way.
+            // A value of nothing but `=` is the padding of base64, which is left to the opaque-run check below.
+            Some((key, value)) if !value.trim_matches('=').is_empty() && is_sensitive_key(key) => {
+                // A long opaque run before the `=` is not a name.
                 redact_opaque_runs(key, &mut out);
                 out.push('=');
                 out.push_str(REDACTED);
@@ -235,6 +243,19 @@ mod tests {
                 "SignatureDoesNotMatch: The request signature we calculated does not match the signature you provided."
             )
         );
+
+        // Cut short anywhere, it still gives nothing but the code and the message, or the part of them it has.
+        let message = "The request signature we calculated does not match the signature you provided.";
+        for cut in 0..body.len() {
+            let Some(redacted) = redacted_body_excerpt(&body.as_bytes()[..cut], false) else {
+                continue;
+            };
+            let is_expected = redacted == "SignatureDoesNotMatch"
+                || redacted
+                    .strip_prefix("SignatureDoesNotMatch: ")
+                    .is_some_and(|rest| message.starts_with(rest));
+            assert!(is_expected, "cut at {cut}: {redacted}");
+        }
     }
 
     #[test]
@@ -276,10 +297,18 @@ mod tests {
         // An access key id of capitals only, where the one above has a digit.
         assert_eq!(excerpt("key AKIAIOSFODNNSEXAMPLE denied").as_deref(), Some("key [REDACTED] denied"));
 
-        // Base64 padded with `==` that happens to spell a sensitive key name ("KeY") is not a `key=value` pair.
+        // Base64 padded with `==` that happens to spell a sensitive key name ("KeY") is not a `key=value` pair,
+        // whether or not it has a digit and whatever its length from 20 characters up.
         assert_eq!(
             excerpt("got dGhpcyBpcyBhKeYzaWduYXR1cmUgdGhhdCBpcyBsb25nZXIgdGhhbiBmb3J0eQ== back").as_deref(),
-            Some("got [REDACTED]=[REDACTED] back")
+            Some("got [REDACTED] back")
+        );
+        assert_eq!(excerpt("got abcdefKeYghijklmnopqrstu== back").as_deref(), Some("got [REDACTED] back"));
+
+        // Nor is a long opaque run before a real value a name.
+        assert_eq!(
+            excerpt("dGhpcyBpcyBhKeYzaWduYXR1cmU=abc X-Amz-Signature=abc").as_deref(),
+            Some("[REDACTED]=[REDACTED] X-Amz-Signature=[REDACTED]")
         );
     }
 
@@ -296,9 +325,22 @@ mod tests {
         );
         assert_eq!(redacted_body_excerpt(b"denied by policy. ", false).as_deref(), Some("denied by policy."));
         assert_eq!(redacted_body_excerpt(b"fe5f80f77d5f", false), None);
+
+        // A tag the cut left open goes too, with its attributes; a whole body keeps a `<` that opens no tag.
+        let body = b"<p>Forbidden</p><input name=\"csrf\" value=\"Zx9Qw3Lm7Tk2\" data-x=\"";
+        assert_eq!(redacted_body_excerpt(body, false).as_deref(), Some("Forbidden"));
+        assert_eq!(redacted_body_excerpt(b"<Error><Reason>denied</Reason><Sent", false).as_deref(), Some("denied"));
+        assert_eq!(redacted_body_excerpt(b"denied: 5 < 10 ", true).as_deref(), Some("denied: 5 < 10"));
+    }
+
+    /// The response to a request served by [`serve_then_stall`], made without any proxy the environment sets.
+    async fn get_then_stall(reply: Vec<u8>) -> Response {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        client.get(serve_then_stall(reply)).send().await.unwrap()
     }
 
     /// Serves one reply, written as given, on a local port and then keeps the connection open without sending more.
+    /// Returns the URL to request.
     fn serve_then_stall(reply: Vec<u8>) -> String {
         use std::io::{Read, Write};
 
@@ -315,12 +357,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_stalled_body_is_given_up_on() {
-        // 9 of the 100 bytes promised arrive.
+        // 9 of the 100 bytes promised arrive. The timeout leaves a loaded machine time to deliver them.
         let reply = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\ndenied fe".to_vec();
-        let mut response = reqwest::get(serve_then_stall(reply)).await.unwrap();
+        let mut response = get_then_stall(reply).await;
 
         let start = std::time::Instant::now();
-        let (body, is_complete) = read_body_prefix(&mut response, Duration::from_millis(100)).await;
+        let (body, is_complete) = read_body_prefix(&mut response, Duration::from_secs(1)).await;
 
         assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
         assert_eq!(body, b"denied fe");
@@ -333,7 +375,7 @@ mod tests {
     async fn test_body_read_stops_at_the_cap() {
         let mut reply = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 10000\r\n\r\n".to_vec();
         reply.extend_from_slice(&b"denied ".repeat(1000));
-        let mut response = reqwest::get(serve_then_stall(reply)).await.unwrap();
+        let mut response = get_then_stall(reply).await;
 
         let (body, is_complete) = read_body_prefix(&mut response, Duration::from_secs(5)).await;
 
@@ -344,7 +386,7 @@ mod tests {
     #[tokio::test]
     async fn test_whole_body_is_read() {
         let reply = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 6\r\n\r\ndenied".to_vec();
-        let mut response = reqwest::get(serve_then_stall(reply)).await.unwrap();
+        let mut response = get_then_stall(reply).await;
 
         assert_eq!(read_body_prefix(&mut response, Duration::from_secs(5)).await, (b"denied".to_vec(), true));
     }
