@@ -129,6 +129,9 @@ pub struct DiskCache {
     /// set once a failed delete of an evicted item has been logged as a warning; later ones are logged at debug
     /// level, as a file that cannot be deleted is tried again by later evictions
     delete_failure_warned: Arc<AtomicBool>,
+    /// set once a put that was not cached for lack of room has been logged as a warning; later ones are logged at
+    /// debug level
+    put_skipped_warned: Arc<AtomicBool>,
 }
 
 // helper for analysis binary to print inner state
@@ -217,6 +220,7 @@ impl DiskCache {
             cache_root: config.cache_directory.clone(),
             capacity,
             delete_failure_warned: Arc::new(AtomicBool::new(false)),
+            put_skipped_warned: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -442,6 +446,14 @@ impl DiskCache {
         // Evict entries to make sure we have enough room.
         if !self.evict_to_fit(&mut state_write, cache_item.len) {
             // not enough evicted files could be deleted; skip caching this item to stay within capacity
+            if self.put_skipped_warned.swap(true, Ordering::Relaxed) {
+                debug!("not caching {key}/{cache_item}: no room could be made");
+            } else {
+                warn!(
+                    "not caching {key}/{cache_item}: no room could be made as cached files could not be deleted; \
+                     further skipped items are logged at debug level"
+                );
+            }
             fw.abort()?;
             // the temporary file may have been the only entry in a key directory created for this item
             remove_untracked_key_dir(&state_write, key, &path);
@@ -1724,6 +1736,27 @@ mod concurrency_tests {
         assert_eq!(cache.get(&full.spare_key, &full.range).await.unwrap().unwrap().data, full.data);
         // the blocker files plus the new item
         assert_eq!(count_files(cache_root.path()).0, NUM_ITEMS);
+    }
+
+    // The undeletable item and the new item together fill the cache exactly, so there is room once the deletable
+    // item is evicted, whichever of the two the random eviction picks first. Repeated to cover both orders.
+    #[tokio::test]
+    async fn test_put_is_cached_when_undeletable_items_leave_exactly_enough_room() {
+        const NUM_REPEATS: usize = 20;
+        for _ in 0..NUM_REPEATS {
+            let cache_root = TempDir::new().unwrap();
+            let full = full_cache(&cache_root, 2).await;
+            let cache = &full.cache;
+            make_items_undeletable(cache, &full.keys[..1]).await;
+
+            cache
+                .put(&full.spare_key, &full.range, &full.offsets, &full.data)
+                .await
+                .unwrap();
+
+            assert_full_with(cache, &*cache.state.read().await, [&full.keys[0], &full.spare_key]);
+            assert_eq!(cache.get(&full.spare_key, &full.range).await.unwrap().unwrap().data, full.data);
+        }
     }
 
     // A reader can still hold an item that was evicted after it looked it up. If the same item has been put again
