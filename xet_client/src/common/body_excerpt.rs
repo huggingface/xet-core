@@ -92,8 +92,9 @@ fn redacted_body_excerpt(body: &[u8], is_complete: bool) -> Option<String> {
 }
 
 /// Drops from the end of a `body` that was cut short what the cut may have left unfinished: the run of token
-/// characters there, which could be the start of a secret, too short by now to be recognized as one, and then a tag
-/// that was opened and not closed, whose attributes would otherwise read as text.
+/// characters there, which could be the start of a secret, too short by now to be recognized as one, and then
+/// everything from a `<` with no `>` after it. That is most often a tag the cut left open, whose attributes would
+/// otherwise read as text; a `<` that opens no tag is not told apart, so the text after it goes too.
 fn without_cut_off_end(body: &[u8]) -> &[u8] {
     let end = body.iter().rposition(|&b| !is_token_char(b as char)).map_or(0, |i| i + 1);
     let body = &body[..end];
