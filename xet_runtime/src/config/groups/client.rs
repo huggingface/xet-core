@@ -157,16 +157,6 @@ crate::config::macros::xet_config_group!(client, {
     /// Use the environment variable `HF_XET_CLIENT_AC_MAX_HEALTHY_RTT` to set this value.
     ref ac_max_healthy_rtt: Duration = Duration::from_secs(90);
 
-    /// After a 429 (Too Many Requests) reply, concurrency is not increased for this long, or for the reply's
-    /// Retry-After if that is longer.  Each further 429 extends the hold.  Transfers can last minutes, so a server
-    /// that is full stays full well past a short Retry-After; without a hold, concurrency climbs straight back into
-    /// the limit.
-    ///
-    /// The default value is 60 seconds.
-    ///
-    /// Use the environment variable `HF_XET_CLIENT_AC_RATE_LIMITED_INCREASE_HOLD` to set this value.
-    ref ac_rate_limited_increase_hold: Duration = Duration::from_secs(60);
-
     /// The RTT cutoff quantile used to determine success vs failure.
     /// A transmission is considered a success if it completes within a healthy time and
     /// it's within a reasonable margin of error from the predicted rtt for a packet of

@@ -27,6 +27,11 @@ const PARTIAL_REPORT_WEIGHT_RATIO: f64 = 0.2;
 const REFERENCE_SIZE_QUANTILE_Z: f64 = 1.645; // z-score for 95th percentile
 const MIN_SIZE_OBSERVATIONS_FOR_REFERENCE: u64 = 3;
 
+/// The shortest hold on concurrency increases after a 429.  After the decrease, concurrency is at or below the server's
+/// limit, so no further 429 extends the hold; with short transfers and no minimum, concurrency would be back at the
+/// limit within seconds.
+const MIN_RATE_LIMITED_INCREASE_HOLD: Duration = Duration::from_secs(15);
+
 /// The network model state extracted from the concurrency controller.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CCSuccessModelState {
@@ -182,6 +187,25 @@ impl ConcurrencyControllerState {
         self.size_log_tracker.update(log_size);
         self.size_log_sq_tracker.update(log_size * log_size);
         self.size_observation_count += 1;
+    }
+
+    /// How long to hold off increases after a 429 (Too Many Requests): the longest of
+    /// - twice the predicted RTT of a reference-size transfer at `concurrency`, so that the transfers in flight at the
+    ///   429 have had time to finish.  The predicted RTT is capped at ac_max_healthy_rtt.
+    /// - MIN_RATE_LIMITED_INCREASE_HOLD, which also covers the time before the RTT model can predict.
+    /// - the reply's Retry-After.
+    fn rate_limited_increase_hold(&self, concurrency: u64, retry_after: Option<Duration>) -> Duration {
+        let config = &self.config.client;
+        let reference_size = self
+            .estimated_reference_transmission_size()
+            .unwrap_or(*config.ac_max_reference_transmission_size);
+
+        self.rtt_predictor
+            .predicted_rtt(reference_size, concurrency as f64)
+            .and_then(|secs| Duration::try_from_secs_f64(secs).ok())
+            .map_or(Duration::ZERO, |rtt| 2 * rtt.min(config.ac_max_healthy_rtt))
+            .max(MIN_RATE_LIMITED_INCREASE_HOLD)
+            .max(retry_after.unwrap_or_default())
     }
 }
 
@@ -426,22 +450,18 @@ impl AdaptiveConcurrencyController {
             .latency_model_state(self.concurrency_semaphore.active_permits() as f64)
     }
 
-    /// Hold off increases after a 429 (Too Many Requests).  The hold lasts ac_rate_limited_increase_hold or the
-    /// reply's Retry-After, whichever is longer, from now; a later 429 extends it.
+    /// Hold off increases after a 429 (Too Many Requests), from now for
+    /// [`ConcurrencyControllerState::rate_limited_increase_hold`]; a later 429 extends the hold.
     async fn hold_increases_after_rate_limit(&self, retry_after: Option<Duration>) {
         if self.adjustment_disabled {
             return;
         }
 
-        let hold = self
-            .config
-            .client
-            .ac_rate_limited_increase_hold
-            .max(retry_after.unwrap_or_default());
+        let mut state_lg = self.state.lock().await;
+        let hold = state_lg.rate_limited_increase_hold(self.concurrency_semaphore.total_permits(), retry_after);
         let now = Instant::now();
         let until = now + hold;
 
-        let mut state_lg = self.state.lock().await;
         let already_holding = state_lg.no_increase_until.is_some_and(|t| t > now);
         if state_lg.no_increase_until.is_none_or(|t| t < until) {
             state_lg.no_increase_until = Some(until);
@@ -803,7 +823,7 @@ impl ConnectionPermit {
 
     /// Report a retryable 429 (Too Many Requests) reply to the controller, with the reply's Retry-After if any.
     /// It counts as a failure, like any retryable error, and also holds off increases; see
-    /// ac_rate_limited_increase_hold.
+    /// [`ConcurrencyControllerState::rate_limited_increase_hold`].
     pub(crate) async fn report_rate_limited(&self, retry_after: Option<Duration>) {
         self.info.controller.hold_increases_after_rate_limit(retry_after).await;
         self.report_retryable_failure().await;
@@ -1378,15 +1398,72 @@ mod tests {
         assert_eq!(controller.total_permits(), 3);
     }
 
-    /// Report one 429 on a fresh permit, after the decrease delay has passed.
-    async fn report_one_rate_limited(controller: &Arc<AdaptiveConcurrencyController>, retry_after: Option<Duration>) {
+    /// Report one 429 on a fresh permit, after the decrease delay has passed.  Returns how long the hold lasts from
+    /// now.
+    async fn report_one_rate_limited(
+        controller: &Arc<AdaptiveConcurrencyController>,
+        retry_after: Option<Duration>,
+    ) -> Duration {
         let permit = controller.acquire_connection_permit().await.unwrap();
         advance(Duration::from_millis(DECR_SPACING_MS + 10)).await;
         permit.report_rate_limited(retry_after).await;
+        let until = controller.state.lock().await.no_increase_until.unwrap();
+        until.duration_since(Instant::now())
     }
 
-    /// A 429 decreases concurrency like any failure, then holds off increases for ac_rate_limited_increase_hold,
-    /// even while every other transfer is healthy.  Increases resume once the hold has passed.
+    /// A state whose RTT model has learned `bytes_per_sec`, from transfers of 16 to 64 MB one at a time.
+    fn state_with_bandwidth(bytes_per_sec: f64) -> ConcurrencyControllerState {
+        let mut state = ConcurrencyControllerState::new_testing(Arc::new(XetConfig::new()));
+        for mb in [16, 32, 48, 64, 16, 32, 48, 64] {
+            let size: u64 = mb * 1_000_000;
+            state.update_size_tracking(size);
+            state
+                .rtt_predictor
+                .update(size, Duration::from_secs_f64(size as f64 / bytes_per_sec), 1., 1.);
+        }
+        state
+    }
+
+    /// The hold is twice the RTT predicted for a reference-size transfer at the current concurrency.
+    #[test]
+    fn test_rate_limited_hold_is_twice_the_predicted_rtt() {
+        // A 64 MB reference size, 8 at a time, at 64 MB/s: 8 s predicted.
+        let state = state_with_bandwidth(64e6);
+        assert_eq!(state.estimated_reference_transmission_size(), Some(64_000_000));
+        let hold = state.rate_limited_increase_hold(8, None);
+        assert!(hold.abs_diff(Duration::from_secs(16)) < Duration::from_millis(1), "{hold:?}");
+
+        // A shorter Retry-After changes nothing; a longer one sets the hold.
+        assert_eq!(state.rate_limited_increase_hold(8, Some(Duration::from_secs(5))), hold);
+        assert_eq!(state.rate_limited_increase_hold(8, Some(Duration::from_secs(120))), Duration::from_secs(120));
+    }
+
+    /// The predicted RTT is capped at ac_max_healthy_rtt.
+    #[test]
+    fn test_rate_limited_hold_caps_the_predicted_rtt() {
+        // 64 MB, 8 at a time, at 1 MB/s: 512 s predicted.
+        let state = state_with_bandwidth(1e6);
+        assert_eq!(state.rate_limited_increase_hold(8, None), 2 * state.config.client.ac_max_healthy_rtt);
+    }
+
+    /// The hold lasts at least MIN_RATE_LIMITED_INCREASE_HOLD, when transfers are short and before the RTT model can
+    /// predict.  A longer Retry-After still sets the hold.
+    #[test]
+    fn test_rate_limited_hold_minimum() {
+        // 64 MB, 8 at a time, at 640 MB/s: 0.8 s predicted.
+        let fast = state_with_bandwidth(640e6);
+        let no_prediction = ConcurrencyControllerState::new_testing(Arc::new(XetConfig::new()));
+        for state in [fast, no_prediction] {
+            for retry_after in [None, Some(Duration::from_secs(5))] {
+                assert_eq!(state.rate_limited_increase_hold(8, retry_after), Duration::from_secs(15));
+            }
+            let retry_after = Duration::from_secs(20);
+            assert_eq!(state.rate_limited_increase_hold(8, Some(retry_after)), retry_after);
+        }
+    }
+
+    /// A 429 decreases concurrency like any failure, then holds off increases, even while every other transfer is
+    /// healthy.  Increases resume once the hold has passed.
     #[tokio::test]
     #[tracing_test::traced_test]
     async fn test_rate_limited_holds_increases() {
@@ -1397,12 +1474,13 @@ mod tests {
         let before = controller.total_permits();
         assert!(before > 4, "training should have increased concurrency, got {before}");
 
-        report_one_rate_limited(&controller, Some(Duration::from_secs(5))).await;
+        let retry_after = Duration::from_secs(30);
+        let hold = report_one_rate_limited(&controller, Some(retry_after)).await;
+        assert_eq!(hold, retry_after, "Retry-After should be the longest of the three");
         assert_eq!(controller.total_permits(), before - 1);
-        assert!(logs_contain("rate limited (HTTP 429, Retry-After = 5s)"));
+        assert!(logs_contain("rate limited (HTTP 429, Retry-After = 30s)"));
 
         // Healthy transfers for nearly the whole hold do not increase concurrency.
-        let hold = controller.config.client.ac_rate_limited_increase_hold;
         let hold_start = Instant::now();
         while hold_start.elapsed() + Duration::from_secs(2) < hold {
             train_healthy(&controller, 1).await;
@@ -1422,44 +1500,37 @@ mod tests {
 
         let controller = AdaptiveConcurrencyController::new_testing(4, (1, 32));
         train_healthy(&controller, 16).await;
-        let hold = controller.config.client.ac_rate_limited_increase_hold;
 
-        report_one_rate_limited(&controller, None).await;
-        advance(hold / 2).await;
-        report_one_rate_limited(&controller, None).await;
+        // A Retry-After longer than twice the predicted RTT, so that both holds have the same length.
+        let retry_after = Duration::from_secs(60);
+        assert_eq!(report_one_rate_limited(&controller, Some(retry_after)).await, retry_after);
+        advance(retry_after / 2).await;
+        assert_eq!(report_one_rate_limited(&controller, Some(retry_after)).await, retry_after);
         let level = controller.total_permits();
 
         // Past the first hold, but within the second.
-        advance(hold / 2 + Duration::from_secs(5)).await;
+        advance(retry_after / 2 + Duration::from_secs(5)).await;
         train_healthy(&controller, 4).await;
         assert_eq!(controller.total_permits(), level, "increased before the extended hold ended");
 
         // Past the second hold.
-        advance(hold / 2).await;
+        advance(retry_after / 2).await;
         train_healthy(&controller, 4).await;
         assert!(controller.total_permits() > level, "increases did not resume after the extended hold");
     }
 
-    /// A Retry-After longer than ac_rate_limited_increase_hold sets the length of the hold.
+    /// A later 429 with a shorter hold does not cut the current one short.
     #[tokio::test]
-    async fn test_rate_limited_hold_uses_a_longer_retry_after() {
+    async fn test_rate_limited_hold_is_not_shortened_by_a_later_429() {
         time::pause();
 
         let controller = AdaptiveConcurrencyController::new_testing(4, (1, 32));
         train_healthy(&controller, 16).await;
-        let hold = controller.config.client.ac_rate_limited_increase_hold;
-        let retry_after = hold * 2;
 
-        report_one_rate_limited(&controller, Some(retry_after)).await;
-        let level = controller.total_permits();
-
-        advance(hold + Duration::from_secs(5)).await;
-        train_healthy(&controller, 4).await;
-        assert_eq!(controller.total_permits(), level, "increased before Retry-After had passed");
-
-        advance(retry_after - hold).await;
-        train_healthy(&controller, 4).await;
-        assert!(controller.total_permits() > level, "increases did not resume after Retry-After");
+        report_one_rate_limited(&controller, Some(Duration::from_secs(120))).await;
+        let until = controller.state.lock().await.no_increase_until;
+        report_one_rate_limited(&controller, None).await;
+        assert_eq!(controller.state.lock().await.no_increase_until, until);
     }
 
     /// With fixed concurrency, a 429 changes nothing and does not panic.

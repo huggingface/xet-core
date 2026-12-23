@@ -582,7 +582,7 @@ fn retry_after_from_response(resp: &Response) -> Option<Duration> {
 }
 
 /// Parses a Retry-After value in delay-seconds.  HTTP-date values are not supported and give `None`, so the retry
-/// waits only for the usual backoff, and a 429 holds concurrency increases for the default time.
+/// waits only for the usual backoff, and a 429 holds concurrency increases as it does without a Retry-After.
 fn parse_retry_after(value: &reqwest::header::HeaderValue) -> Option<Duration> {
     value.to_str().ok()?.trim().parse::<u64>().ok().map(Duration::from_secs)
 }
