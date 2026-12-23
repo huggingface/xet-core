@@ -252,7 +252,7 @@ mod tests {
         let _cwd = xet_runtime::utils::CwdGuard::set(repo.path())?;
         let mut wire = handshake();
         request(&mut wire, &vec![0; 100001]);
-        request(&mut wire, b"version https://hf.co/spec/xet/v1\n");
+        request(&mut wire, b"version https://hf.co/spec/xet/v2\n");
         request(&mut wire, &vec![1; 100001]);
         let mut output = Vec::new();
         let error = serve_wire(&wire, &mut output).unwrap_err();
@@ -299,7 +299,7 @@ mod tests {
         let mut wire = handshake();
         let payloads = [
             vec![],
-            b"version https://hf.co/spec/xet/v1\n".to_vec(),
+            b"version https://hf.co/spec/xet/v2\n".to_vec(),
             vec![255; 2 * 1024 * 1024],
         ];
         for data in &payloads {

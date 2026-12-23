@@ -150,7 +150,7 @@ The pointer format is implemented in the `xet_pointer_file` crate; git-xet re-ex
 `XetPointer::new(HexHash, size)` creates a pointer with the current version. `to_string()` and `write_to()` serialize it as:
 
 ```text
-version https://hf.co/spec/xet/v1
+version https://hf.co/spec/xet/v2
 oid xet:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
 size 12345
 ```
