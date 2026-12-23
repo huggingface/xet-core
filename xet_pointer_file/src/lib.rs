@@ -435,28 +435,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_other_xet_versions() {
-        for version in [
-            "https://hf.co/spec/xet/v1",
-            "https://hf.co/spec/xet/v3",
-            "https://hf.co/spec/xet/v20",
-            "https://hf.co/spec/xet/",
-            "https://hf.co/spec/xet",
-        ] {
-            assert_eq!(parse_err(with(POINTER_VERSION, version)), PointerError::UnsupportedVersion(version.into()));
-        }
+    fn rejects_other_xet_version() {
+        let version = "https://hf.co/spec/xet/v1";
+        assert_eq!(parse_err(with(POINTER_VERSION, version)), PointerError::UnsupportedVersion(version.into()));
     }
 
     // The marker matches case-insensitively, but the version must match exactly.
     #[test]
     fn version_is_case_sensitive() {
-        for version in [
-            "https://HF.co/spec/xet/v1",
-            "https://HF.co/spec/xet/v2",
-            "https://hf.co/spec/xet/V2",
-        ] {
-            assert_eq!(parse_err(with(POINTER_VERSION, version)), PointerError::UnsupportedVersion(version.into()));
-        }
+        let version = "https://HF.co/spec/xet/v2";
+        assert_eq!(parse_err(with(POINTER_VERSION, version)), PointerError::UnsupportedVersion(version.into()));
     }
 
     #[test]

@@ -20,7 +20,7 @@ same, and no signature changed.
 
 ## Migration
 
-- v1 pointers were only written before any release. There is no conversion: add the files again.
+- No `git-xet` release wrote v1 pointers. There is no conversion: add the files again.
 - Everything that reads or writes pointers must move to v2 together; a v1 reader rejects v2 pointers,
   and the reverse.
 - The same hash and size now give a different Git blob ID.
