@@ -608,11 +608,11 @@ impl AdaptiveConcurrencyController {
         if state_lg.bytes_sent_so_far >= self.min_bytes_required_for_adjustment
             && state_lg.completed_transmissions_count >= self.min_completed_transmissions_required_for_adjustment
             && (!transmission_successful
-                || (!partial_update && (!completed_in_time || model_state.recommended_adjustment == -1)))
+                || !completed_in_time
+                || (!partial_update && model_state.recommended_adjustment == -1))
         {
-            // Only adjust down on a completed transfer (or an explicit failure); intermediate progress reports
-            // from an in-flight transfer past ac_max_healthy_rtt must wait for completion so they don't ratchet
-            // permits down repeatedly before the transfer finishes.
+            // A low success ratio only adjusts down on a completed transfer.  A transfer past ac_max_healthy_rtt
+            // adjusts down on its partial reports too, as it is a sign of congestion before it completes.
             let old_concurrency = self.concurrency_semaphore.total_permits();
 
             // The semaphore does the bounds checking.  At the minimum the decrement is a no-op; skip the timer reset
@@ -1260,53 +1260,6 @@ mod tests {
 
     #[tokio::test]
     #[tracing_test::traced_test]
-    async fn test_partial_updates_past_max_healthy_rtt_do_not_decrease_concurrency() {
-        time::pause();
-
-        let controller = AdaptiveConcurrencyController::new_testing(8, (2, 16));
-
-        // Establish healthy history where predicted RTT at the next concurrency level already meets
-        // target_rtt, matching high-concurrency steady state while success_ratio stays healthy (> 0.8).
-        let training_sizes: [u64; 3] = [32 * 1024 * 1024, 48 * 1024 * 1024, 64 * 1024 * 1024];
-        for (i, &size) in training_sizes.iter().cycle().take(12).enumerate() {
-            let permit = controller.acquire_connection_permit().await.unwrap();
-            let duration_secs = 30 + (i as u64 % 3) * 15; // 30s, 45s, 60s -> < ac_max_healthy_rtt (90s)
-            advance(Duration::from_secs(duration_secs)).await;
-            permit.report_completion(size, true).await;
-            advance(Duration::from_millis(INCR_SPACING_MS + 10)).await;
-        }
-        assert!(controller.success_model_state().await.success_ratio > 0.8);
-
-        let permits_before = controller.total_permits();
-        let long_permit = controller.acquire_connection_permit().await.unwrap();
-        long_permit.transfer_starting().await;
-
-        // Cross ac_max_healthy_rtt while the transfer is still actively streaming partial progress.
-        advance(controller.config.client.ac_max_healthy_rtt + Duration::from_secs(1)).await;
-
-        for step in 1..=5 {
-            advance(Duration::from_millis(DECR_SPACING_MS + 10)).await;
-            controller
-                .report_and_update(&long_permit.info, Some(step * 1024 * 1024), true, true, 0.02)
-                .await;
-            assert_eq!(
-                controller.total_permits(),
-                permits_before,
-                "partial update {step} past ac_max_healthy_rtt must not decrement concurrency"
-            );
-        }
-
-        // The completed transfer exceeding ac_max_healthy_rtt decrements once and logs the RTT reason.
-        advance(Duration::from_millis(DECR_SPACING_MS + 10)).await;
-        long_permit.report_completion(TEST_TRANSFER_SIZE, true).await;
-
-        assert_eq!(controller.total_permits(), permits_before - 1);
-        assert!(logs_contain("exceeded max healthy RTT"));
-        assert!(!logs_contain("success ratio below threshold (connection struggling)"));
-    }
-
-    #[tokio::test]
-    #[tracing_test::traced_test]
     async fn test_decrease_reason_distinguishes_failure_and_success_ratio() {
         time::pause();
 
@@ -1352,6 +1305,35 @@ mod tests {
             advance(Duration::from_millis(100 * (1 + i as u64 % 4))).await;
             permit.report_completion(sizes[i % 4], true).await;
         }
+    }
+
+    /// A transfer that takes longer than ac_max_healthy_rtt decreases concurrency even while everything else calls for
+    /// an increase: the success ratio is healthy and the predicted RTT is under the target.  The log gives that
+    /// reason instead of the success ratio.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_transfer_past_max_healthy_rtt_decreases_with_its_own_reason() {
+        time::pause();
+
+        let controller = AdaptiveConcurrencyController::new_testing(2, (1, 32));
+        train_healthy(&controller, 6).await;
+        let before = controller.total_permits();
+
+        // As fast as the training transfers, 10 MB/s, so that the predicted RTT stays low.
+        let permit = controller.acquire_connection_permit().await.unwrap();
+        advance(Duration::from_secs(91)).await;
+        permit.report_completion(910 << 20, true).await;
+
+        assert_eq!(controller.success_model_state().await.recommended_adjustment, 1);
+        {
+            let state = controller.state.lock().await;
+            let reference_size = state.estimated_reference_transmission_size().unwrap();
+            let predicted = state.rtt_predictor.predicted_rtt(reference_size, before as f64 + 1.).unwrap();
+            assert!(predicted < state.config.client.ac_target_rtt.as_secs_f64(), "predicted {predicted} s");
+        }
+        assert_eq!(controller.total_permits(), before - 1);
+        assert!(logs_contain("reason: exceeded max healthy RTT (elapsed = 91.00s, max = 90.0s)"));
+        assert!(!logs_contain("success ratio below threshold"));
     }
 
     /// At the minimum, a decrease changes nothing, so it must not reset the adjustment timer (which also holds off
