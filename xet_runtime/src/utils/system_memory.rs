@@ -121,8 +121,15 @@ fn derive_download_buffer_defaults(usable: u64, fractions: &Fractions) -> Downlo
 fn probe_usable_memory() -> UsableMemory {
     use sysinfo::{MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
 
-    let mut system =
-        System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()));
+    // Without a readable system there is no host total and no cgroup limit to report.
+    let Ok(mut system) =
+        System::new_with_specifics(RefreshKind::nothing().with_memory(MemoryRefreshKind::nothing().with_ram()))
+    else {
+        return UsableMemory {
+            host_total: None,
+            cgroup_limit: None,
+        };
+    };
     let host_total = match system.total_memory() {
         0 => None,
         total => Some(total),
