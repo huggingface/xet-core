@@ -8,7 +8,7 @@ runs:
       shell: bash
       run: echo "toolchain=$(rustup show active-toolchain | awk '{print $1}')" >> "$GITHUB_OUTPUT"
     - name: Install Rust nightly
-      uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f  # master
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31  # master
       with:
         toolchain: nightly
         targets: wasm32-unknown-unknown
