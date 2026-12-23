@@ -78,7 +78,7 @@ fn invalid_pointer_advice(error: &PointerError) -> String {
         error => format!(
             "this file looks like a Xet pointer but is not valid ({error}), so it is not accepted. If it isn't \
              meant to be a pointer, make it larger than {MAX_POINTER_SIZE} bytes or change its \
-             `version https://hf.co/spec/xet/v1` or `oid xet:` lines"
+             `version https://hf.co/spec/xet/v2` or `oid xet:` lines"
         ),
     }
 }
