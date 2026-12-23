@@ -332,7 +332,16 @@ impl RetryWrapper {
         ProcFn: Fn(Response) -> ProcFut + Send + 'static,
         ProcFut: Future<Output = std::result::Result<T, RetryableReqwestError>> + 'static,
     {
-        let strategy = exponential_retry_delays(self.base_delay, self.max_attempts, self.max_duration).map(jitter);
+        // Set by an attempt whose reply carried Retry-After.  tokio-retry asks the strategy for the next delay only
+        // after an attempt fails, so the delay is the longer of the backoff and that Retry-After.  The delay runs
+        // before the next attempt's transfer_starting(), so it is not counted in the retried transfer's RTT.
+        let retry_after_wait = Arc::new(std::sync::Mutex::new(None::<Duration>));
+        let strategy = {
+            let retry_after_wait = retry_after_wait.clone();
+            exponential_retry_delays(self.base_delay, self.max_attempts, self.max_duration)
+                .map(jitter)
+                .map(move |delay| delay.max(retry_after_wait.lock().unwrap().take().unwrap_or_default()))
+        };
 
         info!(retry=?self, "Retry strategy");
 
@@ -341,7 +350,7 @@ impl RetryWrapper {
         let self_ = Arc::new(self);
         let try_count = AtomicUsize::new(0);
 
-        let retry_info = Arc::new((make_request, process_fn, try_count, self_.clone()));
+        let retry_info = Arc::new((make_request, process_fn, try_count, self_.clone(), retry_after_wait));
 
         let result = RetryIf::spawn(
             strategy,
@@ -349,7 +358,7 @@ impl RetryWrapper {
                 let retry_info = retry_info.clone();
 
                 async move {
-                    let (make_request, process_fn, try_count, self_) = retry_info.as_ref();
+                    let (make_request, process_fn, try_count, self_, retry_after_wait) = retry_info.as_ref();
 
                     if let Some(p) = &self_.connection_permit
                         && let Some(p) = p.lock().await.permit.as_ref()
@@ -362,9 +371,15 @@ impl RetryWrapper {
 
                     // Process the result to check status codes for error conditions, and
                     // possibly retry.
+                    let mut retry_after = None;
                     let checked_result = match resp_result {
                         Err(e) => Err(self_.process_error_response(try_idx, e)),
-                        Ok(resp) => self_.process_ok_response(try_idx, resp),
+                        Ok(resp) => {
+                            // Capped here, so that the retry wait and the controller's hold both see the same
+                            // bounded value.
+                            retry_after = retry_after_from_response(&resp).map(|d| d.min(self_.max_duration));
+                            self_.process_ok_response(try_idx, resp)
+                        },
                     };
 
                     // reply_bytes is ignored if the size was specified earlier, as in the case for upload.
@@ -406,12 +421,23 @@ impl RetryWrapper {
                                     permit.report_completion(0, false).await;
                                 }
                             },
-                            Err(RetryableReqwestError::RetryableError(_)) => {
+                            Err(RetryableReqwestError::RetryableError(e)) => {
                                 if let Some(permit) = permit_info.permit.as_ref() {
-                                    permit.report_retryable_failure().await;
+                                    if e.status() == Some(StatusCode::TOO_MANY_REQUESTS) {
+                                        permit.report_rate_limited(retry_after).await;
+                                    } else {
+                                        permit.report_retryable_failure().await;
+                                    }
                                 }
                             },
                         }
+                    }
+
+                    if let (Err(RetryableReqwestError::RetryableError(_)), Some(retry_after)) =
+                        (&processing_result, retry_after)
+                    {
+                        info!(api = self_.api_tag, "Retry-After: any retry waits at least {retry_after:?}");
+                        *retry_after_wait.lock().unwrap() = Some(retry_after);
                     }
 
                     processing_result
@@ -547,6 +573,20 @@ impl RetryWrapper {
     }
 }
 
+/// The Retry-After of a 429 or 503 reply, if it has a valid one.
+fn retry_after_from_response(resp: &Response) -> Option<Duration> {
+    if !matches!(resp.status(), StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE) {
+        return None;
+    }
+    resp.headers().get(reqwest::header::RETRY_AFTER).and_then(parse_retry_after)
+}
+
+/// Parses a Retry-After value in delay-seconds.  HTTP-date values are not supported and give `None`, so the retry
+/// waits only for the usual backoff, and a 429 holds concurrency increases as it does without a Retry-After.
+fn parse_retry_after(value: &reqwest::header::HeaderValue) -> Option<Duration> {
+    value.to_str().ok()?.trim().parse::<u64>().ok().map(Duration::from_secs)
+}
+
 /// Build pre-jitter retry delays from `base_delay`, raising by `base_delay / 1s` each step.
 ///
 /// `ExponentialBackoff::from_millis(base_delay_ms)` would use `base_delay_ms` as both the
@@ -668,7 +708,7 @@ mod tests {
     use reqwest_middleware::{ClientBuilder, ClientWithMiddleware};
     use serde::{Deserialize, Serialize};
     use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
+    use wiremock::{Mock, MockGuard, MockServer, ResponseTemplate};
     use xet_runtime::config::XetConfig;
     use xet_runtime::core::XetContext;
 
@@ -1261,5 +1301,262 @@ mod tests {
             .await;
 
         assert_eq!(result.unwrap().status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn test_parse_retry_after() {
+        let parse = |v: &str| parse_retry_after(&reqwest::header::HeaderValue::from_str(v).unwrap());
+        assert_eq!(parse("5"), Some(Duration::from_secs(5)));
+        assert_eq!(parse(" 5 "), Some(Duration::from_secs(5)));
+        assert_eq!(parse("0"), Some(Duration::ZERO));
+        assert_eq!(parse("999999"), Some(Duration::from_secs(999999)));
+        assert_eq!(parse("18446744073709551615"), Some(Duration::from_secs(u64::MAX)));
+        // u64::from_str accepts a leading '+'.  The standard allows only digits, but reading "+5" as 5 s is harmless.
+        assert_eq!(parse("+5"), Some(Duration::from_secs(5)));
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("  "), None);
+        assert_eq!(parse("-1"), None);
+        assert_eq!(parse("1.5"), None);
+        assert_eq!(parse("abc"), None);
+        assert_eq!(parse("18446744073709551616"), None);
+        assert_eq!(parse("99999999999999999999999"), None);
+        assert_eq!(parse("Wed, 21 Oct 2015 07:28:00 GMT"), None);
+        let not_text = reqwest::header::HeaderValue::from_bytes(b"5\xff").unwrap();
+        assert_eq!(parse_retry_after(&not_text), None);
+    }
+
+    /// Runs one GET of `p` through `wrapper`.  Returns the result, the number of requests sent and the time taken.
+    async fn timed_get(server: &MockServer, wrapper: RetryWrapper, p: &str) -> (Result<Response>, u32, Duration) {
+        let client = make_client();
+        let counter = Arc::new(AtomicU32::new(0));
+        let counter_ = counter.clone();
+        let url = format!("{}{p}", server.uri());
+        let start = std::time::Instant::now();
+        let result = wrapper
+            .run(move || {
+                counter_.fetch_add(1, Ordering::Relaxed);
+                client.clone().get(&url).send()
+            })
+            .await;
+        (result, counter.load(Ordering::SeqCst), start.elapsed())
+    }
+
+    /// Mounts `first` for one request to `p`, then 200 for every later one.
+    async fn mount_once_then_ok(server: &MockServer, p: &'static str, first: ResponseTemplate) -> [MockGuard; 2] {
+        [
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(first)
+                .up_to_n_times(1)
+                .mount_as_scoped(server)
+                .await,
+            Mock::given(method("GET"))
+                .and(path(p))
+                .respond_with(ResponseTemplate::new(200))
+                .mount_as_scoped(server)
+                .await,
+        ]
+    }
+
+    // The retry delays in these checks are 5 ms, so a wait of a second or more can only come from Retry-After.
+    const NO_RETRY_AFTER_WAIT: Duration = Duration::from_millis(900);
+
+    async fn check_retry_after_honored_on(server: &MockServer, status: u16) {
+        let p = if status == 429 { "/ra_429" } else { "/ra_503" };
+        let _g = mount_once_then_ok(server, p, ResponseTemplate::new(status).insert_header("Retry-After", "1")).await;
+
+        let (result, requests, elapsed) = timed_get(server, connection_wrapper("ra_honored"), p).await;
+
+        assert!(result.is_ok(), "{status}: {result:?}");
+        assert_eq!(requests, 2, "{status}");
+        assert!(elapsed >= Duration::from_secs(1), "{status}: retried after {elapsed:?}");
+    }
+
+    async fn check_retry_after_ignored_on_500(server: &MockServer) {
+        let p = "/ra_500";
+        let _g = mount_once_then_ok(server, p, ResponseTemplate::new(500).insert_header("Retry-After", "1")).await;
+
+        let (result, requests, elapsed) = timed_get(server, connection_wrapper("ra_500"), p).await;
+
+        assert!(result.is_ok());
+        assert_eq!(requests, 2);
+        assert!(elapsed < NO_RETRY_AFTER_WAIT, "waited {elapsed:?}");
+    }
+
+    async fn check_retry_after_invalid_value_ignored(server: &MockServer) {
+        let p = "/ra_invalid";
+        let _g = mount_once_then_ok(server, p, ResponseTemplate::new(429).insert_header("Retry-After", "soon")).await;
+
+        let (result, requests, elapsed) = timed_get(server, connection_wrapper("ra_invalid"), p).await;
+
+        assert!(result.is_ok());
+        assert_eq!(requests, 2);
+        assert!(elapsed < NO_RETRY_AFTER_WAIT, "waited {elapsed:?}");
+    }
+
+    async fn check_retry_after_capped_at_max_duration(server: &MockServer) {
+        let p = "/ra_capped";
+        let _g = mount_once_then_ok(server, p, ResponseTemplate::new(429).insert_header("Retry-After", "999999")).await;
+
+        let wrapper = connection_wrapper("ra_capped").with_max_duration(Duration::from_secs(1));
+        let (result, requests, elapsed) = timed_get(server, wrapper, p).await;
+
+        assert!(result.is_ok());
+        assert_eq!(requests, 2);
+        assert!(elapsed >= Duration::from_secs(1), "retried after {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "waited {elapsed:?}, past the 1 s cap");
+    }
+
+    async fn check_retry_after_no_wait_after_last_attempt(server: &MockServer) {
+        let p = "/ra_exhausted";
+        let _g = Mock::given(method("GET"))
+            .and(path(p))
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "1"))
+            .mount_as_scoped(server)
+            .await;
+
+        // One retry: one wait between the two attempts, none after the last.
+        let wrapper = connection_wrapper("ra_exhausted").with_max_attempts(1);
+        let (result, requests, elapsed) = timed_get(server, wrapper, p).await;
+
+        assert!(result.is_err());
+        assert_eq!(requests, 2);
+        assert!(elapsed >= Duration::from_secs(1), "retried after {elapsed:?}");
+        assert!(elapsed < Duration::from_millis(1900), "waited {elapsed:?} after the last attempt");
+    }
+
+    async fn check_retry_after_429_no_retry(server: &MockServer) {
+        let p = "/ra_no_retry";
+        let _g = mount_once_then_ok(server, p, ResponseTemplate::new(429).insert_header("Retry-After", "1")).await;
+
+        let wrapper = connection_wrapper("ra_no_retry").with_429_no_retry();
+        let (result, requests, elapsed) = timed_get(server, wrapper, p).await;
+
+        assert!(result.is_err());
+        assert_eq!(requests, 1);
+        assert!(elapsed < NO_RETRY_AFTER_WAIT, "waited {elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn test_retry_after() {
+        // One server for all checks; see test_retry_wrapper.
+        let server = MockServer::start().await;
+
+        check_retry_after_honored_on(&server, 429).await;
+        check_retry_after_honored_on(&server, 503).await;
+        check_retry_after_ignored_on_500(&server).await;
+        check_retry_after_invalid_value_ignored(&server).await;
+        check_retry_after_capped_at_max_duration(&server).await;
+        check_retry_after_no_wait_after_last_attempt(&server).await;
+        check_retry_after_429_no_retry(&server).await;
+    }
+
+    /// A controller that adjusts on every report: no minimum bytes or transfers, a 1 ms window, and
+    /// ac_max_healthy_rtt of 500 ms, well under a 1 s Retry-After.
+    fn eager_controller() -> (XetContext, Arc<AdaptiveConcurrencyController>) {
+        let mut config = XetConfig::new();
+        config.client.ac_max_healthy_rtt = Duration::from_millis(500);
+        config.client.ac_min_adjustment_window_ms = 1;
+        let ctx = XetContext::from_external(tokio::runtime::Handle::current(), config);
+        let controller = AdaptiveConcurrencyController::new(ctx.clone(), "eager", 8, (1, 16), 0, 0);
+        (ctx, controller)
+    }
+
+    /// Runs one GET of `p` with a permit from `controller`, with waits capped at 1 s (retry_max_duration); returns
+    /// the result and the time taken.
+    async fn get_with_permit(
+        server: &MockServer,
+        ctx: XetContext,
+        controller: &Arc<AdaptiveConcurrencyController>,
+        p: &str,
+    ) -> (Result<Response>, Duration) {
+        let permit = controller.acquire_connection_permit().await.unwrap();
+        // Let the controller's adjustment window pass.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let client = make_client();
+        let url = format!("{}{p}", server.uri());
+        let start = std::time::Instant::now();
+        let result = RetryWrapper::new(ctx, "permit")
+            .with_base_delay(Duration::from_millis(5))
+            .with_max_attempts(3)
+            .with_max_duration(Duration::from_secs(1))
+            .with_connection_permit(permit, Some(1))
+            .run(move || client.clone().get(&url).send())
+            .await;
+        (result, start.elapsed())
+    }
+
+    /// A 429 with Retry-After starts the controller's increase hold and decreases concurrency once.  The wait happens
+    /// before the retried transfer starts, so it does not count in that transfer's RTT: if it did, the retried
+    /// transfer would exceed ac_max_healthy_rtt and decrease concurrency a second time.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_retry_after_429_holds_increases_and_is_not_counted_in_rtt() {
+        let server = MockServer::start().await;
+        let p = "/ra_permit_429";
+        let _g = mount_once_then_ok(&server, p, ResponseTemplate::new(429).insert_header("Retry-After", "1")).await;
+        let (ctx, controller) = eager_controller();
+
+        let (result, elapsed) = get_with_permit(&server, ctx, &controller, p).await;
+
+        assert!(result.is_ok());
+        assert!(elapsed >= Duration::from_secs(1), "retried after {elapsed:?}");
+        assert!(logs_contain("rate limited (HTTP 429, Retry-After = 1s)"));
+        assert_eq!(controller.total_permits(), 7);
+        assert!(!logs_contain("exceeded max healthy RTT"));
+    }
+
+    /// A 429 without Retry-After also starts the hold.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_429_without_retry_after_holds_increases() {
+        let server = MockServer::start().await;
+        let p = "/ra_permit_429_none";
+        let _g = mount_once_then_ok(&server, p, ResponseTemplate::new(429)).await;
+        let (ctx, controller) = eager_controller();
+
+        let (result, _) = get_with_permit(&server, ctx, &controller, p).await;
+
+        assert!(result.is_ok());
+        assert!(logs_contain("rate limited (HTTP 429, Retry-After = none)"));
+        assert_eq!(controller.total_permits(), 7);
+    }
+
+    /// A 503 with Retry-After delays the retry but is an ordinary failure for the controller: no hold.
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_503_with_retry_after_does_not_hold_increases() {
+        let server = MockServer::start().await;
+        let p = "/ra_permit_503";
+        let _g = mount_once_then_ok(&server, p, ResponseTemplate::new(503).insert_header("Retry-After", "1")).await;
+        let (ctx, controller) = eager_controller();
+
+        let (result, elapsed) = get_with_permit(&server, ctx, &controller, p).await;
+
+        assert!(result.is_ok());
+        assert!(elapsed >= Duration::from_secs(1), "retried after {elapsed:?}");
+        assert!(!logs_contain("rate limited"));
+        assert_eq!(controller.total_permits(), 7);
+    }
+
+    /// A Retry-After too large to add to an Instant is capped at retry_max_duration where it is read, so the
+    /// controller's hold sees the same bounded value as the retry wait.  Uncapped, computing the hold's deadline
+    /// panicked with "overflow when adding duration to instant".
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn test_huge_retry_after_is_capped_before_the_hold() {
+        let server = MockServer::start().await;
+        let p = "/ra_permit_huge";
+        let huge = ResponseTemplate::new(429).insert_header("Retry-After", "18446744073709551615");
+        let _g = mount_once_then_ok(&server, p, huge).await;
+        let (ctx, controller) = eager_controller();
+
+        let (result, elapsed) = get_with_permit(&server, ctx, &controller, p).await;
+
+        assert!(result.is_ok());
+        assert!(elapsed >= Duration::from_secs(1), "retried after {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "waited {elapsed:?}, past the 1 s cap");
+        assert!(logs_contain("rate limited (HTTP 429, Retry-After = 1s)"));
     }
 }
