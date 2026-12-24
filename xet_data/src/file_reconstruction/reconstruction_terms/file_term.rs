@@ -11,7 +11,7 @@ use xet_client::cas_types::{ChunkRange, FileRange, HttpRange};
 use xet_client::chunk_cache::ChunkCache;
 use xet_core_structures::merklehash::MerkleHash;
 use xet_runtime::core::XetContext;
-use xet_runtime::utils::UniqueId;
+use xet_runtime::utils::{ClosureGuard, UniqueId};
 
 use super::super::FileReconstructionError;
 use super::super::data_writer::DataFuture;
@@ -70,6 +70,9 @@ impl FileTerm {
     /// report, since the block was already reported by the term that triggered the download).
     /// Otherwise, spawns a task that calls retrieve_data, which uses single-flight to ensure
     /// only one download per xorb block (other callers wait without acquiring CAS permits).
+    ///
+    /// Dropping the returned future aborts that task, so a cancelled or failed reconstruction
+    /// stops its downloads instead of leaving them to finish in the background.
     pub async fn get_data_task(
         &self,
         ctx: XetContext,
@@ -94,7 +97,13 @@ impl FileTerm {
             Ok(file_term.extract_bytes(&xorb_block_data))
         });
 
-        Ok(Box::pin(async move { task.await? }))
+        // Built outside the future so that dropping it, even before its first poll, aborts the task.
+        let abort_handle = task.abort_handle();
+        let abort_on_drop = ClosureGuard::new(move || abort_handle.abort());
+        Ok(Box::pin(async move {
+            let _abort_on_drop = abort_on_drop;
+            task.await?
+        }))
     }
 }
 
@@ -365,9 +374,10 @@ pub async fn retrieve_file_term_block(
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
     use more_asserts::assert_le;
-    use xet_client::cas_client::{ClientTestingUtils, LocalClient, RandomFileContents};
+    use xet_client::cas_client::{ClientTestingUtils, DirectAccessClient, LocalClient, RandomFileContents};
     use xet_client::cas_types::{ChunkRange, FileRange};
     use xet_runtime::core::XetContext;
     use xet_runtime::utils::UniqueId;
@@ -864,5 +874,34 @@ mod tests {
         ];
         let (runtime, client, file_contents) = setup_test_file(term_spec).await;
         retrieve_and_verify(&runtime, &client, &file_contents, None).await;
+    }
+
+    /// Dropping the future from `get_data_task` must abort the spawned fetch rather than leave it running (#942).
+    #[tokio::test]
+    async fn test_dropping_data_future_aborts_fetch() {
+        let (ctx, client, file_contents) = setup_test_file(&[(1, (0, 4))]).await;
+        let dyn_client: Arc<dyn Client> = client.clone();
+        let file_range = FileRange::new(0, file_contents.data.len() as u64);
+        let (_, _, file_terms) =
+            retrieve_file_term_block(&ctx, dyn_client.clone(), file_contents.file_hash, file_range)
+                .await
+                .unwrap()
+                .unwrap();
+        let xorb_block = file_terms[0].xorb_block.clone();
+        let idle_count = Arc::strong_count(&xorb_block);
+
+        // Hold the fetch in `acquire_download_permit`, so it can only end early by being aborted.
+        client.set_api_delay_range(Some(Duration::from_secs(60)..Duration::from_secs(60)));
+        let data_future = file_terms[0].get_data_task(ctx, dyn_client, None, None).await.unwrap();
+        assert!(Arc::strong_count(&xorb_block) > idle_count, "the fetch task should hold the xorb block");
+
+        drop(data_future);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&xorb_block) > idle_count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the fetch task kept running after its future was dropped");
     }
 }
