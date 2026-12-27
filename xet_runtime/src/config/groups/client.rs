@@ -62,6 +62,33 @@ crate::config::macros::xet_config_group!(client, {
     /// Use the environment variable `HF_XET_CLIENT_READ_TIMEOUT` to set this value.
     ref read_timeout: Duration = Duration::from_secs(300);
 
+    /// Evaluation window for detecting stalled or trickling download streams.
+    /// If a range download transfers fewer bytes than the minimum speed threshold
+    /// over this window, the stream is aborted and retried on a fresh connection.
+    /// Set to 0 to disable stall detection.
+    ///
+    /// The default value is 15 seconds.
+    ///
+    /// Use the environment variable `HF_XET_CLIENT_DOWNLOAD_STALL_WINDOW` to set this value.
+    ref download_stall_window: Duration = Duration::from_secs(15);
+
+    /// Absolute minimum throughput (in bytes/sec) for a download stream before it is
+    /// considered stalled and retried on a fresh connection.
+    ///
+    /// The default value is 32kb.
+    ///
+    /// Use the environment variable `HF_XET_CLIENT_DOWNLOAD_MIN_SPEED` to set this value.
+    ref download_min_speed: ByteSize = ByteSize::from("32kb");
+
+    /// Minimum fraction of the estimated per-connection fair-share bandwidth below which
+    /// a download stream is considered a straggler and retried on a fresh connection.
+    /// Set to 0.0 to use only `download_min_speed`.
+    ///
+    /// The default value is 0.15.
+    ///
+    /// Use the environment variable `HF_XET_CLIENT_DOWNLOAD_MIN_SPEED_RATIO` to set this value.
+    ref download_min_speed_ratio: f64 = 0.15;
+
     /// Send a report of a successful partial upload every 512kb.
     ///
     /// The default value is 524288.

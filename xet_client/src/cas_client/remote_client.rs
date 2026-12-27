@@ -1,4 +1,6 @@
 use std::sync::Arc;
+#[cfg(not(target_family = "wasm"))]
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use anyhow::anyhow;
@@ -24,6 +26,8 @@ use super::adaptive_concurrency::{
 };
 use super::auth::AuthConfig;
 use super::interface::{ShardUploadProgressCallback, URLProvider};
+#[cfg(not(target_family = "wasm"))]
+use super::progress_tracked_streams::StallDetectingStream;
 use super::progress_tracked_streams::{
     DownloadProgressStream, ProgressCallback, StreamProgressReporter, UploadProgressStream,
 };
@@ -1058,6 +1062,15 @@ impl Client for RemoteClient {
             transfer_reporter = transfer_reporter.with_progress_callback(cb);
         }
 
+        #[cfg(not(target_family = "wasm"))]
+        let stall_window = self.ctx.config.client.download_stall_window;
+        #[cfg(not(target_family = "wasm"))]
+        let max_attempts = self.ctx.config.client.retry_max_attempts;
+        #[cfg(not(target_family = "wasm"))]
+        let download_controller = self.download_concurrency_controller.clone();
+        #[cfg(not(target_family = "wasm"))]
+        let body_attempt_counter = Arc::new(AtomicUsize::new(0));
+
         let result = RetryWrapper::new(self.ctx.clone(), api_tag)
             .with_retry_on_403()
             .with_connection_permit(download_permit, None)
@@ -1105,6 +1118,10 @@ impl Client for RemoteClient {
                 },
                 move |resp: Response| {
                     let transfer_reporter = transfer_reporter.clone();
+                    #[cfg(not(target_family = "wasm"))]
+                    let download_controller = download_controller.clone();
+                    #[cfg(not(target_family = "wasm"))]
+                    let body_attempt_counter = body_attempt_counter.clone();
                     async move {
                         let content_type = resp
                             .headers()
@@ -1166,6 +1183,29 @@ impl Client for RemoteClient {
                             let mut buffer = Vec::with_capacity(capacity);
                             let mut writer = std::io::Cursor::new(&mut buffer);
 
+                            #[cfg(not(target_family = "wasm"))]
+                            let result = {
+                                let attempt = body_attempt_counter.fetch_add(1, Ordering::Relaxed);
+                                let is_final_attempt = attempt + 1 >= max_attempts;
+                                if !is_final_attempt && !stall_window.is_zero() {
+                                    let min_speed_bps = download_controller.min_healthy_download_speed_bps().await;
+                                    let monitored_stream =
+                                        StallDetectingStream::wrap_stream(incoming_stream, stall_window, min_speed_bps);
+                                    xet_core_structures::xorb_object::deserialize_async::deserialize_chunks_to_writer_from_stream(
+                                        monitored_stream,
+                                        &mut writer,
+                                    )
+                                    .await
+                                } else {
+                                    xet_core_structures::xorb_object::deserialize_async::deserialize_chunks_to_writer_from_stream(
+                                        incoming_stream,
+                                        &mut writer,
+                                    )
+                                    .await
+                                }
+                            };
+
+                            #[cfg(target_family = "wasm")]
                             let result = xet_core_structures::xorb_object::deserialize_async::deserialize_chunks_to_writer_from_stream(
                                 incoming_stream,
                                 &mut writer,

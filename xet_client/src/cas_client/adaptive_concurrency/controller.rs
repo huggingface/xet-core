@@ -422,6 +422,39 @@ impl AdaptiveConcurrencyController {
             .latency_model_state(self.concurrency_semaphore.active_permits() as f64)
     }
 
+    /// Returns the adaptive minimum acceptable throughput (bytes/sec) for a single
+    /// download stream based on the current link bandwidth model and concurrency limit.
+    ///
+    /// Uses `predicted_bandwidth / total_permits * download_min_speed_ratio` once at least
+    /// 4 transmissions have completed, floored at `download_min_speed`. Dividing by
+    /// `total_permits` (rather than `active_permits`) avoids falsely aborting healthy tail
+    /// connections whose single-stream throughput is bounded by TCP BDP.
+    pub async fn min_healthy_download_speed_bps(&self) -> u64 {
+        const MIN_COMPLETED_FOR_ADAPTIVE_FLOOR: u64 = 4;
+
+        let floor = self.config.client.download_min_speed.as_u64();
+        let ratio = self.config.client.download_min_speed_ratio;
+        if ratio <= 0.0 {
+            return floor;
+        }
+
+        let state = self.state.lock().await;
+        if state.completed_transmissions_count < MIN_COMPLETED_FOR_ADAPTIVE_FLOOR {
+            return floor;
+        }
+
+        let Some(predicted_bw) = state.rtt_predictor.predicted_bandwidth() else {
+            return floor;
+        };
+        if !predicted_bw.is_finite() || predicted_bw <= 0.0 {
+            return floor;
+        }
+
+        let total_permits = self.concurrency_semaphore.total_permits().max(1) as f64;
+        let adaptive_min = ((predicted_bw / total_permits) * ratio) as u64;
+        floor.max(adaptive_min)
+    }
+
     /// Update the controller with the results of a transfer.
     ///
     /// This function is called by the ConnectionPermit to update the controller with the results of a transfer.
@@ -1166,6 +1199,35 @@ mod tests {
         assert!(
             small_concurrency >= large_concurrency,
             "Small-transfer concurrency ({small_concurrency}) should be >= large-transfer concurrency ({large_concurrency})"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_min_healthy_download_speed_adapts_to_bandwidth() {
+        time::pause();
+        advance(Duration::from_millis(INCR_SPACING_MS + 1)).await;
+
+        let controller = AdaptiveConcurrencyController::new_testing(4, (1, 16));
+        let floor = controller.config.client.download_min_speed.as_u64();
+
+        // Cold start (< 4 completed transmissions) uses the absolute floor.
+        assert_eq!(controller.min_healthy_download_speed_bps().await, floor);
+
+        // Train on an 80 MB/s link with varying transfer sizes.
+        let sizes: Vec<u64> = vec![4 * 1024 * 1024, 8 * 1024 * 1024, 16 * 1024 * 1024, 32 * 1024 * 1024];
+        let bandwidth = 80.0 * 1024.0 * 1024.0;
+        let _ = train_controller(&controller, &sizes, bandwidth, 12).await;
+
+        let adaptive_min = controller.min_healthy_download_speed_bps().await;
+        let total_permits = controller.total_permits() as f64;
+        let fair_share = bandwidth / total_permits;
+
+        // Adaptive threshold should be well above the 32 KB/s floor on an 80 MB/s link,
+        // yet comfortably below fair share so healthy peer connections are never aborted.
+        assert!(adaptive_min > floor * 4, "expected adaptive min ({adaptive_min}) > 4x floor ({})", floor * 4);
+        assert!(
+            (adaptive_min as f64) < fair_share * 0.5,
+            "expected adaptive min ({adaptive_min}) < 50% of fair share ({fair_share:.0})"
         );
     }
 }
