@@ -1065,11 +1065,13 @@ impl Client for RemoteClient {
         #[cfg(not(target_family = "wasm"))]
         let stall_window = self.ctx.config.client.download_stall_window;
         #[cfg(not(target_family = "wasm"))]
-        let max_attempts = self.ctx.config.client.retry_max_attempts;
+        let max_retries = self.ctx.config.client.retry_max_attempts;
         #[cfg(not(target_family = "wasm"))]
         let download_controller = self.download_concurrency_controller.clone();
         #[cfg(not(target_family = "wasm"))]
-        let body_attempt_counter = Arc::new(AtomicUsize::new(0));
+        let request_attempts = Arc::new(AtomicUsize::new(0));
+        #[cfg(not(target_family = "wasm"))]
+        let request_attempts_for_req = request_attempts.clone();
 
         let result = RetryWrapper::new(self.ctx.clone(), api_tag)
             .with_retry_on_403()
@@ -1078,6 +1080,8 @@ impl Client for RemoteClient {
                 move || {
                     let http_client = http_client.clone();
                     let url_info = url_info.clone();
+                    #[cfg(not(target_family = "wasm"))]
+                    request_attempts_for_req.fetch_add(1, Ordering::Relaxed);
 
                     async move {
                         let (url_string, url_ranges) = url_info
@@ -1121,7 +1125,7 @@ impl Client for RemoteClient {
                     #[cfg(not(target_family = "wasm"))]
                     let download_controller = download_controller.clone();
                     #[cfg(not(target_family = "wasm"))]
-                    let body_attempt_counter = body_attempt_counter.clone();
+                    let request_attempts = request_attempts.clone();
                     async move {
                         let content_type = resp
                             .headers()
@@ -1185,8 +1189,10 @@ impl Client for RemoteClient {
 
                             #[cfg(not(target_family = "wasm"))]
                             let result = {
-                                let attempt = body_attempt_counter.fetch_add(1, Ordering::Relaxed);
-                                let is_final_attempt = attempt + 1 >= max_attempts;
+                                // RetryWrapper runs 1 initial attempt + max_retries retries (0-indexed: 0..=max_retries).
+                                // Counting in make_request ensures earlier HTTP/network failures are included.
+                                let current_attempt = request_attempts.load(Ordering::Relaxed).saturating_sub(1);
+                                let is_final_attempt = current_attempt >= max_retries;
                                 if !is_final_attempt && !stall_window.is_zero() {
                                     let min_speed_bps = download_controller.min_healthy_download_speed_bps().await;
                                     let monitored_stream =
