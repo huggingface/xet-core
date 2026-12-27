@@ -11,7 +11,7 @@ use tracing::warn;
 
 use super::constants::{TARGET_CHUNK_SIZE, XORB_BLOCK_SIZE};
 use super::xorb_chunk_format::{deserialize_chunk, deserialize_chunk_header, serialize_chunk, write_chunk_header};
-use super::{CompressionScheme, RawXorbData, XorbChunkHeader};
+use super::{ChunkDecompressor, CompressionScheme, RawXorbData, XorbChunkHeader};
 use crate::error::{CoreError, Validate};
 use crate::merklehash::{ChunkHashList, DataHash, MerkleHash};
 use crate::metadata_shard::chunk_verification::range_hash_from_chunks;
@@ -1751,6 +1751,9 @@ pub fn reconstruct_xorb_with_footer(
     let mut reader = Cursor::new(raw_data);
     let mut chunk_hash_and_size: Vec<(MerkleHash, u64)> = Vec::new();
     let mut info = XorbObjectInfoV1::default();
+    let mut decompressor = ChunkDecompressor::default();
+    let mut compressed_buf = Vec::new();
+    let mut uncompressed_data = Vec::new();
 
     while (reader.position() as usize) < raw_data.len() {
         let chunk_header = match deserialize_chunk_header(&mut reader) {
@@ -1763,14 +1766,14 @@ pub fn reconstruct_xorb_with_footer(
         };
 
         let compressed_len = chunk_header.get_compressed_length() as usize;
-        let mut compressed_buf = vec![0u8; compressed_len];
+        compressed_buf.resize(compressed_len, 0);
         reader
             .read_exact(&mut compressed_buf)
             .map_err(|e| CoreError::MalformedData(format!("Failed to read chunk data: {e}")))?;
 
-        let uncompressed_data = chunk_header
-            .get_compression_scheme()?
-            .decompress_from_slice(&compressed_buf)
+        uncompressed_data.resize(chunk_header.get_uncompressed_length() as usize, 0);
+        decompressor
+            .decompress_into(chunk_header.get_compression_scheme()?, &compressed_buf, &mut uncompressed_data)
             .map_err(|e| CoreError::MalformedData(format!("Failed to decompress chunk: {e}")))?;
 
         let chunk_hash = crate::merklehash::compute_data_hash(&uncompressed_data);
@@ -2757,6 +2760,21 @@ mod tests {
 
         // Verify chunk boundary offsets are cumulative (8-byte header per chunk + data)
         assert_eq!(xorb_obj.info.chunk_boundary_offsets.len(), 3);
+    }
+
+    #[test]
+    fn test_reconstruct_xorb_with_footer_rejects_wrong_uncompressed_length() {
+        let data = vec![7u8; 4096];
+        for scheme in [CompressionScheme::LZ4, CompressionScheme::ByteGrouping4LZ4] {
+            let compressed = scheme.compress_from_slice(&data).unwrap();
+            let header = XorbChunkHeader::new(scheme, compressed.len() as u32, data.len() as u32 - 1);
+            let mut raw = Vec::new();
+            write_chunk_header(&mut raw, &header).unwrap();
+            raw.extend_from_slice(&compressed);
+
+            let result = super::reconstruct_xorb_with_footer(&mut Vec::new(), &raw);
+            assert!(matches!(result, Err(CoreError::MalformedData(_))), "{scheme}");
+        }
     }
 
     #[test]

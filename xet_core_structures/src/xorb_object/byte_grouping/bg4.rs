@@ -119,14 +119,26 @@ pub fn bg4_regroup_separate(groups: &[Vec<u8>]) -> Vec<u8> {
 }
 
 pub fn bg4_regroup_together(g: &[u8]) -> Vec<u8> {
+    let mut data = vec![0u8; g.len()];
+    bg4_regroup_together_into(g, &mut data);
+    data
+}
+
+/// Regroups `g` into `out`, overwriting all of it.
+///
+/// # Panics
+///
+/// Panics if `out` and `g` have different lengths.
+pub fn bg4_regroup_together_into(g: &[u8], out: &mut [u8]) {
+    assert_eq!(g.len(), out.len(), "bg4 regroup output length must match its input");
+
     let n = g.len();
     let split = n / 4;
     let rem = n % 4;
 
-    let mut data = vec![0u8; n];
-
+    // SAFETY: the four groups partition `g`, and every write is below `n`, the length of `out` checked above.
     unsafe {
-        let data = data.as_mut_ptr();
+        let data = out.as_mut_ptr();
         let g0 = g.as_ptr();
         let g1 = g0.add(split + 1.min(rem));
         let g2 = g1.add(split + 1.min(rem.saturating_sub(1)));
@@ -155,8 +167,6 @@ pub fn bg4_regroup_together(g: &[u8]) -> Vec<u8> {
             _ => (),
         }
     }
-
-    data
 }
 
 pub fn bg4_regroup_together_combined_write_4(g: &[u8]) -> Vec<u8> {
@@ -289,11 +299,21 @@ mod tests {
             let regrouped = bg4_regroup_together(&groups);
             assert_eq!(regrouped, data);
 
+            let mut regrouped = vec![0xAA; n];
+            bg4_regroup_together_into(&groups, &mut regrouped);
+            assert_eq!(regrouped, data);
+
             let regrouped = bg4_regroup_together_combined_write_4(&groups);
             assert_eq!(regrouped, data);
 
             let regrouped = bg4_regroup_together_combined_write_8(&groups);
             assert_eq!(regrouped, data);
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "bg4 regroup output length must match its input")]
+    fn test_regroup_into_rejects_wrong_output_length() {
+        bg4_regroup_together_into(&[0; 8], &mut [0; 7]);
     }
 }
