@@ -79,7 +79,7 @@ itertools = "0.14"
 jiff = { version = "1", default-features = false, features = ["std"] }
 konst = "0.4"
 libc = "0.2"
-lz4_flex = "1.0.0"
+lz4_flex = "1.0.1"
 mockall = "0.14"
 more-asserts = "0.3"
 oneshot = "0.1"
