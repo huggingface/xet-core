@@ -16,14 +16,14 @@
         pkgs = import nixpkgs { inherit system; };
         fenixPkgs = fenix.packages.${system};
 
-        # CI pins rustc/cargo/clippy to 1.95.0 (.github/workflows/ci.yml) and
+        # CI pins rustc/cargo/clippy to 1.97.1 (.github/workflows/ci.yml) and
         # formats with nightly rustfmt. Combine individual components instead
         # of whole toolchains so nightly's rustfmt binary wins without
         # colliding with stable's: `cargo fmt` then runs on nightly rustfmt
-        # while build/test/clippy stay on 1.95.0.
+        # while build/test/clippy stay on 1.97.1.
         stable = fenixPkgs.toolchainOf {
-          channel = "1.95.0";
-          sha256 = "sha256-gh/xTkxKHL4eiRXzWv8KP7vfjSk61Iq48x47BEDFgfk=";
+          channel = "1.97.1";
+          sha256 = "sha256-A1abGIbOtcBSdrUMhDGrER3pRM1hQP4fp9gh3Y4PKc8=";
         };
         nightly = fenixPkgs.toolchainOf {
           channel = "nightly";

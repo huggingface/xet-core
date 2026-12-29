@@ -31,7 +31,7 @@ jobs:
           python-version: '3.10'
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f  # master
         with:
-          toolchain: 1.95.0
+          toolchain: 1.97.1
       - uses: huggingface/hf-workflows/.github/actions/setup-hf-registry-proxies@21845492ef47d4e46b07a3b2a6e14fd4748c39cc  # main
       - name: Create venv
         run: python3 -m venv .venv
