@@ -4,16 +4,18 @@
 //! It tracks active connections and applies delays or rejects requests based on the configured profile.
 //! The profile can be updated dynamically via the HTTP API.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::http::StatusCode;
+use axum::http::header::RETRY_AFTER;
 use axum::response::{IntoResponse, Response};
 use rand::RngExt;
 use rand::rngs::ThreadRng;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
+use tokio::time::Instant;
 
 /// Configuration profile for server latency simulation (delays and congestion).
 ///
@@ -36,9 +38,20 @@ pub struct ServerLatencyProfile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub congestion_penalty_ms: Option<(u64, u64)>,
 
-    /// Probability of returning 503 when degraded (0.0-1.0).
+    /// Probability of returning a congestion error when degraded (0.0-1.0).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub congestion_error_rate: Option<f64>,
+
+    /// If set, a congestion error is a 429 (Too Many Requests) with this Retry-After, in seconds.  Otherwise it is a
+    /// 500.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub congestion_retry_after_secs: Option<u64>,
+
+    /// Bandwidth shared by all term downloads, in bytes per second.  Unlike with a network profile, a download then
+    /// stays active for as long as it takes to send; in front of the network proxy, socket buffers take several MB of
+    /// it at once.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub term_download_bytes_per_sec: Option<u64>,
 }
 
 impl ServerLatencyProfile {
@@ -102,19 +115,38 @@ impl ServerLatencyProfile {
 pub struct ConnectionGuard {
     state: Arc<LatencySimulation>,
     should_simulate_error: bool,
+    retry_after_secs: Option<u64>,
 }
 
 impl ConnectionGuard {
     /// Returns an error response if latency simulation indicates an error should be simulated.
     ///
-    /// Returns `Some(Response)` with INTERNAL_SERVER_ERROR if the connection should be rejected,
-    /// or `None` if the request should proceed normally.
+    /// Returns `Some(Response)` with INTERNAL_SERVER_ERROR, or with TOO_MANY_REQUESTS if a Retry-After is configured,
+    /// if the connection should be rejected, or `None` if the request should proceed normally.
     pub fn simulate_error(&self) -> Option<Response> {
-        if self.should_simulate_error {
-            Some((StatusCode::INTERNAL_SERVER_ERROR, "Server error").into_response())
-        } else {
-            None
+        if !self.should_simulate_error {
+            return None;
         }
+        self.state.congestion_errors.fetch_add(1, Ordering::Relaxed);
+        Some(match self.retry_after_secs {
+            Some(secs) => (StatusCode::TOO_MANY_REQUESTS, [(RETRY_AFTER, secs.to_string())]).into_response(),
+            None => (StatusCode::INTERNAL_SERVER_ERROR, "Server error").into_response(),
+        })
+    }
+
+    /// Waits until a term download may send its next `n_bytes`, behind what other downloads are already waiting to
+    /// send.
+    pub async fn wait_to_send(&self, n_bytes: usize) {
+        let Some(bytes_per_sec) = self.state.profile.read().await.term_download_bytes_per_sec else {
+            return;
+        };
+        let sent_at = {
+            let mut link_free_at = self.state.link_free_at.lock().unwrap();
+            *link_free_at =
+                (*link_free_at).max(Instant::now()) + Duration::from_secs_f64(n_bytes as f64 / bytes_per_sec as f64);
+            *link_free_at
+        };
+        tokio::time::sleep_until(sent_at).await;
     }
 }
 
@@ -128,6 +160,10 @@ impl Drop for ConnectionGuard {
 pub(super) struct LatencySimulation {
     profile: RwLock<ServerLatencyProfile>,
     active_connections: AtomicU64,
+    /// Number of requests answered with a congestion error so far.
+    pub(super) congestion_errors: Arc<AtomicU64>,
+    /// When the link that term downloads share has sent everything they are waiting to send.
+    link_free_at: Mutex<Instant>,
 }
 
 impl LatencySimulation {
@@ -135,6 +171,8 @@ impl LatencySimulation {
         Arc::new(Self {
             profile: RwLock::new(ServerLatencyProfile::default()),
             active_connections: AtomicU64::new(0),
+            congestion_errors: Arc::default(),
+            link_free_at: Mutex::new(Instant::now()),
         })
     }
 
@@ -154,6 +192,12 @@ impl LatencySimulation {
         }
         if let Some(rate) = update.congestion_error_rate {
             profile.congestion_error_rate = Some(rate);
+        }
+        if let Some(secs) = update.congestion_retry_after_secs {
+            profile.congestion_retry_after_secs = Some(secs);
+        }
+        if let Some(bandwidth) = update.term_download_bytes_per_sec {
+            profile.term_download_bytes_per_sec = Some(bandwidth);
         }
     }
 
@@ -207,6 +251,7 @@ impl LatencySimulation {
         ConnectionGuard {
             state: Arc::clone(self),
             should_simulate_error,
+            retry_after_secs: profile.congestion_retry_after_secs,
         }
     }
 }
@@ -275,10 +320,36 @@ mod tests {
             connection_degradation_threshold: Some(0),
             congestion_error_rate: Some(1.0),
             congestion_penalty_ms: Some((0, 0)),
+            ..Default::default()
         })
         .await;
         let guard = sim.register_connection().await;
-        assert!(guard.simulate_error().is_some());
+        assert_eq!(guard.simulate_error().unwrap().status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(sim.congestion_errors.load(Ordering::Relaxed), 1);
         drop(guard);
+    }
+
+    #[tokio::test]
+    async fn congestion_error_with_retry_after_is_a_429() {
+        let sim = LatencySimulation::new();
+        sim.update_profile(ServerLatencyProfile {
+            connection_degradation_threshold: Some(1),
+            congestion_error_rate: Some(1.0),
+            congestion_retry_after_secs: Some(5),
+            ..Default::default()
+        })
+        .await;
+
+        let within_limit = sim.register_connection().await;
+        assert!(within_limit.simulate_error().is_none());
+
+        let response = sim.register_connection().await.simulate_error().unwrap();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers()[RETRY_AFTER], "5");
+        assert_eq!(sim.congestion_errors.load(Ordering::Relaxed), 1);
+
+        // The refused request no longer counts, so there is room again once the first one ends.
+        drop(within_limit);
+        assert!(sim.register_connection().await.simulate_error().is_none());
     }
 }

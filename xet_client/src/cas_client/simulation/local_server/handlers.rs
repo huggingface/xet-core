@@ -14,6 +14,7 @@
 //! Errors are mapped to appropriate HTTP status codes via `error_to_response`.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -26,7 +27,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use futures_util::StreamExt;
-use http::header::{HOST, IF_NONE_MATCH, RANGE};
+use http::header::{CONTENT_LENGTH, HOST, IF_NONE_MATCH, RANGE};
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use xet_core_structures::merklehash::MerkleHash;
 
@@ -432,12 +433,35 @@ pub async fn batch_get_reconstruction(State(state): State<ServerState>, uri: Uri
 /// For V2 terms (hash + ranges), all encoded byte ranges are fetched and
 /// concatenated in order, allowing a single request to serve multi-range blocks.
 ///
-/// Returns raw (compressed) bytes that the client will decompress.
+/// Returns raw (compressed) bytes that the client will decompress.  The request counts as an active connection until
+/// they are sent.
 pub async fn fetch_term(State(state): State<ServerState>, uri: Uri, headers: HeaderMap) -> Response {
     let connection_guard = state.latency_simulation.register_connection().await;
     if let Some(simulated_error) = connection_guard.simulate_error() {
         return simulated_error;
     }
+
+    let (mut parts, body) = fetch_term_data(&state, uri, headers).await.into_parts();
+    let data = match axum::body::to_bytes(body, usize::MAX).await {
+        Ok(data) => data,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    parts.headers.insert(CONTENT_LENGTH, data.len().into());
+
+    // Hand the body over in pieces.  As a single piece, it would be taken, and the guard dropped, before it is sent.
+    const PIECE_SIZE: usize = 64 * 1024;
+    let pieces = futures_util::stream::unfold((data, connection_guard), |(mut data, guard)| async move {
+        if data.is_empty() {
+            return None;
+        }
+        let piece = data.split_to(data.len().min(PIECE_SIZE));
+        guard.wait_to_send(piece.len()).await;
+        Some((Ok::<_, Infallible>(piece), (data, guard)))
+    });
+    Response::from_parts(parts, Body::from_stream(pieces))
+}
+
+async fn fetch_term_data(state: &ServerState, uri: Uri, headers: HeaderMap) -> Response {
     // Extract 'term' query parameter
     let term = uri.query().unwrap_or("").split('&').find_map(|param| {
         let (key, value) = param.split_once('=')?;
@@ -1025,10 +1049,10 @@ pub async fn set_config(State(state): State<ServerState>, uri: Uri, body: Body) 
         "congestion" => match parse_congestion_config(value) {
             Ok((threshold, min_ms, max_ms, error_rate)) => {
                 let profile = ServerLatencyProfile {
-                    random_delay_ms: None,
                     connection_degradation_threshold: Some(threshold),
                     congestion_penalty_ms: Some((min_ms, max_ms)),
                     congestion_error_rate: Some(error_rate),
+                    ..Default::default()
                 };
                 state.latency_simulation.update_profile(profile).await;
                 (StatusCode::OK, "Congestion config set").into_response()
@@ -1039,9 +1063,7 @@ pub async fn set_config(State(state): State<ServerState>, uri: Uri, body: Body) 
             Ok((min_ms, max_ms)) => {
                 let profile = ServerLatencyProfile {
                     random_delay_ms: Some((min_ms, max_ms)),
-                    connection_degradation_threshold: None,
-                    congestion_penalty_ms: None,
-                    congestion_error_rate: None,
+                    ..Default::default()
                 };
                 state.latency_simulation.update_profile(profile).await;
                 (StatusCode::OK, "Random delay config set").into_response()
