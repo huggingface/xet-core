@@ -319,7 +319,7 @@ impl AdjustableSemaphore {
 /// amount added.
 #[inline]
 fn attempt_add(v: &AtomicU64, n: u64, max_value: u64) -> u64 {
-    match v.fetch_update(SeqCst, SeqCst, |x| {
+    match v.try_update(SeqCst, SeqCst, |x| {
         if x >= max_value {
             None
         } else {
@@ -335,7 +335,7 @@ fn attempt_add(v: &AtomicU64, n: u64, max_value: u64) -> u64 {
 /// amount subtracted.
 #[inline]
 fn attempt_sub(v: &AtomicU64, n: u64, min_value: u64) -> u64 {
-    match v.fetch_update(SeqCst, SeqCst, |x| {
+    match v.try_update(SeqCst, SeqCst, |x| {
         if x <= min_value {
             None
         } else {
