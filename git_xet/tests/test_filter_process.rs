@@ -81,7 +81,7 @@ fn git_add_checkout_and_staged_reconstruction() -> Result<()> {
         run_git_captured_with_input_and_output(repo.path(), "cat-file", ["blob", oid.trim()])?.wait_with_output()?;
     assert_eq!(blob, b"different input\n");
 
-    fs::write(repo.path().join("invalid"), b"version https://hf.co/spec/xet/v1\n")?;
+    fs::write(repo.path().join("invalid"), b"version https://hf.co/spec/xet/v2\n")?;
     assert!(run_git_captured(repo.path(), "add", ["invalid"]).is_err());
     assert!(run_git_captured(repo.path(), "show", [":invalid"]).is_err());
     Ok(())

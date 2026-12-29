@@ -1,4 +1,4 @@
-//! The Xet pointer file format (`https://hf.co/spec/xet/v1`): a small text file standing in for
+//! The Xet pointer file format (`https://hf.co/spec/xet/v2`): a small text file standing in for
 //! content stored in Xet, naming its file hash and logical size.
 
 #![cfg_attr(feature = "strict", deny(warnings))]
@@ -13,7 +13,7 @@ use thiserror::Error;
 /// Maximum serialized pointer size, including extension lines and the final LF. A canonical pointer
 /// is 113 bytes plus the size's decimal digits (at most 133), leaving room for a few extension lines.
 pub const MAX_POINTER_SIZE: usize = 200;
-const POINTER_VERSION: &str = "https://hf.co/spec/xet/v1";
+const POINTER_VERSION: &str = "https://hf.co/spec/xet/v2";
 const HASH_HEX_LEN: usize = 64;
 
 /// A Xet content hash in its pointer form: exactly 64 lowercase hexadecimal digits.
@@ -278,6 +278,12 @@ mod tests {
         assert_eq!(pointer.version, POINTER_VERSION);
     }
 
+    // Spelled out rather than built from the constant: these bytes are the format other parsers match.
+    #[test]
+    fn serializes_the_v2_version_url() {
+        assert_eq!(expected().to_string(), format!("version https://hf.co/spec/xet/v2\noid xet:{HASH}\nsize 12345\n"));
+    }
+
     #[test]
     fn accepts_fields_in_any_order() {
         let input = format!("size 12345\noid xet:{HASH}\nversion {POINTER_VERSION}\n");
@@ -430,14 +436,14 @@ mod tests {
 
     #[test]
     fn rejects_other_xet_version() {
-        let version = "https://hf.co/spec/xet/v2";
+        let version = "https://hf.co/spec/xet/v1";
         assert_eq!(parse_err(with(POINTER_VERSION, version)), PointerError::UnsupportedVersion(version.into()));
     }
 
     // The marker matches case-insensitively, but the version must match exactly.
     #[test]
     fn version_is_case_sensitive() {
-        let version = "https://HF.co/spec/xet/v1";
+        let version = "https://HF.co/spec/xet/v2";
         assert_eq!(parse_err(with(POINTER_VERSION, version)), PointerError::UnsupportedVersion(version.into()));
     }
 

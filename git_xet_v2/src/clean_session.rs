@@ -410,7 +410,7 @@ mod tests {
             .to_string()
             .replace("size 42\n", "size 42\nextension hello\n");
         assert_eq!(cleaner.clean(pointer.as_bytes())?, pointer.as_bytes());
-        assert!(cleaner.clean(b"version https://hf.co/spec/xet/v1\n").is_err());
+        assert!(cleaner.clean(b"version https://hf.co/spec/xet/v2\n").is_err());
         let mut hashes = Vec::new();
         for byte in [b'a', b'b'] {
             let mut data = vec![byte; BINARY_LIMIT + 1];
