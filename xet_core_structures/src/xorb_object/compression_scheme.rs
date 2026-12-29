@@ -206,6 +206,22 @@ mod tests {
 
     use super::*;
 
+    const LEGACY_LZ4_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/lz4.bin");
+    const LEGACY_BG4_LZ4_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/bg4_lz4.bin");
+    const LEGACY_PLAINTEXT_FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/plaintext.bin");
+
+    #[test]
+    fn test_lz4_flex_1_0_reads_lz4_flex_0_13_frames() {
+        assert_eq!(&LEGACY_LZ4_FIXTURE[..7], &[0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82]);
+        assert_eq!(&LEGACY_BG4_LZ4_FIXTURE[..7], &[0x04, 0x22, 0x4d, 0x18, 0x60, 0x40, 0x82]);
+
+        let lz4_decoded = lz4_decompress_from_slice(LEGACY_LZ4_FIXTURE).unwrap();
+        assert_eq!(lz4_decoded, LEGACY_PLAINTEXT_FIXTURE);
+
+        let bg4_decoded = bg4_lz4_decompress_from_slice(LEGACY_BG4_LZ4_FIXTURE).unwrap();
+        assert_eq!(bg4_decoded, LEGACY_PLAINTEXT_FIXTURE);
+    }
+
     #[test]
     fn test_default_is_auto() {
         assert_eq!(CompressionScheme::default(), CompressionScheme::Auto);
