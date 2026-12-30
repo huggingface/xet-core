@@ -1,8 +1,9 @@
 use std::cmp::min;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::mem::{size_of, size_of_val};
+use std::num::NonZeroUsize;
 
-use bytes::Buf;
+use bytes::{Buf, Bytes};
 #[cfg(not(target_family = "wasm"))]
 use futures::AsyncReadExt;
 use more_asserts::*;
@@ -1355,6 +1356,84 @@ impl XorbObject {
     }
 }
 
+/// The most threads used to compress the chunks of one xorb.  Several files can be compressing xorbs at once, so this
+/// stays small.
+const MAX_COMPRESSION_THREADS: usize = 4;
+
+/// The least amount of chunk data worth handing to another thread.
+const MIN_BYTES_PER_COMPRESSION_THREAD: usize = 1024 * 1024;
+
+/// Serializes the chunks back to back, compressing on several threads if there is enough data.  Returns the
+/// serialized chunks, with capacity for `extra_capacity` more bytes, and the offset at which each one ends.
+fn serialize_chunks(
+    chunks: &[Bytes],
+    schemes: &[CompressionScheme],
+    extra_capacity: usize,
+) -> Result<(Vec<u8>, Vec<u32>), CoreError> {
+    debug_assert_eq!(chunks.len(), schemes.len());
+
+    // A chunk that doesn't compress is stored as is, so this is the most space a run of chunks can take.
+    let max_serialized_len =
+        |chunks: &[Bytes]| -> usize { chunks.iter().map(|c| size_of::<XorbChunkHeader>() + c.len()).sum() };
+
+    let serialize_run = |chunks: &[Bytes], schemes: &[CompressionScheme], mut out: &mut [u8]| {
+        std::iter::zip(chunks, schemes)
+            .map(|(chunk, &scheme)| serialize_chunk(chunk, &mut out, scheme))
+            .collect::<Result<Vec<usize>, CoreError>>()
+    };
+
+    let max_len = max_serialized_len(chunks);
+
+    // On wasm the available parallelism is unknown, so everything runs on the current thread.
+    let num_threads = std::thread::available_parallelism()
+        .map_or(1, NonZeroUsize::get)
+        .min(MAX_COMPRESSION_THREADS)
+        .min(max_len / MIN_BYTES_PER_COMPRESSION_THREAD)
+        .max(1);
+    let run_len = chunks.len().div_ceil(num_threads).max(1);
+
+    // Each run is written to its own region, large enough for the worst case.
+    let mut serialized = vec![0u8; max_len + extra_capacity];
+
+    let runs = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(num_threads);
+        let mut remaining = &mut serialized[..];
+
+        for (chunks, schemes) in std::iter::zip(chunks.chunks(run_len), schemes.chunks(run_len)) {
+            let region_len = max_serialized_len(chunks);
+            let (region, rest) = remaining.split_at_mut(region_len);
+            remaining = rest;
+
+            if num_threads == 1 {
+                return Ok(vec![(region_len, serialize_run(chunks, schemes, region)?)]);
+            }
+            handles.push((region_len, scope.spawn(move || serialize_run(chunks, schemes, region))));
+        }
+
+        handles
+            .into_iter()
+            .map(|(region_len, handle)| Ok((region_len, handle.join().expect("chunk compression panicked")?)))
+            .collect::<Result<Vec<_>, CoreError>>()
+    })?;
+
+    // Close the gaps between the regions.
+    let mut chunk_boundary_offsets = Vec::with_capacity(chunks.len());
+    let mut region_start = 0;
+    let mut serialized_len = 0;
+    for (region_len, chunk_lens) in runs {
+        let run_start = serialized_len;
+        for chunk_len in chunk_lens {
+            serialized_len += chunk_len;
+            chunk_boundary_offsets.push(serialized_len as u32);
+        }
+        serialized.copy_within(region_start..region_start + (serialized_len - run_start), run_start);
+        region_start += region_len;
+    }
+    serialized.truncate(serialized_len);
+
+    Ok((serialized, chunk_boundary_offsets))
+}
+
 /// A convenience struct that holds the raw information for the upload path.
 pub struct SerializedXorbObject {
     /// The serialized data and header; can be uploaded as a blob.
@@ -1404,21 +1483,11 @@ impl SerializedXorbObject {
         let chunks_and_boundaries = xorb.xorb_info.chunks_and_boundaries();
 
         xorb_object_info.num_chunks = chunks_and_boundaries.len() as u32;
-        xorb_object_info.chunk_boundary_offsets = Vec::with_capacity(xorb_object_info.num_chunks as usize);
         xorb_object_info.chunk_hashes = chunks_and_boundaries.iter().map(|(hash, _)| *hash).collect();
         xorb_object_info.unpacked_chunk_offsets = chunks_and_boundaries
             .iter()
             .map(|(_, unpacked_chunk_boundary)| *unpacked_chunk_boundary)
             .collect();
-
-        // Make an upper estimate of the size to account for to avoid copies and allocations. We assume compression
-        // doesn't help at all, and add just a bit of buffer on it (lz4 with no compression adds just a few
-        // bytes).
-        let size_upper_bound = xorb.num_bytes()
-            + size_of::<XorbObjectInfoV1>()
-            + (32 + 2 * size_of::<u32>() + size_of::<MerkleHash>() + size_of::<XorbChunkHeader>()) * xorb.data.len();
-
-        let mut serialized_data = Vec::with_capacity(size_upper_bound);
 
         // Set the periodic retesting interval
         let retest_interval = if compression_scheme_retest_interval > 0 {
@@ -1426,6 +1495,8 @@ impl SerializedXorbObject {
         } else {
             num_chunks
         };
+
+        let mut chunk_schemes = vec![compression_scheme; num_chunks];
 
         if compression_scheme == CompressionScheme::Auto && num_chunks != 0 {
             debug_assert!(xorb.file_boundaries.is_sorted());
@@ -1443,19 +1514,19 @@ impl SerializedXorbObject {
                     let compression_scheme = CompressionScheme::choose_from_data(&xorb.data[s_idx]);
                     debug_assert_ne!(compression_scheme, CompressionScheme::Auto);
 
-                    for chunk in &xorb.data[s_idx..n_idx] {
-                        serialize_chunk(chunk, &mut serialized_data, compression_scheme)?;
-                        xorb_object_info.chunk_boundary_offsets.push(serialized_data.len() as u32);
-                    }
+                    chunk_schemes[s_idx..n_idx].fill(compression_scheme);
                     s_idx = n_idx;
                 }
             }
-        } else {
-            for chunk in xorb.data {
-                serialize_chunk(&chunk, &mut serialized_data, compression_scheme)?;
-                xorb_object_info.chunk_boundary_offsets.push(serialized_data.len() as u32);
-            }
         }
+
+        // Leave room for the footer after the chunks, so that adding it doesn't reallocate.
+        let footer_size_estimate =
+            size_of::<XorbObjectInfoV1>() + (32 + 2 * size_of::<u32>() + size_of::<MerkleHash>()) * num_chunks;
+
+        let (mut serialized_data, chunk_boundary_offsets) =
+            serialize_chunks(&xorb.data, &chunk_schemes, footer_size_estimate)?;
+        xorb_object_info.chunk_boundary_offsets = chunk_boundary_offsets;
 
         // Fill in the boundary offsets
         xorb_object_info.fill_in_boundary_offsets();
@@ -2795,5 +2866,56 @@ mod tests {
         .unwrap();
         assert_eq!(serialized.num_chunks, 4);
         assert!(!serialized.serialized_data.is_empty());
+    }
+
+    #[test]
+    fn test_from_xorb_matches_sequential_serialization() {
+        // Compressible, incompressible and small chunks, enough of them to be split across threads, and in two files
+        // that get different compression schemes.
+        let text: Vec<u8> = (0..60_000u32).flat_map(|i| (i % 5000).to_string().into_bytes()).collect();
+        let floats: Vec<u8> = (0..30_000).flat_map(|i| (1.0 + i as f32 * 1e-6).to_le_bytes()).collect();
+        let chunks: Vec<_> = (0..90u32)
+            .map(|i| {
+                let data = match i {
+                    45.. => floats[(i - 45) as usize * 4..].to_vec(),
+                    _ if i % 3 == 0 => gen_random_bytes(100_000),
+                    _ if i % 3 == 1 => gen_random_bytes(10 + i),
+                    _ => text[i as usize..].to_vec(),
+                };
+                super::super::Chunk {
+                    hash: crate::merklehash::compute_data_hash(&data),
+                    data: data.into(),
+                }
+            })
+            .collect();
+        let raw = RawXorbData::from_chunks(&chunks, vec![0, 45]);
+        assert!(raw.num_bytes() > MAX_COMPRESSION_THREADS * MIN_BYTES_PER_COMPRESSION_THREAD);
+
+        for retest_interval in [0, 7, 32] {
+            for policy in ["auto", "none", "lz4", "bg4-lz4"] {
+                let mut expected = Vec::new();
+                let mut expected_offsets = Vec::new();
+                for (f_start, f_end) in [(0, 45), (45, 90)] {
+                    let interval = if retest_interval == 0 { 45 } else { retest_interval };
+                    for block in raw.data[f_start..f_end].chunks(interval) {
+                        let scheme = policy.parse::<CompressionScheme>().unwrap().resolve_for_data(&block[0]);
+                        for chunk in block {
+                            serialize_chunk(chunk, &mut expected, scheme).unwrap();
+                            expected_offsets.push(expected.len() as u32);
+                        }
+                    }
+                }
+
+                let without_footer =
+                    SerializedXorbObject::from_xorb(raw.clone(), false, policy, retest_interval).unwrap();
+                assert!(without_footer.serialized_data == expected);
+
+                let with_footer = SerializedXorbObject::from_xorb(raw.clone(), true, policy, retest_interval).unwrap();
+                assert_eq!(with_footer.footer_start, Some(expected.len() as u64));
+                assert!(with_footer.serialized_data[..expected.len()] == expected);
+                let xorb = XorbObject::deserialize(&mut Cursor::new(&with_footer.serialized_data)).unwrap();
+                assert_eq!(xorb.info.chunk_boundary_offsets, expected_offsets);
+            }
+        }
     }
 }
