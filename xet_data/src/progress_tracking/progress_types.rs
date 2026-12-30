@@ -598,7 +598,7 @@ impl ItemProgressUpdater {
         Arc::new(Self { item, group })
     }
 
-    // === Size updates (use fetch_update for full atomicity) ===
+    // === Size updates (use try_update for full atomicity) ===
 
     /// Update the total item size. When `is_final` is true, subsequent calls are ignored.
     pub fn update_item_size(&self, total: u64, is_final: bool) {
@@ -614,7 +614,7 @@ impl ItemProgressUpdater {
         let result = self
             .item
             .total_bytes
-            .fetch_update(Ordering::Release, Ordering::Acquire, |old| if total > old { Some(total) } else { None });
+            .try_update(Ordering::Release, Ordering::Acquire, |old| if total > old { Some(total) } else { None });
         if let Ok(old) = result {
             self.group.total_bytes.fetch_add(total - old, Ordering::Release);
         }
@@ -625,7 +625,7 @@ impl ItemProgressUpdater {
         let result = self
             .item
             .transfer_bytes
-            .fetch_update(Ordering::Release, Ordering::Acquire, |old| if total > old { Some(total) } else { None });
+            .try_update(Ordering::Release, Ordering::Acquire, |old| if total > old { Some(total) } else { None });
         if let Ok(old) = result {
             self.group.total_transfer_bytes.fetch_add(total - old, Ordering::Release);
         }
@@ -677,7 +677,7 @@ impl ItemProgressUpdater {
         let result = self
             .item
             .total_verification_bytes
-            .fetch_update(Ordering::Release, Ordering::Acquire, |old| if total > old { Some(total) } else { None });
+            .try_update(Ordering::Release, Ordering::Acquire, |old| if total > old { Some(total) } else { None });
         if let Ok(old) = result {
             self.group.total_verification_bytes.fetch_add(total - old, Ordering::Release);
         }
