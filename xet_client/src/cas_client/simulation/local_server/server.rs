@@ -33,7 +33,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicU8, AtomicU64};
 use std::sync::{Arc, Mutex};
 #[cfg(test)]
 use std::time::Duration;
@@ -42,6 +42,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::Router;
 use axum::routing::{get, head, post, put};
+use axum::serve::ListenerExt;
 #[cfg(test)]
 use reqwest::header::{self, HeaderMap, HeaderValue};
 use tokio::net::TcpListener;
@@ -197,6 +198,10 @@ impl LocalServer {
         self.v1_reconstruction_ranges.clone()
     }
 
+    pub(crate) fn congestion_errors_handle(&self) -> Arc<AtomicU64> {
+        self.latency_simulation.congestion_errors.clone()
+    }
+
     /// Builds the Axum router with all CAS API routes.
     ///
     /// Routes follow the pattern used by RemoteClient:
@@ -299,6 +304,11 @@ impl LocalServer {
         tracing::info!("Local CAS server listening on {}", self.addr());
 
         let router = self.create_router();
+        // Otherwise the kernel can hold back the end of a response for tens of milliseconds, which is seconds in a
+        // simulation that runs faster than real time.
+        let listener = listener.tap_io(|stream| {
+            let _ = stream.set_nodelay(true);
+        });
 
         axum::serve(listener, router.into_make_service())
             .with_graceful_shutdown(async {

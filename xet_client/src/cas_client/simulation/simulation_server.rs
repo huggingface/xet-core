@@ -6,6 +6,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -260,6 +261,7 @@ impl LocalTestServerBuilder {
         // Grabbed before the server moves into its serving task.
         let telemetry_docs = server.telemetry_docs_handle();
         let v1_reconstruction_ranges = server.v1_reconstruction_ranges_handle();
+        let congestion_errors = server.congestion_errors_handle();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         tokio::spawn(async move {
             if let Err(e) = server.serve_until_stopped(listener, shutdown_rx).await {
@@ -326,6 +328,7 @@ impl LocalTestServerBuilder {
             network_simulation_proxy: proxy_guard.clone(),
             telemetry_docs: telemetry_docs.clone(),
             v1_reconstruction_ranges: v1_reconstruction_ranges.clone(),
+            congestion_errors,
         };
 
         #[cfg(not(unix))]
@@ -338,6 +341,7 @@ impl LocalTestServerBuilder {
             network_simulation_proxy: proxy_guard,
             telemetry_docs: telemetry_docs.clone(),
             v1_reconstruction_ranges: v1_reconstruction_ranges.clone(),
+            congestion_errors,
         };
 
         if let Some(profile) = self.server_latency_profile {
@@ -393,6 +397,7 @@ pub struct LocalTestServer {
     network_simulation_proxy: Option<Arc<NetworkSimulationProxy>>,
     telemetry_docs: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
     v1_reconstruction_ranges: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    congestion_errors: Arc<AtomicU64>,
 
     #[cfg(unix)]
     socket_proxy: Option<UnixSocketProxy>,
@@ -463,6 +468,11 @@ impl LocalTestServer {
                 .lock()
                 .expect("v1_reconstruction_ranges lock poisoned"),
         )
+    }
+
+    /// Number of requests the server has answered with a congestion error (see [`ServerLatencyProfile`]).
+    pub fn congestion_errors(&self) -> u64 {
+        self.congestion_errors.load(Ordering::Relaxed)
     }
 
     /// Telemetry documents received on `POST /v1/telemetry`, in arrival order.
@@ -1630,6 +1640,74 @@ mod tests {
 
         // Clear so later checks on this server are unaffected.
         assert_eq!(post_set_config(server, "shard_upload_error_frame", "off").await, reqwest::StatusCode::OK);
+    }
+
+    /// A term download counts as an active connection until its body is sent, not only until its headers are.
+    #[tokio::test]
+    async fn test_term_download_is_active_until_sent() {
+        // 16 MB, more than the socket buffers between the server and the client can hold.
+        let server = LocalTestServerBuilder::new().start().await;
+        let file = server.client().upload_random_file(&[(1, (0, 256))], 64 * 1024).await.unwrap();
+        let reconstruction = server
+            .remote_client()
+            .get_reconstruction(&file.file_hash, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let url = &reconstruction.xorbs.values().next().unwrap()[0].url;
+        server
+            .set_server_latency_profile(ServerLatencyProfile {
+                connection_degradation_threshold: Some(1),
+                congestion_error_rate: Some(1.0),
+                congestion_retry_after_secs: Some(5),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let http_client = reqwest::Client::new();
+
+        let first = http_client.get(url).send().await.unwrap();
+        assert!(first.status().is_success());
+        assert!(first.content_length().is_some());
+
+        let refused = http_client.get(url).send().await.unwrap();
+        assert_eq!(refused.status(), reqwest::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers()[header::RETRY_AFTER], "5");
+        assert_eq!(server.congestion_errors(), 1);
+
+        assert_eq!(first.content_length().unwrap(), first.bytes().await.unwrap().len() as u64);
+        assert!(http_client.get(url).send().await.unwrap().status().is_success());
+    }
+
+    /// Term downloads share the configured bandwidth: four at once take four times as long as one.
+    #[tokio::test]
+    async fn test_term_downloads_share_bandwidth() {
+        let server = LocalTestServerBuilder::new().start().await;
+        let file = server.client().upload_random_file(&[(1, (0, 16))], 64 * 1024).await.unwrap();
+        let reconstruction = server
+            .remote_client()
+            .get_reconstruction(&file.file_hash, None)
+            .await
+            .unwrap()
+            .unwrap();
+        let url = &reconstruction.xorbs.values().next().unwrap()[0].url;
+        let http_client = reqwest::Client::new();
+        let size = http_client.get(url).send().await.unwrap().bytes().await.unwrap().len() as u64;
+        // One download takes 200 ms.
+        server
+            .set_server_latency_profile(ServerLatencyProfile {
+                term_download_bytes_per_sec: Some(5 * size),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let start = std::time::Instant::now();
+        let download = || async { http_client.get(url).send().await.unwrap().bytes().await.unwrap().len() as u64 };
+        let sizes = tokio::join!(download(), download(), download(), download());
+
+        assert_eq!(sizes, (size, size, size, size));
+        assert!(start.elapsed() >= Duration::from_millis(800), "took only {:?}", start.elapsed());
     }
 
     /// Main test that runs all server checks with both in-memory and disk-backed storage.
