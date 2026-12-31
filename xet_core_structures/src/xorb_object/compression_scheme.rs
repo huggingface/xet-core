@@ -10,7 +10,7 @@ use lz4_flex::frame::{FrameDecoder, FrameEncoder};
 use web_time::Instant;
 
 use super::byte_grouping::BG4Predictor;
-use super::byte_grouping::bg4::{bg4_regroup, bg4_split};
+use super::byte_grouping::bg4::{bg4_regroup, bg4_regroup_together_into, bg4_split};
 use crate::error::{CoreError, Result};
 
 pub static mut BG4_SPLIT_RUNTIME: f64 = 0.;
@@ -136,6 +136,65 @@ impl CompressionScheme {
     }
 }
 
+/// Decompresses chunks into caller-provided buffers, reusing its scratch space from one chunk to the next.
+///
+/// Prefer this to [`CompressionScheme::decompress_from_slice`] when decompressing many chunks in a row and each
+/// chunk's uncompressed length is known up front, as it is from the chunk header.
+#[derive(Debug, Default)]
+pub struct ChunkDecompressor {
+    /// LZ4 output of a `ByteGrouping4LZ4` chunk, before its byte groups are interleaved into the caller's buffer.
+    bg4_groups: Vec<u8>,
+}
+
+impl ChunkDecompressor {
+    /// Decompresses `data` into `out`, whose length must be the chunk's uncompressed length.
+    ///
+    /// Returns an error if `data` decompresses to any other length. The contents of `out` are unspecified after an
+    /// error.
+    pub fn decompress_into(&mut self, scheme: CompressionScheme, data: &[u8], out: &mut [u8]) -> Result<()> {
+        match scheme {
+            CompressionScheme::Auto => Err(CoreError::MalformedData("Cannot decompress with Auto scheme".to_string())),
+            CompressionScheme::None => {
+                if data.len() != out.len() {
+                    return Err(uncompressed_length_mismatch(out.len()));
+                }
+                out.copy_from_slice(data);
+                Ok(())
+            },
+            CompressionScheme::LZ4 => lz4_decompress_into(data, out),
+            CompressionScheme::ByteGrouping4LZ4 => {
+                self.bg4_groups.resize(out.len(), 0);
+                lz4_decompress_into(data, &mut self.bg4_groups)?;
+                bg4_regroup_together_into(&self.bg4_groups, out);
+                Ok(())
+            },
+        }
+    }
+}
+
+fn uncompressed_length_mismatch(expected: usize) -> CoreError {
+    CoreError::MalformedData(format!("chunk does not decompress to the expected {expected} bytes"))
+}
+
+/// Decompresses one LZ4 frame that must fill `out` exactly.
+fn lz4_decompress_into(data: &[u8], out: &mut [u8]) -> Result<()> {
+    let mut dec = FrameDecoder::new(data);
+
+    let mut filled = 0;
+    while filled < out.len() {
+        match dec.read(&mut out[filled..])? {
+            0 => return Err(uncompressed_length_mismatch(out.len())),
+            n => filled += n,
+        }
+    }
+
+    // Reading past the last byte rejects longer data, and makes the decoder verify the end of the frame.
+    if dec.read(&mut [0u8])? != 0 {
+        return Err(uncompressed_length_mismatch(out.len()));
+    }
+    Ok(())
+}
+
 pub fn lz4_compress_from_slice(data: &[u8]) -> Result<Vec<u8>> {
     let mut enc = FrameEncoder::new(Vec::new());
     enc.write_all(data)?;
@@ -205,6 +264,77 @@ mod tests {
     use rand::RngExt;
 
     use super::*;
+
+    const CONCRETE_SCHEMES: [CompressionScheme; 3] = [
+        CompressionScheme::None,
+        CompressionScheme::LZ4,
+        CompressionScheme::ByteGrouping4LZ4,
+    ];
+
+    /// Compressible data that differs for each `seed`, so bytes left over from another chunk are detected.
+    fn compressible_data(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|i| (i % 251) as u8 ^ (i / 1000) as u8 ^ seed).collect()
+    }
+
+    #[test]
+    fn test_decompress_into_matches_decompress_from_slice() {
+        // One decompressor for every chunk, with lengths that grow, shrink, cover each remainder of the 4-byte
+        // grouping, and need different LZ4 block sizes.
+        let mut decompressor = ChunkDecompressor::default();
+        for (seed, len) in [64 * 1024, 1, 128 * 1024, 0, 2, 3, 4, 5, 100_003, 64 * 1024 + 2, 7]
+            .into_iter()
+            .enumerate()
+        {
+            let data = compressible_data(len, seed as u8);
+            for scheme in CONCRETE_SCHEMES {
+                let compressed = scheme.compress_from_slice(&data).unwrap();
+                let mut out = vec![0xAA; len];
+                decompressor.decompress_into(scheme, &compressed, &mut out).unwrap();
+                assert_eq!(out, data, "{scheme}, {len} bytes");
+                assert_eq!(out, *scheme.decompress_from_slice(&compressed).unwrap(), "{scheme}, {len} bytes");
+            }
+        }
+    }
+
+    #[test]
+    fn test_decompress_into_rejects_wrong_output_length() {
+        let data = compressible_data(64 * 1024, 0);
+        let mut decompressor = ChunkDecompressor::default();
+        for scheme in CONCRETE_SCHEMES {
+            let compressed = scheme.compress_from_slice(&data).unwrap();
+            for len in [0, data.len() - 1, data.len() + 1] {
+                let result = decompressor.decompress_into(scheme, &compressed, &mut vec![0; len]);
+                assert!(matches!(result, Err(CoreError::MalformedData(_))), "{scheme}, {len} bytes");
+            }
+
+            // A failed chunk must not affect the next one.
+            let mut out = vec![0; data.len()];
+            decompressor.decompress_into(scheme, &compressed, &mut out).unwrap();
+            assert_eq!(out, data, "{scheme}");
+        }
+    }
+
+    #[test]
+    fn test_decompress_into_rejects_truncated_data() {
+        let data = compressible_data(64 * 1024, 0);
+        let mut out = vec![0; data.len()];
+        for scheme in CONCRETE_SCHEMES {
+            let compressed = scheme.compress_from_slice(&data).unwrap();
+            let truncated = &compressed[..compressed.len() / 2];
+            assert!(
+                ChunkDecompressor::default()
+                    .decompress_into(scheme, truncated, &mut out)
+                    .is_err(),
+                "{scheme}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_decompress_into_rejects_auto() {
+        let result = ChunkDecompressor::default().decompress_into(CompressionScheme::Auto, &[], &mut []);
+        assert!(matches!(result, Err(CoreError::MalformedData(_))));
+    }
 
     #[test]
     fn test_default_is_auto() {

@@ -1,3 +1,4 @@
+use std::hint::black_box;
 use std::mem::size_of;
 use std::time::Instant;
 
@@ -37,6 +38,17 @@ use xet_core_structures::xorb_object::*;
 // f16s_0_2     21%             56%
 // bf16s_ng1_1  2%              19%
 // bf16s_0_2    3%              17%
+
+/// Calls `decompress` `iterations` times in a loop of its own and returns its speed in MB/s of uncompressed data.
+///
+/// Alternating two decompression paths in one loop makes the result depend on which one runs first.
+fn decompression_speed(uncompressed_len: usize, iterations: usize, mut decompress: impl FnMut()) -> f64 {
+    let s = Instant::now();
+    for _ in 0..iterations {
+        decompress();
+    }
+    uncompressed_len as f64 / 1e6 / s.elapsed().as_secs_f64() * iterations as f64
+}
 
 fn main() {
     let mut rng = rand::rng();
@@ -175,6 +187,22 @@ fn main() {
             BG4_LZ4_COMPRESS_RUNTIME = 0.;
             BG4_LZ4_DECOMPRESS_RUNTIME = 0.;
             BG4_REGROUP_RUNTIME = 0.;
+        }
+
+        let mut decompressor = ChunkDecompressor::default();
+        let mut out = vec![0u8; data.len()];
+        for scheme in [CompressionScheme::ByteGrouping4LZ4, CompressionScheme::LZ4] {
+            let compressed = scheme.compress_from_slice(&data).unwrap();
+            let allocating = decompression_speed(data.len(), ITER, || {
+                black_box(scheme.decompress_from_slice(black_box(&compressed)).unwrap());
+            });
+            let reusing = decompression_speed(data.len(), ITER, || {
+                decompressor.decompress_into(scheme, black_box(&compressed), &mut out).unwrap();
+                black_box(&out);
+            });
+            println!(
+                "{scheme} decompress: {allocating:.2} MB/s allocating per chunk, {reusing:.2} MB/s into a reused buffer"
+            );
         }
     }
 }
