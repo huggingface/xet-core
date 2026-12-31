@@ -8,6 +8,8 @@ use xet_client::cas_client::{Client, RemoteClient};
 use xet_client::hub_client::{CredentialHelper, HubClient, HubClientTokenRefresher, Operation};
 use xet_runtime::core::XetContext;
 
+use crate::constants::HUB_ENDPOINT;
+
 pub(crate) struct CasConnection {
     pub(crate) client: Arc<dyn Client>,
     pub(crate) endpoint: String,
@@ -53,7 +55,7 @@ pub(crate) async fn connect(
 fn hub_endpoint(url: &GitUrl) -> git_extension_common::Result<String> {
     let endpoint = url.to_derived_http_host_url()?;
     if url.host()?.eq_ignore_ascii_case("hf.co") {
-        return Ok("https://huggingface.co".to_owned());
+        return Ok(HUB_ENDPOINT.to_owned());
     }
     Ok(endpoint)
 }
