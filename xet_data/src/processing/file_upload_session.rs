@@ -729,6 +729,7 @@ impl FileUploadSession {
                     progress: &self.report(),
                     dedup: &dedup,
                     n_files: self.n_items() as u64,
+                    shard_cache: self.shard_cache_usage(),
                     ingest_ms,
                     finalize_ms: elapsed_ms(finalize_started),
                 },
@@ -843,6 +844,11 @@ impl FileUploadSession {
         self.deduplication_metrics.try_lock().ok().map(|m| *m)
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn shard_cache_usage(&self) -> crate::telemetry::ShardCacheUsage {
+        self.shard_interface.shard_cache_usage()
+    }
+
     pub fn progress(&self) -> &Arc<UploadGroupProgress> {
         self.completion_tracker.progress()
     }
@@ -927,6 +933,7 @@ impl Drop for FileUploadSession {
                 progress: &self.report(),
                 dedup: &dedup,
                 n_files: self.n_items() as u64,
+                shard_cache: self.shard_cache_usage(),
                 ingest_ms: elapsed_ms(self.started_at),
                 finalize_ms: 0,
             },

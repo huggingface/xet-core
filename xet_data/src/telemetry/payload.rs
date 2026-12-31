@@ -21,13 +21,14 @@
 
 use serde::Serialize;
 use xet_client::cas_client::{Direction, TransferTelemetry, XorbUploadPathTotals};
+use xet_runtime::utils::system_memory::USABLE_MEMORY;
 
 use super::outcome::Outcome;
 use crate::deduplication::DeduplicationMetrics;
 use crate::progress_tracking::GroupProgressReport;
 
 /// Bumped when keys are added. Query-side branching hangs off this; it is not a wire version.
-pub const TELEMETRY_SCHEMA_VERSION: u64 = 3;
+pub const TELEMETRY_SCHEMA_VERSION: u64 = 4;
 
 /// Divides, guaranteeing a finite `f64`.
 ///
@@ -80,6 +81,10 @@ pub struct CommonMetrics {
     pub os: &'static str,
     pub arch: &'static str,
     pub cpu_count: u64,
+    /// Physical memory of the host or VM; 0 when it cannot be read.
+    pub system_memory_bytes: u64,
+    /// The process's cgroup memory limit (Linux only); 0 when no limit below the host total is set.
+    pub memory_limit_bytes: u64,
     /// Host component only.
     pub endpoint_host: String,
 
@@ -159,6 +164,13 @@ impl From<&TransferTelemetry> for XorbUploadPaths {
     }
 }
 
+/// The local shard cache as an upload session found it, after pruning expired and over-limit shards.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ShardCacheUsage {
+    pub bytes: u64,
+    pub limit_bytes: u64,
+}
+
 impl CommonMetrics {
     pub fn new(identity: TransferIdentity, inputs: CommonInputs<'_>) -> Self {
         let progress = inputs.progress;
@@ -175,6 +187,8 @@ impl CommonMetrics {
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
             cpu_count: std::thread::available_parallelism().map(|n| n.get() as u64).unwrap_or(0),
+            system_memory_bytes: USABLE_MEMORY.host_total.unwrap_or(0),
+            memory_limit_bytes: USABLE_MEMORY.cgroup_limit.unwrap_or(0),
             endpoint_host: identity.endpoint_host,
 
             duration_ms,
@@ -238,6 +252,11 @@ pub struct UploadMetrics {
     pub shards_completed: u64,
     pub shard_validation_entries: u64,
 
+    /// Size of the shard files in the endpoint's local shard cache when the session started.
+    pub shard_cache_bytes: u64,
+    /// The configured shard cache size limit (`HF_XET_SHARD_CACHE_SIZE_LIMIT`).
+    pub shard_cache_limit_bytes: u64,
+
     /// Share of logical bytes avoided by dedup.
     pub dedup_ratio: f64,
     /// Compressed xorb bytes over the new bytes that produced them.
@@ -255,6 +274,7 @@ impl UploadMetrics {
         dedup: &DeduplicationMetrics,
         progress: &GroupProgressReport,
         xorb_upload_paths: XorbUploadPaths,
+        shard_cache: ShardCacheUsage,
         ingest_ms: u64,
         finalize_ms: u64,
     ) -> Self {
@@ -288,6 +308,9 @@ impl UploadMetrics {
             shards_total: shard.map(|s| s.total_shards as u64).unwrap_or(0),
             shards_completed: shard.map(|s| s.total_shards_completed as u64).unwrap_or(0),
             shard_validation_entries: shard.map(|s| s.total_shard_validation_entries).unwrap_or(0),
+
+            shard_cache_bytes: shard_cache.bytes,
+            shard_cache_limit_bytes: shard_cache.limit_bytes,
 
             dedup_ratio: ratio(dedup.deduped_bytes, dedup.total_bytes),
             compression_ratio: ratio(dedup.xorb_bytes_uploaded, dedup.new_bytes),
@@ -362,6 +385,7 @@ mod tests {
         "grant_xorb_upload_ms",
         "ingest_ms",
         "logical_throughput_bps",
+        "memory_limit_bytes",
         "n_files",
         "new_bytes",
         "new_chunks",
@@ -371,9 +395,12 @@ mod tests {
         "schema_version",
         "seq",
         "shard_bytes_uploaded",
+        "shard_cache_bytes",
+        "shard_cache_limit_bytes",
         "shard_validation_entries",
         "shards_completed",
         "shards_total",
+        "system_memory_bytes",
         "terminal",
         "throughput_bps",
         "total_bytes",
@@ -397,6 +424,7 @@ mod tests {
         "ewma_throughput_bps",
         "expansion_ratio",
         "logical_throughput_bps",
+        "memory_limit_bytes",
         "n_files",
         "os",
         "outcome",
@@ -405,6 +433,7 @@ mod tests {
         "resumed_file_count",
         "schema_version",
         "seq",
+        "system_memory_bytes",
         "terminal",
         "throughput_bps",
         "total_bytes",
@@ -453,6 +482,7 @@ mod tests {
         ("grant_xorb_upload_ms", Kind::U64),
         ("ingest_ms", Kind::U64),
         ("logical_throughput_bps", Kind::F64),
+        ("memory_limit_bytes", Kind::U64),
         ("n_files", Kind::U64),
         ("new_bytes", Kind::U64),
         ("new_chunks", Kind::U64),
@@ -464,9 +494,12 @@ mod tests {
         ("schema_version", Kind::U64),
         ("seq", Kind::U64),
         ("shard_bytes_uploaded", Kind::U64),
+        ("shard_cache_bytes", Kind::U64),
+        ("shard_cache_limit_bytes", Kind::U64),
         ("shard_validation_entries", Kind::U64),
         ("shards_completed", Kind::U64),
         ("shards_total", Kind::U64),
+        ("system_memory_bytes", Kind::U64),
         ("terminal", Kind::Bool),
         ("throughput_bps", Kind::F64),
         ("total_bytes", Kind::U64),
@@ -512,6 +545,8 @@ mod tests {
             os: "linux",
             arch: "x86_64",
             cpu_count: 8,
+            system_memory_bytes: 64_000_000_000,
+            memory_limit_bytes: 8_000_000_000,
             endpoint_host: "cas.example.com".into(),
             duration_ms: 4_000,
             outcome: Outcome::Ok.as_str(),
@@ -588,9 +623,24 @@ mod tests {
         }
     }
 
+    fn shard_cache() -> ShardCacheUsage {
+        ShardCacheUsage {
+            bytes: 2_500_000,
+            limit_bytes: 16_000_000_000,
+        }
+    }
+
     fn upload_json() -> Value {
-        serde_json::to_value(UploadMetrics::new(common(), &dedup(), &progress(), xorb_upload_paths(), 3_500, 500))
-            .unwrap()
+        serde_json::to_value(UploadMetrics::new(
+            common(),
+            &dedup(),
+            &progress(),
+            xorb_upload_paths(),
+            shard_cache(),
+            3_500,
+            500,
+        ))
+        .unwrap()
     }
 
     fn download_json() -> Value {
@@ -674,6 +724,7 @@ mod tests {
             &DeduplicationMetrics::default(),
             &empty,
             XorbUploadPaths::default(),
+            ShardCacheUsage::default(),
             0,
             0,
         ))
@@ -723,6 +774,17 @@ mod tests {
         assert_eq!(doc["direct_xorb_upload_ms"], 300);
         assert_eq!(doc["grant_fallback_count"], 1);
         assert_eq!(doc["grant_unreachable_count"], 1);
+        assert_eq!(doc["shard_cache_bytes"], 2_500_000);
+        assert_eq!(doc["shard_cache_limit_bytes"], 16_000_000_000u64);
+    }
+
+    /// Memory comes from the process-wide probe, so both directions carry the same reading.
+    #[test]
+    fn test_memory_reported_from_probe() {
+        let metrics = CommonMetrics::new(identity(), inputs(&progress()));
+        assert_eq!(metrics.system_memory_bytes, USABLE_MEMORY.host_total.unwrap_or(0));
+        assert_eq!(metrics.memory_limit_bytes, USABLE_MEMORY.cgroup_limit.unwrap_or(0));
+        assert!(metrics.system_memory_bytes > 0, "host memory should be readable on test hosts");
     }
 
     /// Absent shard progress reads as zero rather than dropping the keys.
@@ -733,6 +795,7 @@ mod tests {
             &dedup(),
             &GroupProgressReport::default(),
             xorb_upload_paths(),
+            shard_cache(),
             0,
             0,
         ))

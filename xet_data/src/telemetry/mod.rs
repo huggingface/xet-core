@@ -29,6 +29,6 @@ pub(crate) use emit::{
 pub use outcome::{ERROR_CLASS_NONE, Outcome, classify_error, error_class, outcome_for_class};
 #[cfg(not(target_family = "wasm"))]
 pub use payload::{
-    CommonInputs, CommonMetrics, DownloadMetrics, TELEMETRY_SCHEMA_VERSION, TransferIdentity, UploadMetrics,
-    XorbUploadPaths,
+    CommonInputs, CommonMetrics, DownloadMetrics, ShardCacheUsage, TELEMETRY_SCHEMA_VERSION, TransferIdentity,
+    UploadMetrics, XorbUploadPaths,
 };

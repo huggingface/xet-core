@@ -8,7 +8,9 @@ use std::sync::Arc;
 use xet_client::cas_client::{Client, Direction, TransferTelemetry};
 
 use super::outcome::{ERROR_CLASS_NONE, Outcome};
-use super::payload::{CommonInputs, CommonMetrics, DownloadMetrics, TransferIdentity, UploadMetrics, XorbUploadPaths};
+use super::payload::{
+    CommonInputs, CommonMetrics, DownloadMetrics, ShardCacheUsage, TransferIdentity, UploadMetrics, XorbUploadPaths,
+};
 use crate::deduplication::DeduplicationMetrics;
 use crate::error::DataError;
 use crate::progress_tracking::GroupProgressReport;
@@ -46,6 +48,7 @@ pub(crate) struct UploadSnapshot<'a> {
     pub progress: &'a GroupProgressReport,
     pub dedup: &'a DeduplicationMetrics,
     pub n_files: u64,
+    pub shard_cache: ShardCacheUsage,
     /// Chunking, hashing, and xorb upload: session start until `finalize` was called.
     pub ingest_ms: u64,
     /// Shard consolidation, upload, and registration. Zero on the abandoned path, which never
@@ -77,6 +80,7 @@ fn upload_metrics(
         snapshot.dedup,
         snapshot.progress,
         XorbUploadPaths::from(telemetry),
+        snapshot.shard_cache,
         snapshot.ingest_ms,
         snapshot.finalize_ms,
     ))
@@ -225,6 +229,7 @@ pub(crate) fn start_upload_heartbeat(
             &dedup,
             &progress,
             XorbUploadPaths::from(identity.as_ref()),
+            session.shard_cache_usage(),
             0,
             0,
         )))
