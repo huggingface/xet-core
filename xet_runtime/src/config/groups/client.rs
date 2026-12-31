@@ -30,6 +30,16 @@ crate::config::macros::xet_config_group!(client, {
     /// Use the environment variable `HF_XET_CLIENT_RETRY_MAX_DURATION` to set this value.
     ref retry_max_duration: Duration = Duration::from_secs(6 * 60);
 
+    /// A range download that gets a 403 (Forbidden) refreshes its presigned URL and tries again, since the URL may
+    /// have expired. After this many 403 replies in a row on refreshed URLs, the range fails with the server's reason
+    /// instead of using up its retries: a URL that was just refreshed has not expired, so another refresh will not
+    /// help. Values below 1 count as 1. A value above `retry_max_attempts` never takes effect.
+    ///
+    /// The default value is 2.
+    ///
+    /// Use the environment variable `HF_XET_CLIENT_MAX_REFRESHED_URL_403S` to set this value.
+    ref max_refreshed_url_403s: usize = 2;
+
     /// Cleanup idle connections that are unused for this amount of time.
     ///
     /// The default value is 60sec.
