@@ -5869,6 +5869,7 @@ dependencies = [
  "futures",
  "futures-util",
  "http",
+ "httparse",
  "httpmock",
  "human-bandwidth",
  "hyper",

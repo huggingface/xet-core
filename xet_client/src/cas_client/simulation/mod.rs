@@ -57,7 +57,10 @@ pub mod socket_proxy;
 #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
 pub use local_server::{LocalServer, LocalServerConfig, SimulationControlClient};
 #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
-pub use network_simulation::{NetworkConfig, NetworkProfile, NetworkProfileOptions, NetworkSimulationProxy};
+pub use network_simulation::{
+    FaultAction, FaultInjector, FaultRule, FaultRuleId, NetworkConfig, NetworkProfile, NetworkProfileOptions,
+    NetworkSimulationProxy,
+};
 #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
 pub use simulation_client::RemoteSimulationClient;
 #[cfg(all(feature = "simulation", not(target_family = "wasm")))]
