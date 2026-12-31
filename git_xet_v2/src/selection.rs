@@ -8,9 +8,9 @@
 //! Both comparisons are strict. Change these values or [`is_binary`] only together with the Hub.
 
 /// Files larger than this are stored with Xet regardless of content (10 MiB).
-pub(crate) const TEXT_LIMIT: usize = 10_485_760;
+pub const TEXT_LIMIT: usize = 10_485_760;
 /// Binary files larger than this are stored with Xet.
-pub(crate) const BINARY_LIMIT: usize = 100_000;
+pub const BINARY_LIMIT: usize = 100_000;
 /// The largest file the Hub accepts with Xet storage (decimal 500 GB); equality is allowed.
 pub(crate) const FILE_LIMIT: u64 = 500_000_000_000;
 /// How many leading bytes [`is_binary`] judges.

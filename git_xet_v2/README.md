@@ -112,14 +112,22 @@ again. If the upload fails, staged data is kept and the next push uploads it aga
 
 Run `git-xet --help`, or put the binary on PATH and use `git xet --help`.
 
+`fetch`, `pull`, `checkout` and `track` depend on how the repository stores its large files, which
+git-xet reads from the root `.gitattributes` file in the index, or in `HEAD` when the index doesn't
+have it. A repository whose root `.gitattributes` sets `filter=xet` uses Xet; any other is treated as
+a Git LFS repository, including one that tracks nothing yet, and these commands run the matching
+`git lfs` command, which needs git-lfs installed. `.gitattributes` files in subdirectories, and
+attribute files outside the repository, such as `.git/info/attributes`, are ignored.
+
 | Command | Contract for subsequent implementation PRs |
 | --- | --- |
 | `install [--local \| --system]` | Register the required `xet` filter and the Git LFS transfer agent; default scope is global. |
 | `uninstall [--local \| --system \| --all]` | Remove the xet filter section and the Git LFS transfer agent configuration; default scope is global. `--local` also removes the pre-push hook. |
 | `clone <git-clone-args...>` | Run `git clone`; for a repository that uses the `xet` filter, also register the filter and pre-push hook locally and download and reconstruct its Xet files as `pull` does. |
-| `fetch [remote] [revision]` | Download the Xet files of a local revision (default HEAD) into the repository's cache, skipping files already cached; do not fetch Git refs or change the worktree. |
-| `checkout [--force] [paths...]` | Reconstruct the files of indexed Xet pointers from local Xet data, without network access; `--force` also replaces modified files. |
-| `pull [remote] [--force]` | Download the Xet files the current checkout is missing (contacting the Hub only if some are), then reconstruct them as `checkout` does; `--force` also replaces modified files. Does not run `git pull` or change Git refs. |
+| `fetch [remote] [revision]` | Download the Xet files of a local revision (default HEAD) into the repository's cache, skipping files already cached; do not fetch Git refs or change the worktree. In a Git LFS repository, runs `git lfs fetch [remote [revision]]`. |
+| `checkout [--force] [paths...]` | Reconstruct the files of indexed Xet pointers from local Xet data, without network access; `--force` also replaces modified files. In a Git LFS repository, runs `git lfs checkout [paths...]` and ignores `--force`. |
+| `pull [remote] [--force]` | Download the Xet files the current checkout is missing (contacting the Hub only if some are), then reconstruct them as `checkout` does; `--force` also replaces modified files. Does not run `git pull` or change Git refs. In a Git LFS repository, runs `git lfs pull [remote]` and ignores `--force`. |
+| `track [patterns...]` | In a Xet repository, explains that no patterns are needed and ignores them. In any other repository, runs `git lfs track` with the arguments unchanged. |
 | `filter-process [--smudge-passthrough]` | Internal required filter; smudge returns stored bytes unchanged. `--smudge-passthrough` is accepted and ignored. |
 | `pre-push <remote> <location>` | Internal hook receiving Git's ref updates on stdin; uploads the staged data they reference. |
 
