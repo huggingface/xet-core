@@ -396,6 +396,7 @@ impl XetDownloadStreamGroup {
 mod tests {
     use tempfile::tempdir;
     use xet_data::processing::{Sha256Policy, XetFileInfo};
+    use xet_runtime::config::XetConfig;
 
     use super::super::session::{XetSession, XetSessionBuilder};
     use super::*;
@@ -606,5 +607,45 @@ mod tests {
             collected_b.extend_from_slice(&chunk);
         }
         assert_eq!(collected_b, data_b);
+    }
+
+    /// Builds 256 download stream groups in one session, as in the offline reproduction of issue
+    /// #964, and returns how many HTTP clients the session built for them.
+    ///
+    /// No request is sent. The endpoint and an unexpired token are supplied, so the refresh URL is
+    /// never called, and telemetry is off, because a group dropped without finishing would
+    /// otherwise report itself to the endpoint. The hosts are unresolvable in any case.
+    async fn clients_built_by_repeated_groups(refresh: bool) -> u64 {
+        let mut config = XetConfig::new();
+        config.telemetry.enabled = false;
+        let session = XetSessionBuilder::new_with_config(config).build().unwrap();
+        for _ in 0..256 {
+            let mut builder = session
+                .new_download_stream_group()
+                .unwrap()
+                .with_endpoint("https://cas.example.invalid")
+                .with_token_info("diagnostic-no-network", u64::MAX);
+            if refresh {
+                let mut headers = http::HeaderMap::new();
+                headers.insert(http::header::AUTHORIZATION, "Bearer diagnostic-no-network".parse().unwrap());
+                builder = builder.with_token_refresh_url("https://example.invalid/xet-read-token", headers);
+            }
+            let _group = builder.build().await.unwrap();
+        }
+        session.inner.ctx.common.reqwest_clients_built()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    // Every group reuses the session's one CAS client. A second client here would be the
+    // no-read-timeout shard upload client, which a download group must not build.
+    async fn test_repeated_groups_reuse_http_client() {
+        assert_eq!(clients_built_by_repeated_groups(false).await, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    // The token refresh client and the CAS client have different headers, so they are distinct,
+    // but both are reused by every later group.
+    async fn test_repeated_groups_with_token_refresh_reuse_http_clients() {
+        assert_eq!(clients_built_by_repeated_groups(true).await, 2);
     }
 }
