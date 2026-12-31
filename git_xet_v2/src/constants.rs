@@ -16,6 +16,8 @@ pub const HF_HOME_ENV: &str = "HF_HOME";
 pub const HF_ENDPOINT_ENV: &str = "HF_ENDPOINT";
 /// Hosts of the public and staging Hub, matching huggingface_hub's `HF_URL_HOSTS`.
 pub const HUB_HOSTS: [&str; 3] = ["huggingface.co", "hf.co", "hub-ci.huggingface.co"];
+/// Endpoint of the public Hub's API.
+pub const HUB_ENDPOINT: &str = "https://huggingface.co";
 
 /// How to provide credentials for an HTTP(S) remote, appended to authentication errors.
 pub const AUTH_GUIDANCE: &str =
