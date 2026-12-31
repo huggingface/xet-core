@@ -38,6 +38,25 @@ use xet_core_structures::xorb_object::*;
 // bf16s_ng1_1  2%              19%
 // bf16s_0_2    3%              17%
 
+fn compressible_text(n: usize) -> Vec<u8> {
+    const WORDS: &[&[u8]] = &[
+        b"the", b"of", b"and", b"to", b"in", b"a", b"is", b"that", b"for", b"it", b"as", b"was", b"with", b"be", b"by",
+        b"on", b"not", b"he", b"i", b"this", b"are", b"or", b"his", b"from", b"at", b"which", b"but", b"have", b"an",
+        b"had", b"they", b"you", b"were", b"their", b"one", b"all", b"we", b"can", b"her", b"has", b"there", b"been",
+        b"if", b"more", b"when", b"will", b"would", b"who", b"so", b"no", b"she", b"other", b"its", b"may",
+    ];
+    let mut data = Vec::with_capacity(n);
+    let mut state = 0x9E3779B97F4A7C15u64;
+    while data.len() < n {
+        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        let word = WORDS[((state >> 33) as usize) % WORDS.len()];
+        data.extend_from_slice(word);
+        data.push(b' ');
+    }
+    data.truncate(n);
+    data
+}
+
 fn main() {
     let mut rng = rand::rng();
 
@@ -46,6 +65,7 @@ fn main() {
     let all_ones = vec![1u8; n];
     let all_0xff = vec![0xFF; n];
     let u8s: Vec<_> = (0..n).map(|_| rng.random_range(0..255)).collect();
+    let noisy_text = compressible_text(n);
     let f32s_ng1_1: Vec<_> = (0..n / size_of::<f32>())
         .map(|_| rng.random_range(-1.0f32..=1.0))
         .map(|f| f.to_le_bytes())
@@ -96,6 +116,7 @@ fn main() {
         all_ones,
         all_0xff,
         u8s,
+        noisy_text,
         f32s_ng1_1,
         f32s_0_2,
         f64s_ng1_1,
