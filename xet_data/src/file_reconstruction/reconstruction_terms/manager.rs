@@ -45,6 +45,15 @@ pub struct ReconstructionTermManager {
     total_transfer_bytes_reported: u64,
 }
 
+impl Drop for ReconstructionTermManager {
+    /// Aborts prefetches nobody will consume, such as after the reconstruction is cancelled.
+    fn drop(&mut self) {
+        for prefetch in &self.prefetch_queue {
+            prefetch.abort();
+        }
+    }
+}
+
 impl ReconstructionTermManager {
     pub async fn new(
         ctx: XetContext,
@@ -119,7 +128,7 @@ impl ReconstructionTermManager {
         // Check the prefetch buffer to possibly prefetch the next block.
         self.check_prefetch_buffer().await?;
 
-        let Some(next_block_jh) = self.prefetch_queue.pop_front() else {
+        let Some(next_block_jh) = self.prefetch_queue.front_mut() else {
             // If there are no more prefetched terms then we're done.
             // Note: we check against known_final_byte_position since requested_byte_range.end
             // may be u64::MAX if the full file was requested.
@@ -127,9 +136,12 @@ impl ReconstructionTermManager {
             return Ok(None);
         };
 
-        let maybe_next_block = next_block_jh
-            .await
-            .map_err(|e| FileReconstructionError::InternalError(format!("Join error: {e}")))??;
+        // Await the prefetch in place and pop it only once it has finished, so that if this call is dropped
+        // mid-await (the reconstruction was cancelled), dropping the manager still aborts it.
+        let join_result = next_block_jh.await;
+        self.prefetch_queue.pop_front();
+        let maybe_next_block =
+            join_result.map_err(|e| FileReconstructionError::InternalError(format!("Join error: {e}")))??;
 
         if let Some((file_terms, new_bytes, new_transfer_bytes)) = maybe_next_block {
             // Extract the download domain from the first file term's URL.
@@ -326,5 +338,56 @@ impl ReconstructionTermManager {
         self.prefetch_queue.push_back(jh);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use xet_client::cas_client::{ClientTestingUtils, DirectAccessClient, LocalClient};
+
+    use super::*;
+
+    /// Dropping the manager must abort its prefetches rather than leave them running (#942), including the one a
+    /// cancelled `next_file_terms` call was awaiting.
+    #[tokio::test]
+    async fn test_drop_aborts_prefetches() {
+        let ctx = XetContext::default().unwrap();
+        let client = LocalClient::temporary(ctx.clone()).await.unwrap();
+        let file_contents = client.upload_random_file(&[(1, (0, 4))], 101).await.unwrap();
+        let idle_count = Arc::strong_count(&client);
+
+        // Hold each prefetch in `get_reconstruction`, so it can only end early by being aborted.
+        client.set_api_delay_range(Some(Duration::from_secs(60)..Duration::from_secs(60)));
+        let config = Arc::new(ctx.config.reconstruction.clone());
+        let mut manager = ReconstructionTermManager::new(
+            ctx,
+            config,
+            client.clone(),
+            file_contents.file_hash,
+            FileRange::full(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!manager.prefetch_queue.is_empty());
+        assert!(Arc::strong_count(&client) > idle_count + 1, "the prefetch tasks should hold the client");
+
+        // Cancel a call while it awaits the first prefetch, as a cancelled reconstruction does.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), manager.next_file_terms())
+                .await
+                .is_err()
+        );
+
+        drop(manager);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&client) > idle_count {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the prefetch tasks kept running after the manager was dropped");
     }
 }
