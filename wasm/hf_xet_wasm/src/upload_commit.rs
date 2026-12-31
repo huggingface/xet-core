@@ -56,7 +56,7 @@ impl XetUploadCommit {
         tracking_name: Option<String>,
     ) -> Result<JsValue, JsValue> {
         let policy = parse_sha256_policy(sha256_policy)?;
-        let handle = self.inner.upload_bytes(bytes, policy, tracking_name).await.map_err(js_err)?;
+        let handle = self.inner.start_upload_bytes(bytes, policy, tracking_name).map_err(js_err)?;
         let meta = handle.finalize_ingestion().await.map_err(js_err)?;
         serde_wasm_bindgen::to_value(&meta).map_err(js_err)
     }
@@ -64,13 +64,13 @@ impl XetUploadCommit {
     /// Begin a streaming upload. Returns a handle on which you call
     /// `write(chunk)` repeatedly, then `finish()`.
     #[wasm_bindgen(js_name = "uploadStream")]
-    pub async fn upload_stream(
+    pub fn upload_stream(
         &self,
         tracking_name: Option<String>,
         sha256_policy: JsValue,
     ) -> Result<XetStreamUpload, JsValue> {
         let policy = parse_sha256_policy(sha256_policy)?;
-        let stream = self.inner.upload_stream(tracking_name, policy).await.map_err(js_err)?;
+        let stream = self.inner.start_upload_stream(tracking_name, policy).map_err(js_err)?;
         Ok(XetStreamUpload::new(stream))
     }
 

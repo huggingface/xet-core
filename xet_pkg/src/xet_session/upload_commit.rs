@@ -151,23 +151,16 @@ pub(super) struct XetUploadCommitInner {
 
 impl XetUploadCommitInner {
     #[cfg(not(target_family = "wasm"))]
-    async fn upload_from_path(
-        self: &Arc<Self>,
-        file_path: PathBuf,
-        sha256: Sha256Policy,
-    ) -> Result<XetFileUpload, XetError> {
+    fn start_upload_file(&self, file_path: PathBuf, sha256: Sha256Policy) -> Result<XetFileUpload, XetError> {
         let absolute_path = std::path::absolute(file_path)?;
         let tracking_name = absolute_path.to_str().map(|s| s.to_owned());
-        let (task_id, join_handle) = self
-            .upload_session
-            .spawn_upload_from_path(absolute_path.clone(), sha256)
-            .await?;
+        let (task_id, join_handle) = self.upload_session.spawn_upload_from_path(absolute_path.clone(), sha256)?;
 
         self.register_spawned_task(task_id, join_handle, tracking_name, Some(absolute_path))
     }
 
-    async fn upload_stream(
-        self: &Arc<Self>,
+    fn start_upload_stream(
+        &self,
         tracking_name: Option<String>,
         sha256: Sha256Policy,
     ) -> Result<XetStreamUpload, XetError> {
@@ -191,23 +184,23 @@ impl XetUploadCommitInner {
         Ok(handle)
     }
 
-    async fn upload_bytes(
-        self: &Arc<Self>,
+    fn start_upload_bytes(
+        &self,
         bytes: Vec<u8>,
         sha256: Sha256Policy,
         tracking_name: Option<String>,
     ) -> Result<XetFileUpload, XetError> {
         let name: Option<Arc<str>> = tracking_name.as_deref().map(Arc::from);
-        let (task_id, join_handle) = self.upload_session.spawn_upload_bytes(bytes, sha256, name).await?;
+        let (task_id, join_handle) = self.upload_session.spawn_upload_bytes(bytes, sha256, name)?;
 
         self.register_spawned_task(task_id, join_handle, tracking_name, None)
     }
 
     // Wasm cancellation contract: on wasm, `tokio` is aliased to `tokio_with_wasm`, whose
     // `JoinHandle::abort()` only cancels async `spawn` tasks — it cannot abort `spawn_blocking`
-    // tasks. Cancellation here works because `spawn_upload_bytes` / `spawn_upload_from_path`
-    // use async `tokio::spawn`. If you change the spawning mechanism for tasks registered
-    // through this method, verify wasm cancellation still propagates to the upload task.
+    // tasks. Cancellation here works because `spawn_upload_bytes` / `spawn_upload_from_path` and
+    // this method use `XetRuntime::spawn`, an async spawn. If you change the spawning mechanism for
+    // tasks registered through this method, verify wasm cancellation still propagates to the upload task.
     fn register_spawned_task(
         &self,
         task_id: UniqueId,
@@ -220,7 +213,7 @@ impl XetUploadCommitInner {
 
         let tn = tracking_name.clone();
         let mut upload_join_handle = join_handle;
-        let mapped_handle = tokio::spawn(async move {
+        let mapped_handle = task_runtime.spawn(async move {
             tokio::select! {
                 // Propagate TaskRuntime cancellation through the mapped background task.
                 // We abort the owned upload join handle here so cancellation does not
@@ -348,20 +341,17 @@ impl XetUploadCommitInner {
 /// [`build`](AuthGroupBuilder::build) (async) or
 /// [`build_blocking`](AuthGroupBuilder::build_blocking) (sync).
 ///
-/// Enqueue files with [`upload_from_path`](Self::upload_from_path) /
-/// [`upload_from_path_blocking`](Self::upload_from_path_blocking), stream bytes
-/// with [`upload_stream`](Self::upload_stream) /
-/// [`upload_stream_blocking`](Self::upload_stream_blocking), or upload raw bytes
-/// with [`upload_bytes`](Self::upload_bytes) /
-/// [`upload_bytes_blocking`](Self::upload_bytes_blocking) — transfers start
+/// Enqueue files with [`start_upload_file`](Self::start_upload_file), stream
+/// bytes with [`start_upload_stream`](Self::start_upload_stream), or upload raw
+/// bytes with [`start_upload_bytes`](Self::start_upload_bytes) — transfers start
 /// immediately in the background.
 ///
 /// Poll progress with [`progress`](Self::progress), then call
 /// [`commit`](Self::commit) (async) or [`commit_blocking`](Self::commit_blocking)
 /// to wait for all uploads to finish and push metadata to the CAS server.
 ///
-/// On wasm targets the `_blocking` and `upload_from_path*` variants are
-/// not available — see the module-level "WASM availability" note.
+/// On wasm targets [`start_upload_file`](Self::start_upload_file) and the `_blocking`
+/// variants are not available — see the module-level "WASM availability" note.
 ///
 /// Per-file results are available via [`XetFileUpload::finalize_ingestion`] or
 /// [`XetStreamUpload::finish`] at any time after ingestion completes —
@@ -411,8 +401,6 @@ impl XetUploadCommit {
         &self.inner.session
     }
 
-    // ===== Async public API =====
-
     /// Begin an incremental streaming upload.
     ///
     /// Returns an [`XetStreamUpload`] for writing data in chunks.  Call
@@ -425,18 +413,31 @@ impl XetUploadCommit {
     ///
     /// - `tracking_name`: optional display name for progress and [`XetFileMetadata::tracking_name`].
     /// - `sha256`: SHA-256 handling policy for this file.
-    pub async fn upload_stream(
+    pub fn start_upload_stream(
         &self,
         tracking_name: Option<String>,
         sha256: Sha256Policy,
     ) -> Result<XetStreamUpload, XetError> {
         info!(commit_id = %self.id(), name = ?tracking_name, "Upload stream");
-        let inner = Arc::clone(&self.inner);
         self.task_runtime
-            .bridge_async("upload_stream", async move { inner.upload_stream(tracking_name, sha256).await })
-            .await
+            .run_sync("start_upload_stream", || self.inner.start_upload_stream(tracking_name, sha256))
     }
 
+    /// Same as [`start_upload_stream`](Self::start_upload_stream).
+    #[deprecated(
+        since = "1.9.0",
+        note = "use `start_upload_stream`, which is synchronous and works in every runtime mode"
+    )]
+    pub async fn upload_stream(
+        &self,
+        tracking_name: Option<String>,
+        sha256: Sha256Policy,
+    ) -> Result<XetStreamUpload, XetError> {
+        self.start_upload_stream(tracking_name, sha256)
+    }
+
+    /// Queue raw bytes for upload. The bytes are ingested in a background task.
+    ///
     /// Returns a [`XetFileUpload`] whose
     /// [`finalize_ingestion`](XetFileUpload::finalize_ingestion) method yields
     /// per-file [`XetFileMetadata`] once ingestion completes.
@@ -446,7 +447,7 @@ impl XetUploadCommit {
     /// - `bytes`: raw byte content to upload.
     /// - `sha256`: SHA-256 handling policy for this file.
     /// - `tracking_name`: optional display name for progress and telemetry.
-    pub async fn upload_bytes(
+    pub fn start_upload_bytes(
         &self,
         bytes: Vec<u8>,
         sha256: Sha256Policy,
@@ -458,10 +459,22 @@ impl XetUploadCommit {
             size = bytes.len(),
             "Upload bytes"
         );
-        let inner = Arc::clone(&self.inner);
         self.task_runtime
-            .bridge_async("upload_bytes", async move { inner.upload_bytes(bytes, sha256, tracking_name).await })
-            .await
+            .run_sync("start_upload_bytes", || self.inner.start_upload_bytes(bytes, sha256, tracking_name))
+    }
+
+    /// Same as [`start_upload_bytes`](Self::start_upload_bytes).
+    #[deprecated(
+        since = "1.9.0",
+        note = "use `start_upload_bytes`, which is synchronous and works in every runtime mode"
+    )]
+    pub async fn upload_bytes(
+        &self,
+        bytes: Vec<u8>,
+        sha256: Sha256Policy,
+        tracking_name: Option<String>,
+    ) -> Result<XetFileUpload, XetError> {
+        self.start_upload_bytes(bytes, sha256, tracking_name)
     }
 
     /// Return a snapshot of aggregate progress for every queued upload.
@@ -527,73 +540,59 @@ impl XetUploadCommit {
     /// - `file_path`: path to the file. Resolved to an absolute path so the upload is unaffected by later
     ///   working-directory changes.
     /// - `sha256`: SHA-256 handling policy for this file.
-    pub async fn upload_from_path(&self, file_path: PathBuf, sha256: Sha256Policy) -> Result<XetFileUpload, XetError> {
+    pub fn start_upload_file(&self, file_path: PathBuf, sha256: Sha256Policy) -> Result<XetFileUpload, XetError> {
         info!(commit_id = %self.id(), path = ?file_path, "Upload from path");
-        let inner = Arc::clone(&self.inner);
         self.task_runtime
-            .bridge_async("upload_from_path", async move { inner.upload_from_path(file_path, sha256).await })
-            .await
+            .run_sync("start_upload_file", || self.inner.start_upload_file(file_path, sha256))
     }
 
-    /// Blocking version of [`upload_from_path`](Self::upload_from_path).
-    ///
-    /// Reads a file from disk in a background task and returns an
-    /// [`XetFileUpload`] for tracking the result.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called from within a tokio async runtime.
+    /// Same as [`start_upload_file`](Self::start_upload_file).
+    #[deprecated(
+        since = "1.9.0",
+        note = "use `start_upload_file`, which is synchronous and works in every runtime mode"
+    )]
+    pub async fn upload_from_path(&self, file_path: PathBuf, sha256: Sha256Policy) -> Result<XetFileUpload, XetError> {
+        self.start_upload_file(file_path, sha256)
+    }
+
+    /// Same as [`start_upload_file`](Self::start_upload_file).
+    #[deprecated(
+        since = "1.9.0",
+        note = "use `start_upload_file`, which does not block and works in every runtime mode"
+    )]
     pub fn upload_from_path_blocking(
         &self,
         file_path: PathBuf,
         sha256: Sha256Policy,
     ) -> Result<XetFileUpload, XetError> {
-        info!(commit_id = %self.id(), path = ?file_path, "Upload from path");
-        let inner = Arc::clone(&self.inner);
-        self.task_runtime
-            .bridge_sync("upload_from_path_blocking", async move { inner.upload_from_path(file_path, sha256).await })
+        self.start_upload_file(file_path, sha256)
     }
 
-    /// Blocking version of [`upload_stream`](Self::upload_stream).
-    ///
-    /// Returns an [`XetStreamUpload`] for incrementally writing data.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called from within a tokio async runtime.
+    /// Same as [`start_upload_stream`](Self::start_upload_stream).
+    #[deprecated(
+        since = "1.9.0",
+        note = "use `start_upload_stream`, which does not block and works in every runtime mode"
+    )]
     pub fn upload_stream_blocking(
         &self,
         tracking_name: Option<String>,
         sha256: Sha256Policy,
     ) -> Result<XetStreamUpload, XetError> {
-        info!(commit_id = %self.id(), name = ?tracking_name, "Upload stream");
-        let inner = Arc::clone(&self.inner);
-        self.task_runtime
-            .bridge_sync("upload_stream_blocking", async move { inner.upload_stream(tracking_name, sha256).await })
+        self.start_upload_stream(tracking_name, sha256)
     }
 
-    /// Blocking version of [`upload_bytes`](Self::upload_bytes).
-    ///
-    /// Queues raw bytes and returns a [`XetFileUpload`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if called from within a tokio async runtime.
+    /// Same as [`start_upload_bytes`](Self::start_upload_bytes).
+    #[deprecated(
+        since = "1.9.0",
+        note = "use `start_upload_bytes`, which does not block and works in every runtime mode"
+    )]
     pub fn upload_bytes_blocking(
         &self,
         bytes: Vec<u8>,
         sha256: Sha256Policy,
         tracking_name: Option<String>,
     ) -> Result<XetFileUpload, XetError> {
-        info!(
-            commit_id = %self.id(),
-            name = ?tracking_name,
-            size = bytes.len(),
-            "Upload bytes"
-        );
-        let inner = Arc::clone(&self.inner);
-        self.task_runtime
-            .bridge_sync("upload_bytes_blocking", async move { inner.upload_bytes(bytes, sha256, tracking_name).await })
+        self.start_upload_bytes(bytes, sha256, tracking_name)
     }
 
     /// Blocking version of [`commit`](Self::commit).
@@ -759,8 +758,7 @@ mod tests {
         let commit = session.new_upload_commit().unwrap().build().await.unwrap();
         session.abort().unwrap();
         let err = commit
-            .upload_from_path(PathBuf::from("nonexistent.bin"), Sha256Policy::Compute)
-            .await
+            .start_upload_file(PathBuf::from("nonexistent.bin"), Sha256Policy::Compute)
             .unwrap_err();
         assert!(matches!(err, XetError::UserCancelled(_)));
     }
@@ -771,8 +769,7 @@ mod tests {
         let commit = session.new_upload_commit().unwrap().build().await.unwrap();
         session.abort().unwrap();
         let err = commit
-            .upload_bytes(b"data".to_vec(), Sha256Policy::Compute, Some("bytes 1".into()))
-            .await
+            .start_upload_bytes(b"data".to_vec(), Sha256Policy::Compute, Some("bytes 1".into()))
             .unwrap_err();
         assert!(matches!(err, XetError::UserCancelled(_)));
     }
@@ -786,8 +783,7 @@ mod tests {
         let c2 = c1.clone();
         c1.commit().await.unwrap();
         let err = c2
-            .upload_from_path(PathBuf::from("any.bin"), Sha256Policy::Compute)
-            .await
+            .start_upload_file(PathBuf::from("any.bin"), Sha256Policy::Compute)
             .unwrap_err();
         assert!(matches!(err, XetError::AlreadyCompleted));
     }
@@ -799,8 +795,7 @@ mod tests {
         let c2 = c1.clone();
         c1.commit().await.unwrap();
         let err = c2
-            .upload_bytes(b"hello".to_vec(), Sha256Policy::Compute, None)
-            .await
+            .start_upload_bytes(b"hello".to_vec(), Sha256Policy::Compute, None)
             .unwrap_err();
         assert!(matches!(err, XetError::AlreadyCompleted));
     }
@@ -812,8 +807,7 @@ mod tests {
         let session = XetSessionBuilder::new().build().unwrap();
         let commit = session.new_upload_commit().unwrap().build().await.unwrap();
         let handle = commit
-            .upload_stream(Some("stream.bin".into()), Sha256Policy::Compute)
-            .await
+            .start_upload_stream(Some("stream.bin".into()), Sha256Policy::Compute)
             .unwrap();
         assert!(handle.try_finish().is_none());
     }
@@ -823,8 +817,7 @@ mod tests {
         let session = XetSessionBuilder::new().build().unwrap();
         let commit = session.new_upload_commit().unwrap().build().await.unwrap();
         let handle = commit
-            .upload_bytes(b"data".to_vec(), Sha256Policy::Compute, None)
-            .await
+            .start_upload_bytes(b"data".to_vec(), Sha256Policy::Compute, None)
             .unwrap();
         commit.abort().unwrap();
         assert!(commit.inner.file_handles.lock().unwrap().is_empty());
@@ -837,8 +830,7 @@ mod tests {
         let session = XetSessionBuilder::new().build().unwrap();
         let commit = session.new_upload_commit().unwrap().build().await.unwrap();
         let _handle = commit
-            .upload_bytes(b"data".to_vec(), Sha256Policy::Compute, None)
-            .await
+            .start_upload_bytes(b"data".to_vec(), Sha256Policy::Compute, None)
             .unwrap();
 
         commit.abort().unwrap();
@@ -874,8 +866,7 @@ mod tests {
             .await
             .unwrap();
         let task_handle = commit
-            .upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("hello.bin".into()))
-            .await
+            .start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("hello.bin".into()))
             .unwrap();
 
         commit.commit().await.unwrap();
@@ -902,8 +893,7 @@ mod tests {
             .unwrap();
 
         let handle = commit
-            .upload_bytes(b"id-match".to_vec(), Sha256Policy::Compute, Some("id.bin".into()))
-            .await
+            .start_upload_bytes(b"id-match".to_vec(), Sha256Policy::Compute, Some("id.bin".into()))
             .unwrap();
 
         for _ in 0..50 {
@@ -929,8 +919,7 @@ mod tests {
             .await
             .unwrap();
         let handle = commit
-            .upload_bytes(b"no-path".to_vec(), Sha256Policy::Compute, Some("bytes.bin".into()))
-            .await
+            .start_upload_bytes(b"no-path".to_vec(), Sha256Policy::Compute, Some("bytes.bin".into()))
             .unwrap();
         assert_eq!(handle.file_path(), None);
     }
@@ -950,7 +939,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let handle = commit.upload_from_path(src, Sha256Policy::Compute).await.unwrap();
+        let handle = commit.start_upload_file(src, Sha256Policy::Compute).unwrap();
         commit.commit().await.unwrap();
         let meta = handle.try_finish().unwrap();
         assert_eq!(meta.xet_info.file_size, Some(data.len() as u64));
@@ -974,7 +963,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let handle = commit.upload_from_path(src, Sha256Policy::Compute).await.unwrap();
+        let handle = commit.start_upload_file(src, Sha256Policy::Compute).unwrap();
         assert_eq!(handle.file_path(), Some(absolute));
     }
 
@@ -993,16 +982,17 @@ mod tests {
         let provided_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
 
         let compute_handle = commit
-            .upload_bytes(b"compute".to_vec(), Sha256Policy::Compute, Some("compute.bin".into()))
-            .await
+            .start_upload_bytes(b"compute".to_vec(), Sha256Policy::Compute, Some("compute.bin".into()))
             .unwrap();
         let provided_handle = commit
-            .upload_bytes(b"provided".to_vec(), Sha256Policy::from_hex(&provided_sha256), Some("provided.bin".into()))
-            .await
+            .start_upload_bytes(
+                b"provided".to_vec(),
+                Sha256Policy::from_hex(&provided_sha256),
+                Some("provided.bin".into()),
+            )
             .unwrap();
         let skip_handle = commit
-            .upload_bytes(b"skip".to_vec(), Sha256Policy::Skip, Some("skip.bin".into()))
-            .await
+            .start_upload_bytes(b"skip".to_vec(), Sha256Policy::Skip, Some("skip.bin".into()))
             .unwrap();
 
         commit.commit().await.unwrap();
@@ -1034,8 +1024,7 @@ mod tests {
             .await
             .unwrap();
         let handle = commit
-            .upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("early.bin".into()))
-            .await
+            .start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("early.bin".into()))
             .unwrap();
         let meta = handle.finalize_ingestion().await.unwrap();
         assert_eq!(meta.xet_info.file_size, Some(data.len() as u64));
@@ -1055,8 +1044,7 @@ mod tests {
             .await
             .unwrap();
         let handle = commit
-            .upload_bytes(b"idem".to_vec(), Sha256Policy::Compute, None)
-            .await
+            .start_upload_bytes(b"idem".to_vec(), Sha256Policy::Compute, None)
             .unwrap();
         let meta1 = handle.finalize_ingestion().await.unwrap();
         let meta2 = handle.finalize_ingestion().await.unwrap();
@@ -1079,7 +1067,7 @@ mod tests {
             .build()
             .await
             .unwrap();
-        let handle = commit.upload_bytes(data.to_vec(), Sha256Policy::Compute, None).await.unwrap();
+        let handle = commit.start_upload_bytes(data.to_vec(), Sha256Policy::Compute, None).unwrap();
         let meta = handle.finalize_ingestion().await.unwrap();
         assert_eq!(meta.dedup_metrics.total_bytes, data.len() as u64);
         commit.commit().await.unwrap();
@@ -1101,8 +1089,7 @@ mod tests {
             .await
             .unwrap();
         let handle = commit
-            .upload_stream(Some("stream.bin".into()), Sha256Policy::Compute)
-            .await
+            .start_upload_stream(Some("stream.bin".into()), Sha256Policy::Compute)
             .unwrap();
         handle.write(&data[..]).await.unwrap();
         let meta = handle.finish().await.unwrap();
@@ -1125,8 +1112,7 @@ mod tests {
             .await
             .unwrap();
         let handle = commit
-            .upload_stream(Some("unfinished.bin".into()), Sha256Policy::Compute)
-            .await
+            .start_upload_stream(Some("unfinished.bin".into()), Sha256Policy::Compute)
             .unwrap();
         handle.write(&b"partial data"[..]).await.unwrap();
         let err = commit.commit().await.unwrap_err();
@@ -1146,8 +1132,7 @@ mod tests {
             .await
             .unwrap();
         let handle = commit
-            .upload_stream(Some("idem.bin".into()), Sha256Policy::Compute)
-            .await
+            .start_upload_stream(Some("idem.bin".into()), Sha256Policy::Compute)
             .unwrap();
         handle.write(&b"idem"[..]).await.unwrap();
         let meta1 = handle.finish().await.unwrap();
@@ -1171,8 +1156,7 @@ mod tests {
             .await
             .unwrap();
         let handle = commit
-            .upload_stream(Some("done.bin".into()), Sha256Policy::Compute)
-            .await
+            .start_upload_stream(Some("done.bin".into()), Sha256Policy::Compute)
             .unwrap();
         handle.write(&b"done"[..]).await.unwrap();
         handle.finish().await.unwrap();
@@ -1186,8 +1170,7 @@ mod tests {
         let session = XetSessionBuilder::new().build().unwrap();
         let commit = session.new_upload_commit().unwrap().build().await.unwrap();
         let handle = commit
-            .upload_stream(Some("abort.bin".into()), Sha256Policy::Compute)
-            .await
+            .start_upload_stream(Some("abort.bin".into()), Sha256Policy::Compute)
             .unwrap();
         handle.abort();
         let err = handle.write(&b"data"[..]).await.unwrap_err();
@@ -1218,15 +1201,15 @@ mod tests {
         let commit = new_local_commit(&temp).await;
 
         let text1 = b"keep me";
-        let kept = commit.upload_bytes(text1.into(), Sha256Policy::Skip, None).await.unwrap();
-        commit.upload_stream(None, Sha256Policy::Skip).await.unwrap().abort();
+        let kept = commit.start_upload_bytes(text1.into(), Sha256Policy::Skip, None).unwrap();
+        commit.start_upload_stream(None, Sha256Policy::Skip).unwrap().abort();
 
-        let aborted = commit.upload_stream(None, Sha256Policy::Skip).await.unwrap();
+        let aborted = commit.start_upload_stream(None, Sha256Policy::Skip).unwrap();
         aborted.write(&b"partial"[..]).await.unwrap();
         aborted.abort();
 
         let text2 = b"complete";
-        let retry = commit.upload_stream(None, Sha256Policy::Skip).await.unwrap();
+        let retry = commit.start_upload_stream(None, Sha256Policy::Skip).unwrap();
         retry.write(&text2[..]).await.unwrap();
         retry.finish().await.unwrap();
 
@@ -1248,7 +1231,7 @@ mod tests {
         let temp = tempdir().unwrap();
         let commit = new_local_commit(&temp).await;
 
-        let failed = commit.upload_stream(None, Sha256Policy::Skip).await.unwrap();
+        let failed = commit.start_upload_stream(None, Sha256Policy::Skip).unwrap();
         failed.write(&b"111"[..]).await.unwrap();
         // Make the next write fail by hiding the cleaner, then restore it for commit to clean up.
         let cleaner = failed.inner.cleaner.lock().await.take();
@@ -1257,7 +1240,7 @@ mod tests {
         *failed.inner.cleaner.lock().await = cleaner;
         failed.abort();
 
-        let retry = commit.upload_stream(None, Sha256Policy::Skip).await.unwrap();
+        let retry = commit.start_upload_stream(None, Sha256Policy::Skip).unwrap();
         retry.write(&b"33333"[..]).await.unwrap();
         retry.finish().await.unwrap();
 
@@ -1271,7 +1254,7 @@ mod tests {
     async fn test_stream_abort_does_not_interrupt_finish() {
         let temp = tempdir().unwrap();
         let commit = new_local_commit(&temp).await;
-        let stream = commit.upload_stream(None, Sha256Policy::Skip).await.unwrap();
+        let stream = commit.start_upload_stream(None, Sha256Policy::Skip).unwrap();
         stream.write(&b"keep this file"[..]).await.unwrap();
 
         // Block finish after it enters `Finalizing` but before it takes the cleaner.
@@ -1309,16 +1292,13 @@ mod tests {
             .await
             .unwrap();
         let h1 = commit
-            .upload_bytes(b"file one".to_vec(), Sha256Policy::Compute, Some("a.bin".into()))
-            .await
+            .start_upload_bytes(b"file one".to_vec(), Sha256Policy::Compute, Some("a.bin".into()))
             .unwrap();
         let h2 = commit
-            .upload_bytes(b"file two".to_vec(), Sha256Policy::Compute, Some("b.bin".into()))
-            .await
+            .start_upload_bytes(b"file two".to_vec(), Sha256Policy::Compute, Some("b.bin".into()))
             .unwrap();
         let h3 = commit
-            .upload_bytes(b"file three".to_vec(), Sha256Policy::Compute, Some("c.bin".into()))
-            .await
+            .start_upload_bytes(b"file three".to_vec(), Sha256Policy::Compute, Some("c.bin".into()))
             .unwrap();
         commit.commit().await.unwrap();
         assert!(h1.finalize_ingestion().await.is_ok());
@@ -1343,8 +1323,7 @@ mod tests {
             .unwrap();
         let progress_observer = commit.clone();
         commit
-            .upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("prog.bin".into()))
-            .await
+            .start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("prog.bin".into()))
             .unwrap();
         commit.commit().await.unwrap();
         let report = progress_observer.progress();
@@ -1374,8 +1353,7 @@ mod tests {
                 .await
                 .unwrap();
             let handle = commit
-                .upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("test.bin".into()))
-                .await
+                .start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("test.bin".into()))
                 .unwrap();
             commit.commit().await.unwrap();
 
@@ -1402,8 +1380,7 @@ mod tests {
                 .await
                 .unwrap();
             let handle = commit
-                .upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("test.bin".into()))
-                .await
+                .start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("test.bin".into()))
                 .unwrap();
             commit.commit().await.unwrap();
 
@@ -1421,8 +1398,7 @@ mod tests {
         let endpoint = format!("local://{}", temp.path().join("cas").display());
         let data = b"Hello, upload commit round-trip!";
         let commit = session.new_upload_commit()?.with_endpoint(&endpoint).build_blocking()?;
-        let task_handle =
-            commit.upload_bytes_blocking(data.to_vec(), Sha256Policy::Compute, Some("hello.bin".into()))?;
+        let task_handle = commit.start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("hello.bin".into()))?;
         let results = commit.commit_blocking()?;
         assert_eq!(results.uploads.len(), 1);
         let meta = results.uploads.get(&task_handle.task_id()).unwrap();
@@ -1440,7 +1416,7 @@ mod tests {
         let data = b"file path upload content";
         std::fs::write(&src, data)?;
         let commit = session.new_upload_commit()?.with_endpoint(&endpoint).build_blocking()?;
-        let handle = commit.upload_from_path_blocking(src, Sha256Policy::Compute)?;
+        let handle = commit.start_upload_file(src, Sha256Policy::Compute)?;
         commit.commit_blocking()?;
         let meta = handle.try_finish().unwrap();
         assert_eq!(meta.xet_info.file_size, Some(data.len() as u64));
@@ -1458,7 +1434,7 @@ mod tests {
         let src = temp.path().join("data.bin");
         std::fs::write(&src, data)?;
         let commit = session.new_upload_commit()?.with_endpoint(&endpoint).build_blocking()?;
-        let handle = commit.upload_from_path_blocking(src, Sha256Policy::Compute)?;
+        let handle = commit.start_upload_file(src, Sha256Policy::Compute)?;
 
         // Before commit, per-task result is not available yet.
         assert!(handle.try_finish().is_none());
@@ -1485,7 +1461,7 @@ mod tests {
         let endpoint = format!("local://{}", temp.path().join("cas").display());
         let data = b"streamed upload bytes";
         let commit = session.new_upload_commit()?.with_endpoint(&endpoint).build_blocking()?;
-        let stream = commit.upload_stream_blocking(Some("stream.bin".into()), Sha256Policy::Compute)?;
+        let stream = commit.start_upload_stream(Some("stream.bin".into()), Sha256Policy::Compute)?;
         stream.write_blocking(data.to_vec())?;
         let meta = stream.finish_blocking()?;
         let results = commit.commit_blocking()?;
@@ -1501,9 +1477,9 @@ mod tests {
         let session = XetSessionBuilder::new().build()?;
         let endpoint = format!("local://{}", temp.path().join("cas").display());
         let commit = session.new_upload_commit()?.with_endpoint(&endpoint).build_blocking()?;
-        commit.upload_bytes_blocking(b"file one".to_vec(), Sha256Policy::Compute, Some("a.bin".into()))?;
-        commit.upload_bytes_blocking(b"file two".to_vec(), Sha256Policy::Compute, Some("b.bin".into()))?;
-        commit.upload_bytes_blocking(b"file three".to_vec(), Sha256Policy::Compute, Some("c.bin".into()))?;
+        commit.start_upload_bytes(b"file one".to_vec(), Sha256Policy::Compute, Some("a.bin".into()))?;
+        commit.start_upload_bytes(b"file two".to_vec(), Sha256Policy::Compute, Some("b.bin".into()))?;
+        commit.start_upload_bytes(b"file three".to_vec(), Sha256Policy::Compute, Some("c.bin".into()))?;
         let results = commit.commit_blocking()?;
         assert_eq!(results.uploads.len(), 3);
         Ok(())
@@ -1517,7 +1493,7 @@ mod tests {
         let data = b"progress tracking upload data";
         let commit = session.new_upload_commit()?.with_endpoint(&endpoint).build_blocking()?;
         let progress_observer = commit.clone();
-        commit.upload_bytes_blocking(data.to_vec(), Sha256Policy::Compute, Some("prog.bin".into()))?;
+        commit.start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("prog.bin".into()))?;
         commit.commit_blocking()?;
         let snapshot = progress_observer.progress();
         assert_eq!(snapshot.total_bytes, data.len() as u64);
@@ -1533,7 +1509,7 @@ mod tests {
         let session = XetSessionBuilder::new().build()?;
         let endpoint = format!("local://{}", temp.path().join("cas").display());
         let commit = session.new_upload_commit()?.with_endpoint(&endpoint).build_blocking()?;
-        let handle = commit.upload_stream_blocking(Some("stream.bin".into()), Sha256Policy::Compute)?;
+        let handle = commit.start_upload_stream(Some("stream.bin".into()), Sha256Policy::Compute)?;
         assert!(handle.try_finish().is_none());
         Ok(())
     }
@@ -1555,7 +1531,7 @@ mod tests {
                 .build_blocking()
                 .unwrap();
             let handle = commit
-                .upload_bytes_blocking(data.to_vec(), Sha256Policy::Compute, Some("test.bin".into()))
+                .start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some("test.bin".into()))
                 .unwrap();
             let results = commit.commit_blocking().unwrap();
             let meta = results.uploads.get(&handle.task_id()).unwrap();
@@ -1574,60 +1550,98 @@ mod tests {
         assert_blocking_upload_round_trip(|fut| futures::executor::block_on(fut));
     }
 
-    // ── External-mode _blocking guard ────────────────────────────────────────
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_upload_blocking_methods_error_in_external_mode() {
-        let session = XetSessionBuilder::new().build().unwrap();
-        let commit = session.new_upload_commit().unwrap().build().await.unwrap();
-
-        let err = commit
-            .upload_from_path_blocking(PathBuf::from("/nonexistent"), Sha256Policy::Compute)
-            .err()
-            .unwrap();
-        assert!(matches!(err, XetError::WrongRuntimeMode(_)));
-
-        let err = commit.upload_bytes_blocking(vec![], Sha256Policy::Compute, None).err().unwrap();
-        assert!(matches!(err, XetError::WrongRuntimeMode(_)));
-
-        let err = commit.upload_stream_blocking(None, Sha256Policy::Compute).err().unwrap();
-        assert!(matches!(err, XetError::WrongRuntimeMode(_)));
-    }
-
-    // ── Owned-mode _blocking panic guard ─────────────────────────────────────
+    // ── RuntimeMode checks ────────────────────────────────────────────────────
 
     #[test]
-    fn test_upload_from_path_blocking_panics_in_async_context() {
-        let session = XetSessionBuilder::new().build().unwrap();
-        let commit = session.new_upload_commit().unwrap().build_blocking().unwrap();
-        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rt.block_on(async {
-                commit.upload_from_path_blocking(PathBuf::from("/nonexistent"), Sha256Policy::Compute)
+    // The session is built inside `rt`, so it runs in External mode. The start_upload_* methods only spawn
+    // on the session's runtime, so they can be called from a thread without a tokio context.
+    fn test_start_upload_methods_in_external_mode_from_thread_without_tokio_context()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let endpoint = format!("local://{}", temp.path().join("cas").display());
+        let file_data = b"start_upload_file from a thread without a tokio context";
+        let bytes_data = b"start_upload_bytes from a thread without a tokio context";
+        let stream_data = b"start_upload_stream from a thread without a tokio context";
+        let file_path = temp.path().join("file.bin");
+        std::fs::write(&file_path, file_data)?;
+
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        let (_session, commit) = rt.block_on(async {
+            let session = XetSessionBuilder::new().build()?;
+            assert_eq!(session.inner.ctx.runtime.mode(), RuntimeMode::External);
+            let commit = session.new_upload_commit()?.with_endpoint(&endpoint).build().await?;
+            Ok::<_, XetError>((session, commit))
+        })?;
+
+        let (file, bytes, stream) = std::thread::scope(|s| {
+            s.spawn(|| {
+                assert!(tokio::runtime::Handle::try_current().is_err());
+                Ok::<_, XetError>((
+                    commit.start_upload_file(file_path, Sha256Policy::Compute)?,
+                    commit.start_upload_bytes(bytes_data.to_vec(), Sha256Policy::Compute, None)?,
+                    commit.start_upload_stream(None, Sha256Policy::Compute)?,
+                ))
             })
-        }));
-        assert!(result.is_err(), "upload_from_path_blocking() must panic when called from async");
+            .join()
+            .unwrap()
+        })?;
+
+        let report = rt.block_on(async {
+            stream.write(stream_data.to_vec()).await?;
+            stream.finish().await?;
+            commit.commit().await
+        })?;
+        for (task_id, expected) in [
+            (file.task_id(), &file_data[..]),
+            (bytes.task_id(), &bytes_data[..]),
+            (stream.task_id(), &stream_data[..]),
+        ] {
+            let meta = &report.uploads[&task_id];
+            assert_eq!(meta.xet_info.file_size, Some(expected.len() as u64));
+            assert!(!meta.xet_info.hash.is_empty());
+        }
+        Ok(())
     }
 
-    #[test]
-    fn test_upload_bytes_blocking_panics_in_async_context() {
-        let session = XetSessionBuilder::new().build().unwrap();
-        let commit = session.new_upload_commit().unwrap().build_blocking().unwrap();
-        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rt.block_on(async { commit.upload_bytes_blocking(vec![], Sha256Policy::Compute, None) })
-        }));
-        assert!(result.is_err(), "upload_bytes_blocking() must panic when called from async");
-    }
+    // ── Owned mode inside another tokio runtime ──────────────────────────────
 
     #[test]
-    fn test_upload_file_blocking_panics_in_async_context() {
-        let session = XetSessionBuilder::new().build().unwrap();
-        let commit = session.new_upload_commit().unwrap().build_blocking().unwrap();
-        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rt.block_on(async { commit.upload_stream_blocking(None, Sha256Policy::Compute) })
-        }));
-        assert!(result.is_err(), "upload_stream_blocking() must panic when called from async");
+    // An Owned-mode session can queue uploads from inside another tokio runtime. The upload tasks run on
+    // the session's runtime, so they complete after that other runtime is dropped.
+    fn test_start_upload_methods_inside_foreign_tokio_runtime() -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempdir()?;
+        let endpoint = format!("local://{}", temp.path().join("cas").display());
+        let file_data = b"start_upload_file inside a foreign tokio runtime";
+        let bytes_data = b"start_upload_bytes inside a foreign tokio runtime";
+        let stream_data = b"start_upload_stream inside a foreign tokio runtime";
+        let file_path = temp.path().join("file.bin");
+        std::fs::write(&file_path, file_data)?;
+
+        let session = XetSessionBuilder::new().build()?;
+        assert_eq!(session.inner.ctx.runtime.mode(), RuntimeMode::Owned);
+        let commit = session.new_upload_commit()?.with_endpoint(&endpoint).build_blocking()?;
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+        let (file, bytes, stream) = rt.block_on(async {
+            Ok::<_, XetError>((
+                commit.start_upload_file(file_path, Sha256Policy::Compute)?,
+                commit.start_upload_bytes(bytes_data.to_vec(), Sha256Policy::Compute, None)?,
+                commit.start_upload_stream(None, Sha256Policy::Compute)?,
+            ))
+        })?;
+        drop(rt);
+
+        stream.write_blocking(stream_data.to_vec())?;
+        stream.finish_blocking()?;
+        let report = commit.commit_blocking()?;
+        for (task_id, expected) in [
+            (file.task_id(), &file_data[..]),
+            (bytes.task_id(), &bytes_data[..]),
+            (stream.task_id(), &stream_data[..]),
+        ] {
+            let meta = &report.uploads[&task_id];
+            assert_eq!(meta.xet_info.file_size, Some(expected.len() as u64));
+            assert!(!meta.xet_info.hash.is_empty());
+        }
+        Ok(())
     }
 }

@@ -90,11 +90,11 @@ pub async fn run_upload(
         if file_arg == "-" {
             let mut data = Vec::new();
             std::io::stdin().read_to_end(&mut data)?;
-            let handle = commit.upload_bytes(data, sha256, Some("<stdin>".into())).await?;
+            let handle = commit.start_upload_bytes(data, sha256, Some("<stdin>".into()))?;
             handles.push(("<stdin>".to_owned(), handle));
         } else {
             let path = PathBuf::from(file_arg);
-            let handle = commit.upload_from_path(path.clone(), sha256).await?;
+            let handle = commit.start_upload_file(path.clone(), sha256)?;
             handles.push((file_arg.clone(), handle));
         }
     }

@@ -24,7 +24,7 @@
 //!     .with_endpoint("https://cas.example.com")
 //!     .with_token_info("write-token", 1_700_000_000)
 //!     .build_blocking()?;
-//! let handle = commit.upload_from_path_blocking("file.bin".into(), Sha256Policy::Compute)?;
+//! let handle = commit.start_upload_file("file.bin".into(), Sha256Policy::Compute)?;
 //! let report = commit.commit_blocking()?;
 //!
 //! // Download a file using the metadata from the upload
@@ -50,12 +50,12 @@
 //!
 //! This crate compiles for `wasm32-unknown-unknown`, but the public surface
 //! is a strict subset of the native API. The example above uses
-//! `_blocking` variants and `upload_from_path` / `download_file_to_path`,
+//! `_blocking` variants and `start_upload_file` / `start_download_file`,
 //! all of which are non-wasm-only — wasm cannot block the host thread and
 //! has no filesystem. On wasm the supported entry points are the async
 //! variants of [`new_upload_commit`](xet_session::XetSession::new_upload_commit)
-//! (with [`upload_bytes`](xet_session::XetUploadCommit::upload_bytes) /
-//! [`upload_stream`](xet_session::XetUploadCommit::upload_stream)) and
+//! (with [`start_upload_bytes`](xet_session::XetUploadCommit::start_upload_bytes) /
+//! [`start_upload_stream`](xet_session::XetUploadCommit::start_upload_stream)) and
 //! [`new_download_stream_group`](xet_session::XetSession::new_download_stream_group)
 //! (with [`open_stream`](xet_session::XetDownloadStreamGroup::open_stream)).
 //! The `legacy` module and `XetSession::new_file_download_group` (along

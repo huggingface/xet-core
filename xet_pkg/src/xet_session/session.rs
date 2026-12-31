@@ -787,9 +787,7 @@ mod tests {
         name: &str,
     ) -> Result<XetFileInfo, Box<dyn std::error::Error>> {
         let commit = session.new_upload_commit()?.with_endpoint(endpoint).build().await?;
-        let _handle = commit
-            .upload_bytes(data.to_vec(), Sha256Policy::Compute, Some(name.into()))
-            .await?;
+        let _handle = commit.start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some(name.into()))?;
         let results = commit.commit().await?;
         let meta = results.uploads.into_values().next().expect("one uploaded file");
         Ok(meta.xet_info)
@@ -802,7 +800,7 @@ mod tests {
         name: &str,
     ) -> Result<XetFileInfo, Box<dyn std::error::Error>> {
         let commit = session.new_upload_commit()?.with_endpoint(endpoint).build_blocking()?;
-        let _handle = commit.upload_bytes_blocking(data.to_vec(), Sha256Policy::Compute, Some(name.into()))?;
+        let _handle = commit.start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some(name.into()))?;
         let results = commit.commit_blocking()?;
         let meta = results.uploads.into_values().next().expect("one uploaded file");
         Ok(meta.xet_info)

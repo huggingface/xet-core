@@ -88,9 +88,7 @@ mod tests {
             .with_endpoint(endpoint)
             .build_blocking()
             .unwrap();
-        let handle = commit
-            .upload_bytes_blocking(data.to_vec(), Sha256Policy::Compute, None)
-            .unwrap();
+        let handle = commit.start_upload_bytes(data.to_vec(), Sha256Policy::Compute, None).unwrap();
         commit.commit_blocking().unwrap();
         let meta = handle.try_finish().unwrap();
         XetFileInfo::new(meta.xet_info.hash().to_owned(), meta.xet_info.file_size().unwrap_or(0))

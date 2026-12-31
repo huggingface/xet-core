@@ -39,7 +39,7 @@ fn upload_bytes_sync(session: &XetSession, endpoint: &str, data: &[u8], name: &s
         .build_blocking()
         .unwrap();
     let handle = commit
-        .upload_bytes_blocking(data.to_vec(), Sha256Policy::Compute, Some(name.into()))
+        .start_upload_bytes(data.to_vec(), Sha256Policy::Compute, Some(name.into()))
         .unwrap();
     let file_meta = handle.finalize_ingestion_blocking().unwrap();
     commit.commit_blocking().unwrap();

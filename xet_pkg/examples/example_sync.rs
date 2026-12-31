@@ -65,7 +65,7 @@ fn upload_files(files: Vec<PathBuf>, endpoint: Option<String>) -> Result<()> {
 
     let n_files = files.len();
     for f in &files {
-        commit.upload_from_path_blocking(f.clone(), Sha256Policy::Compute)?;
+        commit.start_upload_file(f.clone(), Sha256Policy::Compute)?;
     }
 
     // Spawn a task to print progress; the main thread blocks in commit() below.

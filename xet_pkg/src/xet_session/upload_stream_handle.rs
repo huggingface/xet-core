@@ -81,7 +81,7 @@ impl XetStreamUploadInner {
 
 /// Handle for a streaming upload within an [`XetUploadCommit`].
 ///
-/// Returned by [`XetUploadCommit::upload_stream`].  Feed data with
+/// Returned by [`XetUploadCommit::start_upload_stream`].  Feed data with
 /// [`write`](Self::write), then call [`finish`](Self::finish) to finalise
 /// ingestion.  **`finish` must be called before [`XetUploadCommit::commit`]**;
 /// committing with an unfinished stream handle is an error, unless the stream

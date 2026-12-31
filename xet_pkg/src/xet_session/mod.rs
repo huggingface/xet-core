@@ -26,15 +26,15 @@
 //!
 //! There are three ways to queue data for upload:
 //!
-//! - **From a file path** — [`upload_from_path`](XetUploadCommit::upload_from_path) /
-//!   [`upload_from_path_blocking`](XetUploadCommit::upload_from_path_blocking). The file is read in a background task.
-//! - **From raw bytes** — [`upload_bytes`](XetUploadCommit::upload_bytes) /
-//!   [`upload_bytes_blocking`](XetUploadCommit::upload_bytes_blocking). Useful when data is already in memory.
-//! - **Incrementally via a stream** — [`upload_stream`](XetUploadCommit::upload_stream) /
-//!   [`upload_stream_blocking`](XetUploadCommit::upload_stream_blocking). Returns an [`XetStreamUpload`] handle; call
-//!   [`write`](XetStreamUpload::write) to feed chunks, then [`finish`](XetStreamUpload::finish) to finalise. **`finish`
-//!   must be called before [`commit`](XetUploadCommit::commit).** Use this when data arrives incrementally (e.g. from a
-//!   network socket or a generator) and you don't want to buffer it all in memory first.
+//! - **From a file path** — [`start_upload_file`](XetUploadCommit::start_upload_file). The file is read in a background
+//!   task.
+//! - **From raw bytes** — [`start_upload_bytes`](XetUploadCommit::start_upload_bytes). Useful when data is already in
+//!   memory.
+//! - **Incrementally via a stream** — [`start_upload_stream`](XetUploadCommit::start_upload_stream). Returns an
+//!   [`XetStreamUpload`] handle; call [`write`](XetStreamUpload::write) to feed chunks, then
+//!   [`finish`](XetStreamUpload::finish) to finalise. **`finish` must be called before
+//!   [`commit`](XetUploadCommit::commit).** Use this when data arrives incrementally (e.g. from a network socket or a
+//!   generator) and you don't want to buffer it all in memory first.
 //!
 //! Then call [`commit`](XetUploadCommit::commit) or
 //! [`commit_blocking`](XetUploadCommit::commit_blocking) to wait for all
@@ -112,7 +112,7 @@
 //!     .with_endpoint("https://cas.example.com")
 //!     .with_token_info("write-token", 1_700_000_000)
 //!     .build_blocking()?;
-//! let handle = commit.upload_from_path_blocking("file.bin".into(), Sha256Policy::Compute)?;
+//! let handle = commit.start_upload_file("file.bin".into(), Sha256Policy::Compute)?;
 //! let meta = handle.finalize_ingestion_blocking()?;
 //! let report = commit.commit_blocking()?;
 //! // report.dedup_metrics, report.progress, report.files
@@ -148,7 +148,7 @@
 //!     .with_token_info("write-token", 1_700_000_000)
 //!     .build()
 //!     .await?;
-//! let handle = commit.upload_from_path("file.bin".into(), Sha256Policy::Compute).await?;
+//! let handle = commit.start_upload_file("file.bin".into(), Sha256Policy::Compute)?;
 //! let meta = handle.finalize_ingestion().await?;
 //! let report = commit.commit().await?;
 //! // report.dedup_metrics, report.progress, report.files
@@ -170,7 +170,7 @@
 //!
 //! # Streaming upload
 //!
-//! Use [`upload_stream`](XetUploadCommit::upload_stream) when data arrives
+//! Use [`start_upload_stream`](XetUploadCommit::start_upload_stream) when data arrives
 //! incrementally and you don't want to buffer it all in memory or on disk
 //! first.  Call [`write`](XetStreamUpload::write) for each chunk, then
 //! [`finish`](XetStreamUpload::finish) before [`commit`](XetUploadCommit::commit).
@@ -188,9 +188,8 @@
 //!     .await?;
 //!
 //! // Begin a streaming upload with an optional tracking name
-//! let stream = commit
-//!     .upload_stream(Some("generated-data.bin".into()), Sha256Policy::Compute)
-//!     .await?;
+//! let stream =
+//!     commit.start_upload_stream(Some("generated-data.bin".into()), Sha256Policy::Compute)?;
 //!
 //! // Feed data in chunks — could come from a network socket, a generator, etc.
 //! for chunk in vec![b"hello ".to_vec(), b"world".to_vec()] {
@@ -253,8 +252,8 @@
 //! On `wasm32-unknown-unknown` the surface is a strict subset:
 //!
 //! - **Async only** — `_blocking` variants are non-wasm (wasm cannot block the host thread).
-//! - **No filesystem entrypoints** — `upload_from_path`, `XetFileDownloadGroup`, and `XetFileDownload` are non-wasm;
-//!   use `upload_bytes` / `upload_stream` and `XetDownloadStreamGroup` instead.
+//! - **No filesystem entrypoints** — `start_upload_file`, `XetFileDownloadGroup`, and `XetFileDownload` are non-wasm;
+//!   use `start_upload_bytes` / `start_upload_stream` and `XetDownloadStreamGroup` instead.
 //! - **No external tokio handle** — `XetSessionBuilder::with_tokio_handle` is non-wasm.
 //!
 //! Doc links resolve on every target, but `_blocking` and path-based names
