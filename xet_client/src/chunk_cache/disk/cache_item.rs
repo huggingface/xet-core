@@ -84,6 +84,12 @@ impl<T: Debug + Clone> VerificationCell<T> {
     pub fn is_verified(&self) -> bool {
         self.verification.load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    /// Returns true if `other` is this cell or a clone of it, as opposed to a separately created cell that holds
+    /// an equal value.
+    pub fn is_same_cell(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.verification, &other.verification)
+    }
 }
 
 impl<T: PartialEq> PartialEq<T> for VerificationCell<T> {
