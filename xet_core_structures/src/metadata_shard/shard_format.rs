@@ -1214,6 +1214,9 @@ impl MDBShardInfo {
         let mut io_buf = [0u8; 341 * MDB_XORB_INFO_ENTRY_SIZE];
 
         if !include_file_info && let Some(self_) = self_verification {
+            // Terminate the file-info section with a bookend even when omitting file entries
+            // so sequential file-section readers stop cleanly before the XORB section.
+            byte_pos += FileDataSequenceHeader::bookend().serialize(writer)?;
             reader.seek(SeekFrom::Start(self_.metadata.xorb_info_offset))?;
         } else {
             loop {
@@ -2266,6 +2269,60 @@ mod tests {
             chunks: skewed_chunks,
         })?;
         verify_metadata_shard(&skewed_shard)?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_keyed_export_without_file_info_writes_bookend() -> Result<()> {
+        struct SliceReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+        }
+        impl Read for SliceReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.data.len().saturating_sub(self.pos));
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        impl Seek for SliceReader<'_> {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                let next = match pos {
+                    SeekFrom::Start(p) => p as i64,
+                    SeekFrom::End(off) => self.data.len() as i64 + off,
+                    SeekFrom::Current(off) => self.pos as i64 + off,
+                };
+                self.pos = next as usize;
+                Ok(self.pos as u64)
+            }
+        }
+
+        let shard = gen_random_shard(77, &[10, 10], &[2], true, false)?;
+        let raw = convert_to_file(&shard)?;
+        let mut r = SliceReader { data: &raw, pos: 0 };
+        let info = MDBShardInfo::load_from_reader(&mut r)?;
+
+        let mut out = Vec::new();
+        let mut r_export = SliceReader { data: &raw, pos: 0 };
+        info.export_as_keyed_shard(
+            &mut r_export,
+            &mut out,
+            HMACKey::default(),
+            std::time::Duration::from_secs(3600),
+            false,
+            false,
+            false,
+        )?;
+
+        let mut r_check = SliceReader { data: &out, pos: 0 };
+        let file_ranges = MDBShardInfo::read_file_info_ranges(&mut r_check)?;
+        assert!(file_ranges.is_empty());
+        r_check.rewind()?;
+        let out_info = MDBShardInfo::load_from_reader(&mut r_check)?;
+        r_check.rewind()?;
+        let xorbs = out_info.read_all_xorb_blocks(&mut r_check)?;
+        assert_eq!(xorbs.len(), 2);
         Ok(())
     }
 }
