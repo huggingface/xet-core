@@ -268,7 +268,8 @@ fn run_log_directory_cleanup(cfg: LogDirConfig, log_dir: &Path) -> io::Result<()
     // Initialize sysinfo once to get a list of the active process ids.  To ensure we never delete
     // a log file associated with an active process, we preserve any log file associated with a currently
     // active PID.
-    let sys = System::new_with_specifics(RefreshKind::nothing().with_processes(ProcessRefreshKind::everything()));
+    let sys = System::new_with_specifics(RefreshKind::nothing().with_processes(ProcessRefreshKind::everything()))
+        .map_err(|e| io::Error::other(format!("sysinfo: {e}")))?;
 
     // Collect candidate files.
     let mut candidates = Vec::<CandidateLogFile>::new();

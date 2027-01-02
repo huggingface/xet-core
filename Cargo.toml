@@ -109,7 +109,7 @@ statrs = { version = "0.18", default-features = false }
 shellexpand = "3.1"
 smol = "2"
 static_assertions = "1.1"
-sysinfo = "0.39"
+sysinfo = "0.40"
 tempfile = "3.25"
 thiserror = "2.0"
 tokio = { version = "1.49" }

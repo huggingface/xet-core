@@ -156,7 +156,7 @@ impl CpuUsage {
         Self {
             process_usage: process.cpu_usage(),
             ncpus: system.cpus().len() as u32,
-            global_usage: system.cpus().iter().map(|c| c.cpu_usage()).collect(),
+            global_usage: system.cpus().iter().map(|c| c.usage()).collect(),
         }
     }
 }
@@ -323,8 +323,9 @@ impl SystemSampler {
             return Err(SystemMonitorError::NoPid);
         };
 
-        let system = System::new_all();
-        let network = Networks::new_with_refreshed_list();
+        let system = System::new_all().map_err(|e| SystemMonitorError::Internal(format!("sysinfo: {e}")))?;
+        let network =
+            Networks::new_with_refreshed_list().map_err(|e| SystemMonitorError::Internal(format!("sysinfo: {e}")))?;
 
         let baseline = Metrics::baseline(&system, &network, pid)?;
 
@@ -414,8 +415,8 @@ impl SystemMonitor {
     /// * `sample_interval` - The interval at which to sample system metrics.
     /// * `log_path` - Optional path template for the output log file. If None, logs to tracing at INFO level.
     pub fn with_pid(pid: Pid, sample_interval: Duration, log_path: Option<TemplatedPathBuf>) -> Result<Self> {
-        let system =
-            System::new_with_specifics(RefreshKind::nothing().with_processes(ProcessRefreshKind::everything()));
+        let system = System::new_with_specifics(RefreshKind::nothing().with_processes(ProcessRefreshKind::everything()))
+            .map_err(|e| SystemMonitorError::Internal(format!("sysinfo: {e}")))?;
         if system.process(pid).is_none() {
             return Err(SystemMonitorError::NoProcess(pid.as_u32()));
         };
