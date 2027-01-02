@@ -725,7 +725,9 @@ impl MemoryClient {
             let shard = self.shard.read().await;
             match shard.get_file_reconstruction_info(file_id) {
                 Some(fi) => fi,
-                None => return Ok(None),
+                // `Ok(None)` means the requested range is past EOF. A missing file is a
+                // different failure: callers must not reconstruct it as empty content.
+                None => return Err(ClientError::FileNotFound(*file_id)),
             }
         };
 
@@ -1056,13 +1058,17 @@ impl Client for MemoryClient {
         let mut fetch_info_map: HashMap<HexMerkleHash, Vec<XorbReconstructionFetchInfo>> = HashMap::new();
 
         for file_id in file_ids {
-            if let Some(response) = self.get_reconstruction_v1(file_id, None).await? {
-                let hex_hash: HexMerkleHash = (*file_id).into();
-                files.insert(hex_hash, response.terms);
+            match self.get_reconstruction_v1(file_id, None).await {
+                Ok(Some(response)) => {
+                    let hex_hash: HexMerkleHash = (*file_id).into();
+                    files.insert(hex_hash, response.terms);
 
-                for (hash, fetch_infos) in response.fetch_info {
-                    fetch_info_map.entry(hash).or_default().extend(fetch_infos);
-                }
+                    for (hash, fetch_infos) in response.fetch_info {
+                        fetch_info_map.entry(hash).or_default().extend(fetch_infos);
+                    }
+                },
+                Ok(None) | Err(ClientError::FileNotFound(_)) => {},
+                Err(e) => return Err(e),
             }
         }
 

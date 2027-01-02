@@ -86,10 +86,10 @@ mod tests {
             hash: "0".repeat(64),
             source_range: None,
         };
-        let response = run_query(client, &args).await.unwrap();
-        match response {
-            None => {},
-            Some(r) => assert!(r.terms.is_empty()),
-        }
+        let err = run_query(client, &args).await.unwrap_err();
+        assert!(
+            err.to_string().contains("not found") || err.to_string().contains("File not found"),
+            "missing hash query should fail as not found, got: {err}"
+        );
     }
 }

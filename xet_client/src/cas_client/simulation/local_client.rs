@@ -1506,7 +1506,9 @@ impl LocalClient {
         bytes_range: Option<FileRange>,
     ) -> Result<xorb_utils::ReconstructionRangesResult> {
         let Some((file_info, _)) = self.get_file_info_from_table(file_id)? else {
-            return Ok(None);
+            // `Ok(None)` means the requested range is past EOF. A missing file is a
+            // different failure: callers must not reconstruct it as empty content.
+            return Err(ClientError::FileNotFound(*file_id));
         };
 
         xorb_utils::compute_reconstruction_ranges(&file_info, bytes_range, &mut |hash| self.xorb_footer_sync(hash))
@@ -1867,13 +1869,17 @@ impl Client for LocalClient {
         let mut fetch_info_map: HashMap<HexMerkleHash, Vec<XorbReconstructionFetchInfo>> = HashMap::new();
 
         for file_id in file_ids {
-            if let Some(response) = self.get_reconstruction_v1(file_id, None).await? {
-                let hex_hash: HexMerkleHash = (*file_id).into();
-                files.insert(hex_hash, response.terms);
+            match self.get_reconstruction_v1(file_id, None).await {
+                Ok(Some(response)) => {
+                    let hex_hash: HexMerkleHash = (*file_id).into();
+                    files.insert(hex_hash, response.terms);
 
-                for (hash, fetch_infos) in response.fetch_info {
-                    fetch_info_map.entry(hash).or_default().extend(fetch_infos);
-                }
+                    for (hash, fetch_infos) in response.fetch_info {
+                        fetch_info_map.entry(hash).or_default().extend(fetch_infos);
+                    }
+                },
+                Ok(None) | Err(ClientError::FileNotFound(_)) => {},
+                Err(e) => return Err(e),
             }
         }
 

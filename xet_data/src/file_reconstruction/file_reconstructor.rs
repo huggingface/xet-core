@@ -279,6 +279,23 @@ impl FileReconstructor {
         }
     }
 
+    /// Stores a reconstruction error on `run_state` before returning it.
+    ///
+    /// Streaming consumers observe writer-channel closure as end-of-stream. If the
+    /// error is stored only after `run_impl` returns, the writer has already been
+    /// dropped and the stream can report a successful empty download.
+    fn record_reconstruction_failure(run_state: &RunState, err: FileReconstructionError) -> FileReconstructionError {
+        run_state.set_error(err.clone());
+        err
+    }
+
+    fn record_run_failure(run_state: &RunState, err: RunError) -> RunError {
+        if let RunError::Error(ref e) = err {
+            run_state.set_error(e.clone());
+        }
+        err
+    }
+
     async fn run_impl(
         self,
         mut data_writer: Box<dyn DataWriter>,
@@ -296,7 +313,9 @@ impl FileReconstructor {
             ..
         } = self;
 
-        run_state.check_run_state()?;
+        run_state
+            .check_run_state()
+            .map_err(|e| Self::record_run_failure(run_state, e))?;
 
         let file_hash = *run_state.file_hash();
         let mut requested_range = byte_range.unwrap_or_else(FileRange::full);
@@ -313,7 +332,8 @@ impl FileReconstructor {
             requested_range,
             run_state.progress_updater().cloned(),
         )
-        .await?;
+        .await
+        .map_err(|e| Self::record_reconstruction_failure(run_state, e))?;
 
         let using_global_memory_limit = custom_buffer_semaphore.is_none();
         let download_buffer_semaphore =
@@ -359,22 +379,31 @@ impl FileReconstructor {
             let maybe_file_terms = tokio::select! {
                 biased;
                 _ = run_state.cancelled() => {
-                    return run_state.check_run_state().map(|_| 0);
+                    return run_state
+                        .check_run_state()
+                        .map(|_| 0)
+                        .map_err(|e| Self::record_run_failure(run_state, e));
                 }
-                result = term_manager.next_file_terms() => result?
+                result = term_manager.next_file_terms() => {
+                    result.map_err(|e| Self::record_reconstruction_failure(run_state, e))?
+                }
             };
 
             let Some(file_terms) = maybe_file_terms else {
                 break;
             };
 
-            run_state.check_run_state()?;
+            run_state
+                .check_run_state()
+                .map_err(|e| Self::record_run_failure(run_state, e))?;
 
             run_state.record_new_block();
 
             // Inner loop: process each file term in the block.
             for file_term in file_terms {
-                run_state.check_run_state()?;
+                run_state
+                    .check_run_state()
+                    .map_err(|e| Self::record_run_failure(run_state, e))?;
 
                 let term_size = file_term.byte_range.end - file_term.byte_range.start;
 
@@ -398,13 +427,19 @@ impl FileReconstructor {
                         tokio::select! {
                             biased;
                             _ = run_state.cancelled() => {
-                                return run_state.check_run_state().map(|_| 0);
+                                return run_state
+                                    .check_run_state()
+                                    .map(|_| 0)
+                                    .map_err(|e| Self::record_run_failure(run_state, e));
                             }
                             result = download_buffer_semaphore.acquire_many(term_size) => {
                                 result.map_err(|e| {
-                                    FileReconstructionError::InternalError(format!(
-                                        "Error acquiring download buffer permit: {e}"
-                                    ))
+                                    Self::record_reconstruction_failure(
+                                        run_state,
+                                        FileReconstructionError::InternalError(format!(
+                                            "Error acquiring download buffer permit: {e}"
+                                        )),
+                                    )
                                 })?
                             }
                         }
@@ -418,7 +453,8 @@ impl FileReconstructor {
                         run_state.progress_updater().cloned(),
                         chunk_cache.clone(),
                     )
-                    .await?;
+                    .await
+                    .map_err(|e| Self::record_reconstruction_failure(run_state, e))?;
 
                 #[cfg(debug_assertions)]
                 {
@@ -434,7 +470,8 @@ impl FileReconstructor {
 
                 data_writer
                     .set_next_term_data_source(relative_byte_range, Some(buffer_permit), data_future)
-                    .await?;
+                    .await
+                    .map_err(|e| Self::record_reconstruction_failure(run_state, e))?;
 
                 run_state.record_new_term(term_size);
             }
@@ -443,7 +480,10 @@ impl FileReconstructor {
         run_state.log_progress("All term blocks received and scheduled for writing");
 
         // Finish the data writer and wait for all data to be written.
-        let bytes_written = data_writer.finish().await?;
+        let bytes_written = data_writer
+            .finish()
+            .await
+            .map_err(|e| Self::record_reconstruction_failure(run_state, e))?;
         let total_bytes_scheduled = run_state.total_bytes_scheduled();
 
         debug_assert_eq!(

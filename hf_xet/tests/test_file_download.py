@@ -129,6 +129,18 @@ class TestFileDownloadHandle:
         group.wait_to_finish()
         assert h.status() == hf_xet.XetTaskState.Completed
 
+    def test_missing_hash_without_size_fails(self, endpoint, tmp_path):
+        dest = tmp_path / "missing.bin"
+        missing = hf_xet.XetFileInfo("ab" * 32)
+        group = hf_xet.XetSession().new_file_download_group(endpoint=endpoint)
+        group.start_download_file(missing, str(dest))
+        try:
+            group.wait_to_finish()
+            raised = False
+        except Exception:
+            raised = True
+        assert raised, "downloading a missing hash without a size must fail"
+
     def test_task_id_is_not_none(self, endpoint, tmp_path):
         info = upload_bytes_get_info(endpoint, b"task id data")
         group = hf_xet.XetSession().new_file_download_group(endpoint=endpoint)
