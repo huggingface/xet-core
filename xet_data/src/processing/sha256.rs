@@ -45,10 +45,6 @@ impl Sha256Generator {
     pub async fn update_owned(&mut self, data: Bytes) -> Result<(), JoinError> {
         #[cfg(not(target_family = "wasm"))]
         {
-            if data.is_empty() {
-                return Ok(());
-            }
-
             if self.tx.is_none() {
                 let (tx, mut rx) = mpsc::channel::<Bytes>(SHA256_PIPELINE_DEPTH);
                 let worker = self.ctx.runtime.spawn_blocking(move || {
@@ -60,6 +56,10 @@ impl Sha256Generator {
                 });
                 self.tx = Some(tx);
                 self.worker = Some(worker);
+            }
+
+            if data.is_empty() {
+                return Ok(());
             }
 
             let tx = self.tx.as_ref().expect("channel initialized above");
@@ -162,5 +162,17 @@ mod sha_tests {
         let ref_hash = Sha256::from_be_bytes(ref_hash_bytes).hex();
 
         assert_eq!(out_hash.hex(), ref_hash);
+    }
+
+    #[tokio::test]
+    async fn test_sha_generation_empty_update() {
+        let ctx = xet_runtime::core::XetContext::default().unwrap();
+        let untouched = Sha256Generator::new(ctx.clone());
+        assert_eq!(untouched.finalize().await.unwrap(), Sha256::default());
+
+        let mut empty_updated = Sha256Generator::new(ctx);
+        empty_updated.update_owned(Bytes::new()).await.unwrap();
+        let expected = Sha256::from_hex("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855").unwrap();
+        assert_eq!(empty_updated.finalize().await.unwrap(), expected);
     }
 }
