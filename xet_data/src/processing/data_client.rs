@@ -2,8 +2,6 @@ use std::sync::Arc;
 #[cfg(not(target_family = "wasm"))]
 use std::{fs::File, io::Read, path::Path};
 
-#[cfg(not(target_family = "wasm"))]
-use bytes::Bytes;
 use http::header::HeaderMap;
 use tracing::instrument;
 #[cfg(not(target_family = "wasm"))]
@@ -115,24 +113,36 @@ fn hash_single_file(ctx: XetContext, filename: String, buffer_size: usize) -> Re
     let mut reader = File::open(&filename)?;
     let filesize = reader.metadata()?.len();
 
-    let mut buffer = vec![0u8; buffer_size];
+    if filesize == 0 {
+        return Ok(XetFileInfo::new(MerkleHash::default().hex(), 0));
+    }
+
+    let effective_buf_size = if buffer_size == 0 {
+        8 * 1024 * 1024
+    } else {
+        buffer_size.min(filesize as usize)
+    };
+    let mut buffer = vec![0u8; effective_buf_size];
     let mut chunker = Chunker::default();
     let mut chunk_hashes: Vec<(MerkleHash, u64)> = Vec::new();
 
     loop {
         ctx.check_sigint_shutdown()?;
 
-        let bytes_read = reader.read(&mut buffer)?;
-        if bytes_read == 0 {
+        let mut filled = 0;
+        while filled < effective_buf_size {
+            match reader.read(&mut buffer[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if filled == 0 {
             break;
         }
 
-        let data = Bytes::copy_from_slice(&buffer[0..bytes_read]);
-        let chunks = chunker.next_block_bytes(&data, false);
-
-        for chunk in chunks {
-            chunk_hashes.push((chunk.hash, chunk.data.len() as u64));
-        }
+        chunker.next_block_hashes(&buffer[..filled], false, &mut chunk_hashes);
     }
 
     // Get the final chunk if any data remains in the chunker

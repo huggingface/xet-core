@@ -201,7 +201,7 @@ impl SingleFileCleaner {
 
         // Update the sha256 hasher, which hands this off to be done in the background.
         if let Some(ref mut generator) = self.sha_generator {
-            generator.update(data.clone()).await?;
+            generator.update_owned(data).await?;
         }
 
         // Get the chunk data and start processing it.
@@ -286,15 +286,18 @@ impl SingleFileCleaner {
             self.deduper_process_chunks(data).await?;
         }
 
-        let sha256 = if let Some(generator) = self.sha_generator.take() {
-            Some(generator.finalize().await?)
-        } else {
-            self.provided_sha256
+        let sha_gen = self.sha_generator.take();
+        let provided_sha256 = self.provided_sha256;
+        let sha_fut = async move {
+            match sha_gen {
+                Some(generator) => Ok::<_, DataError>(Some(generator.finalize().await?)),
+                None => Ok(provided_sha256),
+            }
         };
+        let (sha256, deduper) = tokio::try_join!(sha_fut, self.join_deduper())?;
         let metadata_ext = sha256.map(FileMetadataExt::new);
 
-        let (file_hash, chunk_hashes, remaining_file_data, deduplication_metrics) =
-            self.join_deduper().await?.finalize(metadata_ext);
+        let (file_hash, chunk_hashes, remaining_file_data, deduplication_metrics) = deduper.finalize(metadata_ext);
 
         let file_info = XetFileInfo {
             hash: file_hash.hex(),
