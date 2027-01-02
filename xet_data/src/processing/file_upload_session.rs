@@ -10,8 +10,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
-#[cfg(not(target_family = "wasm"))]
 use bytes::Bytes;
+#[cfg(not(target_family = "wasm"))]
+use bytes::BytesMut;
 use more_asserts::*;
 use tokio::sync::Mutex;
 use tokio::task::{JoinHandle, JoinSet};
@@ -400,14 +401,27 @@ impl FileUploadSession {
     ) -> Result<(XetFileInfo, DeduplicationMetrics)> {
         let mut reader = File::open(file_path)?;
         let filesize = reader.metadata()?.len();
-        let mut buffer = vec![0u8; u64::min(filesize, *_session.ctx.config.data.ingestion_block_size) as usize];
+        let block_size = u64::min(filesize, *_session.ctx.config.data.ingestion_block_size) as usize;
 
-        loop {
-            let n = reader.read(&mut buffer)?;
-            if n == 0 {
+        let mut remaining = filesize;
+        while remaining > 0 && block_size > 0 {
+            let to_read = (block_size as u64).min(remaining) as usize;
+            let mut buffer = BytesMut::zeroed(to_read);
+            let mut filled = 0;
+            while filled < to_read {
+                match reader.read(&mut buffer[filled..to_read]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            if filled == 0 {
                 break;
             }
-            cleaner.add_data(&buffer[..n]).await?;
+            remaining = remaining.saturating_sub(filled as u64);
+            buffer.truncate(filled);
+            cleaner.add_data_from_bytes(buffer.split().freeze()).await?;
         }
         cleaner.finish().await
     }

@@ -3,6 +3,7 @@ use std::io::{Read, Seek, SeekFrom};
 
 use bytes::Bytes;
 use more_asserts::{debug_assert_ge, debug_assert_le};
+use xet_core_structures::merklehash::{MerkleHash, compute_data_hash};
 
 use super::Chunk;
 use super::constants::{MAXIMUM_CHUNK_MULTIPLIER, MINIMUM_CHUNK_DIVISOR, TARGET_CHUNK_SIZE};
@@ -56,8 +57,8 @@ impl Chunker {
             minimum_chunk,
             maximum_chunk,
             mask,
-            // generator state init
-            chunkbuf: Vec::with_capacity(maximum_chunk),
+            // Lazily allocated only when partial chunks spill across input blocks.
+            chunkbuf: Vec::new(),
         }
     }
 
@@ -190,9 +191,14 @@ impl Chunker {
     }
 
     /// Keeps chunking until no more chunks can be reliably produced, returning a
-    /// vector of the resulting chunks.  
+    /// vector of the resulting chunks.
     pub fn next_block(&mut self, data: &[u8], is_final: bool) -> Vec<Chunk> {
-        let mut ret = Vec::new();
+        let est = if data.len() >= self.minimum_chunk {
+            (data.len() / self.minimum_chunk).min(1024)
+        } else {
+            0
+        };
+        let mut ret = Vec::with_capacity(est);
 
         let mut pos = 0;
         loop {
@@ -223,7 +229,12 @@ impl Chunker {
     /// a reference to the original data object, which will not be deallocated until all the
     /// original bytes are gone.
     pub fn next_block_bytes(&mut self, data: &Bytes, is_final: bool) -> Vec<Chunk> {
-        let mut ret = Vec::new();
+        let est = if data.len() >= self.minimum_chunk {
+            (data.len() / self.minimum_chunk).min(1024)
+        } else {
+            0
+        };
+        let mut ret = Vec::with_capacity(est);
 
         let mut pos = 0;
 
@@ -260,6 +271,43 @@ impl Chunker {
         }
 
         ret
+    }
+
+    /// Keeps chunking until no more chunks can be reliably produced, appending
+    /// `(chunk_hash, chunk_len)` pairs directly into `out` without allocating
+    /// `Bytes` slices or `Chunk` objects.
+    pub fn next_block_hashes(&mut self, data: &[u8], is_final: bool, out: &mut Vec<(MerkleHash, u64)>) {
+        if data.len() >= self.minimum_chunk {
+            out.reserve((data.len() / self.minimum_chunk).min(1024));
+        }
+
+        let mut pos = 0;
+
+        if !self.chunkbuf.is_empty() {
+            let (maybe_chunk, skip_idx) = self.next(data, is_final);
+            if let Some(chunk) = maybe_chunk {
+                out.push((chunk.hash, chunk.data.len() as u64));
+            }
+            pos = skip_idx;
+        }
+
+        while pos < data.len() {
+            if let Some(chunk_size) = self.next_boundary(&data[pos..]) {
+                let next_pos = pos + chunk_size;
+                out.push((compute_data_hash(&data[pos..next_pos]), chunk_size as u64));
+                pos = next_pos;
+            } else if is_final {
+                out.push((compute_data_hash(&data[pos..]), (data.len() - pos) as u64));
+                break;
+            } else {
+                self.chunkbuf.extend_from_slice(&data[pos..]);
+                break;
+            }
+        }
+
+        if is_final {
+            self.reset_state();
+        }
     }
 
     // Finishes, returning the final chunk if one exists, and resets the hasher to
@@ -308,6 +356,8 @@ pub fn find_partitions<R: Read + Seek>(
         return Ok(partitions);
     }
     let mut buf = vec![0u8; partition_scan_bytes];
+    let mut chunker = Chunker::new_with_min(target_chunk_size, 0);
+    let max_valid_chunk_len = maximum_chunk - minimum_chunk;
     let mut curpos: usize = 0;
     // we jump curpos forward by min_partition_size
     // and read *PARALLEL_CHUNKING_PARTITION_SCAN_BYTES bytes
@@ -323,32 +373,30 @@ pub fn find_partitions<R: Read + Seek>(
         if curpos + min_partition_size >= file_size || curpos + partition_scan_bytes >= file_size {
             break;
         }
-        // read and chunk the scan bytes
+        // read and scan only the chunk boundary lengths in the scan window
         reader.seek(SeekFrom::Start(curpos as u64))?;
         reader.read_exact(&mut buf)?;
-        let mut chunker = Chunker::new_with_min(target_chunk_size, 0);
-        // TODO: there is a definite optimization here
-        // as we really only need the chunk lengths and not the data
-        let chunks = chunker.next_block(&buf, false);
-        if chunks.is_empty() {
-            continue;
-        }
-        // skip the first chunk
-        let mut offset = chunks[0].data.len();
-        offset += chunks[1].data.len();
-        for i in 2..chunks.len() {
-            let cprev = chunks[i - 1].data.len();
-            let c = chunks[i].data.len();
-            offset += chunks[i].data.len();
-            if cprev > minimum_chunk
-                && cprev < maximum_chunk - minimum_chunk
+        chunker.hash.set_hash(0);
+        let mut pos = 0;
+        let mut chunk_idx = 0usize;
+        let mut cprev = 0usize;
+        while pos < buf.len() {
+            let Some(c) = chunker.next_boundary(&buf[pos..]) else {
+                break;
+            };
+            pos += c;
+            if chunk_idx >= 2
+                && cprev > minimum_chunk
+                && cprev < max_valid_chunk_len
                 && c > minimum_chunk
-                && c < maximum_chunk - minimum_chunk
+                && c < max_valid_chunk_len
             {
                 // we have a valid partition at this position
-                partitions.push(curpos + offset);
+                partitions.push(curpos + pos);
                 break;
             }
+            cprev = c;
+            chunk_idx += 1;
         }
     }
     Ok(partitions)
@@ -669,6 +717,64 @@ mod tests {
         // Uncomment this to create the line below.
         // eprintln!("assert_eq!(chunk_boundaries, vec!{chunk_boundaries:?})");
         assert_eq!(chunk_boundaries, vec![131072, 262144, 393216, 524288, 655360, 786432, 917504, 1000000])
+    }
+
+    #[test]
+    fn test_next_block_hashes_matches_next_block_across_blocks() {
+        let data = create_random_data(700_000, 123);
+        let full_chunks = Chunker::default().next_block(&data, true);
+        let expected: Vec<(MerkleHash, u64)> = full_chunks.iter().map(|c| (c.hash, c.data.len() as u64)).collect();
+
+        for step in [1000, 17_777, 200_000, data.len()] {
+            let mut chunker = Chunker::default();
+            let mut got = Vec::new();
+            for slice in data.chunks(step) {
+                chunker.next_block_hashes(slice, false, &mut got);
+            }
+            if let Some(last) = chunker.finish() {
+                got.push((last.hash, last.data.len() as u64));
+            }
+            assert_eq!(got, expected, "mismatch for step={step}");
+        }
+    }
+
+    #[test]
+    fn test_find_partitions_matches_full_chunking() {
+        struct SliceReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+        }
+        impl Read for SliceReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let rem = &self.data[self.pos..];
+                let n = rem.len().min(buf.len());
+                buf[..n].copy_from_slice(&rem[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        impl Seek for SliceReader<'_> {
+            fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+                let next = match from {
+                    SeekFrom::Start(p) => p as i64,
+                    SeekFrom::End(off) => self.data.len() as i64 + off,
+                    SeekFrom::Current(off) => self.pos as i64 + off,
+                };
+                self.pos = next as usize;
+                Ok(self.pos as u64)
+            }
+        }
+
+        let data = create_random_data(4_000_000, 77);
+        let full_chunks = Chunker::new(16_384).next_block(&data, true);
+        let boundaries: HashSet<usize> = get_chunk_boundaries(&full_chunks).into_iter().collect();
+
+        let mut reader = SliceReader { data: &data, pos: 0 };
+        let partitions = find_partitions(&mut reader, data.len(), 16_384, 500_000, 100_000).unwrap();
+        assert!(partitions.len() > 1);
+        for &p in &partitions[1..] {
+            assert!(boundaries.contains(&p), "partition {p} is not a valid chunk boundary");
+        }
     }
 
     fn get_triggering_base_data(n: usize, padding: usize) -> Vec<u8> {

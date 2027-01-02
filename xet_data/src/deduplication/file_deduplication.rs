@@ -431,12 +431,9 @@ impl<DataInterfaceType: DeduplicationDataInterface> FileDeduper<DataInterfaceTyp
             .iter()
             .map(|entry| {
                 let n_chunks = (entry.chunk_index_end - entry.chunk_index_start) as usize;
-                let chunk_hashes: Vec<_> = self.chunk_hashes[chunk_idx..chunk_idx + n_chunks]
-                    .iter()
-                    .map(|(hash, _)| *hash)
-                    .collect();
-                let range_hash =
-                    xet_core_structures::metadata_shard::chunk_verification::range_hash_from_chunks(&chunk_hashes);
+                let range_hash = xet_core_structures::metadata_shard::chunk_verification::range_hash_from_entries(
+                    &self.chunk_hashes[chunk_idx..chunk_idx + n_chunks],
+                );
                 chunk_idx += n_chunks;
 
                 FileVerificationEntry::new(range_hash)
