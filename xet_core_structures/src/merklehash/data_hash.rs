@@ -135,7 +135,60 @@ unsafe impl Zeroable for DataHash {
 #[cfg(not(target_family = "wasm"))]
 unsafe impl Pod for DataHash {}
 
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+const HEX_PAIRS: [[u8; 2]; 256] = {
+    let mut table = [[0u8; 2]; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = [HEX_DIGITS[i >> 4], HEX_DIGITS[i & 0xF]];
+        i += 1;
+    }
+    table
+};
+
+const HEX_DECODE_LUT: [u8; 256] = {
+    let mut table = [0xFFu8; 256];
+    let mut i = 0;
+    while i < 10 {
+        table[(b'0' as usize) + i] = i as u8;
+        i += 1;
+    }
+    let mut i = 0;
+    while i < 6 {
+        table[(b'a' as usize) + i] = (10 + i) as u8;
+        table[(b'A' as usize) + i] = (10 + i) as u8;
+        i += 1;
+    }
+    table
+};
+
 impl DataHash {
+    #[inline]
+    fn write_hex_to_buf(&self, buf: &mut [u8; 64]) {
+        self.write_hex_to_slice(buf);
+    }
+
+    #[inline]
+    pub(crate) fn write_hex_to_slice(&self, dst: &mut [u8]) {
+        let pairs: &mut [[u8; 2]] = dst.as_chunks_mut::<2>().0;
+        for (word_idx, &raw_word) in self.0.iter().enumerate() {
+            let be = raw_word.to_le().to_be_bytes();
+            let word_pairs = &mut pairs[word_idx * 8..(word_idx + 1) * 8];
+            for (out, &b) in word_pairs.iter_mut().zip(be.iter()) {
+                *out = HEX_PAIRS[b as usize];
+            }
+        }
+    }
+
+    #[inline]
+    fn fmt_hex(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut buf = [0u8; 64];
+        self.write_hex_to_buf(&mut buf);
+        let s = str::from_utf8(&buf).expect("hex digits are valid ASCII");
+        f.pad(s)
+    }
+
     /// Returns the hexadecimal printout of the hash.
     /// Different programming languages and platforms may have different byte order layout
     /// of a u64 in memory, this is not an issue when we typecast a [u8;32] to [u64;4]
@@ -143,17 +196,13 @@ impl DataHash {
     /// until these bytes are actually used as u64s. For such cases we make it explicit to use
     /// the little-endian order.
     pub fn hex(&self) -> String {
-        format!(
-            "{:016x}{:016x}{:016x}{:016x}",
-            self.0[0].to_le(),
-            self.0[1].to_le(),
-            self.0[2].to_le(),
-            self.0[3].to_le()
-        )
+        let mut buf = [0u8; 64];
+        self.write_hex_to_buf(&mut buf);
+        str::from_utf8(&buf).expect("hex digits are valid ASCII").to_owned()
     }
 
     /// Gives a compact base64 representation of the hash that is more compact than hex and is
-    /// also url and file name safe.    
+    /// also url and file name safe.
     pub fn base64(&self) -> String {
         URL_SAFE_NO_PAD.encode(self.as_bytes())
     }
@@ -162,20 +211,23 @@ impl DataHash {
     /// Err(DataHashError) on failure.
     pub fn from_hex(h: &str) -> Result<DataHash, DataHashError> {
         let parse_err = || DataHashError::invalid_hex(h);
-        if h.len() != 64 {
+        let bytes = h.as_bytes();
+        if bytes.len() != 64 {
             return Err(parse_err());
         }
-        let mut ret: DataHash = Default::default();
-
-        let good = h.as_bytes().iter().all(|c| c.is_ascii_hexdigit());
-        if !good {
-            return Err(parse_err());
+        let mut ret = [0u64; 4];
+        for (word_idx, chunk) in bytes.as_chunks::<16>().0.iter().enumerate() {
+            let mut val = 0u64;
+            for &b in chunk {
+                let nibble = HEX_DECODE_LUT[b as usize];
+                if nibble == 0xFF {
+                    return Err(parse_err());
+                }
+                val = (val << 4) | (nibble as u64);
+            }
+            ret[word_idx] = val.to_le();
         }
-        ret.0[0] = u64::from_str_radix(&h[..16], 16).map_err(|_| parse_err())?.to_le();
-        ret.0[1] = u64::from_str_radix(&h[16..32], 16).map_err(|_| parse_err())?.to_le();
-        ret.0[2] = u64::from_str_radix(&h[32..48], 16).map_err(|_| parse_err())?.to_le();
-        ret.0[3] = u64::from_str_radix(&h[48..64], 16).map_err(|_| parse_err())?.to_le();
-        Ok(ret)
+        Ok(DataHash(ret))
     }
 
     // Converts the hash from base64 (created by base64 above) to this.  Used for testing.
@@ -195,24 +247,22 @@ impl DataHash {
         if value.len() != 32 {
             return Err(DataHashError::invalid_bytes_slice(value));
         }
-        let mut hash: DataHash = DataHash::default();
-        unsafe {
-            let src = value.as_ptr();
-            let dst = hash.0.as_mut_ptr() as *mut u8;
-            std::ptr::copy_nonoverlapping(src, dst, 32);
-        }
-        Ok(hash)
+        let bytes: &[u8; 32] = value.try_into().unwrap();
+        Ok(Self([
+            u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+            u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+            u64::from_le_bytes(bytes[16..24].try_into().unwrap()),
+            u64::from_le_bytes(bytes[24..32].try_into().unwrap()),
+        ]))
     }
 
     /// Constructs a DataHash from bytes ordered as the canonical hexadecimal representation.
     pub fn from_be_bytes(value: [u8; 32]) -> Self {
-        let mut ret: DataHash = Default::default();
-        for (idx, chunk) in value.chunks_exact(8).enumerate() {
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(chunk);
-            ret.0[idx] = u64::from_be_bytes(bytes).to_le();
+        let mut ret = [0u64; 4];
+        for (idx, &bytes) in value.as_chunks::<8>().0.iter().enumerate() {
+            ret[idx] = u64::from_be_bytes(bytes).to_le();
         }
-        ret
+        DataHash(ret)
     }
 
     pub fn random_from_seed(seed: u64) -> Self {
@@ -327,7 +377,7 @@ impl fmt::LowerHex for DataHash {
     /// `println!("{:x}", hash)`
     /// This prints the hexadecimal representation of the Hash.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
-        write!(f, "{}", self.hex())
+        self.fmt_hex(f)
     }
 }
 
@@ -336,7 +386,7 @@ impl fmt::Display for DataHash {
     /// `println!("{}", hash)`
     /// This prints the hexadecimal representation of the Hash.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
-        write!(f, "{}", self.hex())
+        self.fmt_hex(f)
     }
 }
 impl fmt::Debug for DataHash {
@@ -344,7 +394,7 @@ impl fmt::Debug for DataHash {
     /// `println!("{:?}", hash)`
     /// This prints the hexadecimal representation of the Hash.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
-        write!(f, "{}", self.hex())
+        self.fmt_hex(f)
     }
 }
 
@@ -573,6 +623,32 @@ mod tests {
         let bad_chars = DataHash::from_hex(&"g".repeat(64)).unwrap_err();
         assert_eq!(bad_chars.input(), "g".repeat(64));
         assert!(bad_chars.to_string().contains(&format!("got '{}'", "g".repeat(64))), "{}", bad_chars);
+    }
+
+    #[test]
+    fn test_hex_and_fmt_roundtrip_and_padding() {
+        let sample = DataHash::from_be_bytes([
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x00, 0x11,
+            0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
+        ]);
+        let expected = "0123456789abcdeffedcba987654321000112233445566778899aabbccddeeff";
+        assert_eq!(sample.hex(), expected);
+        assert_eq!(format!("{sample}"), expected);
+        assert_eq!(format!("{sample:x}"), expected);
+        assert_eq!(format!("{sample:?}"), expected);
+        assert_eq!(format!("{sample:>66}"), format!("  {expected}"));
+        assert_eq!(format!("{sample:<66}"), format!("{expected}  "));
+
+        // Uppercase hex parses identically.
+        assert_eq!(DataHash::from_hex(&expected.to_uppercase()).unwrap(), sample);
+
+        // Single invalid hex character in each word position is rejected.
+        for pos in [0, 15, 16, 31, 32, 47, 48, 63] {
+            let mut bytes = expected.as_bytes().to_vec();
+            bytes[pos] = b'z';
+            let s = std::str::from_utf8(&bytes).unwrap();
+            assert!(DataHash::from_hex(s).is_err(), "expected error for bad nibble at pos {pos}");
+        }
     }
 
     #[test]

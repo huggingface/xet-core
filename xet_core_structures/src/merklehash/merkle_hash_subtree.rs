@@ -270,7 +270,7 @@ use super::MerkleHash;
 #[cfg(debug_assertions)]
 use super::aggregated_hashes::aggregated_node_hash;
 use super::aggregated_hashes::{
-    MAX_GROUP_SIZE, MIN_GROUP_SIZE, is_natural_cut, merged_hash_of_sequence, next_merge_cut,
+    MAX_GROUP_SIZE, MAX_MERGE_BUF_SIZE, MIN_GROUP_SIZE, is_natural_cut, merged_hash_of_sequence_buf, next_merge_cut,
 };
 use crate::error::CoreError;
 
@@ -444,12 +444,14 @@ pub struct MerkleHashSubtree {
     debug_chunks: Vec<Node>,
 }
 
-/// Pre-compute left and right offset arrays from levels.
+/// Pre-compute left and right offset arrays into existing buffers.
 #[inline]
-fn compute_offsets(levels: &[(usize, usize)]) -> (Vec<usize>, Vec<usize>) {
+fn compute_offsets_into(levels: &[(usize, usize)], left_offsets: &mut Vec<usize>, right_offsets: &mut Vec<usize>) {
     let n = levels.len();
-    let mut left_offsets = Vec::with_capacity(n);
-    let mut right_offsets = Vec::with_capacity(n);
+    left_offsets.clear();
+    left_offsets.reserve(n);
+    right_offsets.clear();
+    right_offsets.reserve(n);
 
     // left_offsets[i] = sum of levels[0..i].0
     let mut cumulative_left: usize = 0;
@@ -465,7 +467,15 @@ fn compute_offsets(levels: &[(usize, usize)]) -> (Vec<usize>, Vec<usize>) {
         cumulative_right_after -= rc;
         right_offsets.push(total_left + cumulative_right_after);
     }
+}
 
+/// Pre-compute left and right offset arrays from levels.
+#[inline]
+fn compute_offsets(levels: &[(usize, usize)]) -> (Vec<usize>, Vec<usize>) {
+    let n = levels.len();
+    let mut left_offsets = Vec::with_capacity(n);
+    let mut right_offsets = Vec::with_capacity(n);
+    compute_offsets_into(levels, &mut left_offsets, &mut right_offsets);
     (left_offsets, right_offsets)
 }
 
@@ -709,7 +719,7 @@ impl MerkleHashSubtree {
 
             buf.promoted.clear();
             let (prefix_len, suffix_len) =
-                split_and_promote(&buf.full, level_at_start, level_at_end, &mut buf.promoted);
+                split_and_promote(&buf.full, level_at_start, level_at_end, &mut buf.promoted, &mut buf.merge_buf);
 
             buf.out_left_nodes.extend_from_slice(&buf.full[..prefix_len]);
             buf.out_right_nodes.extend_from_slice(&buf.full[buf.full.len() - suffix_len..]);
@@ -736,7 +746,7 @@ impl MerkleHashSubtree {
 
                 buf.promoted.clear();
                 let (prefix_len, suffix_len) =
-                    split_and_promote(&buf.carry, at_start_here, at_end_here, &mut buf.promoted);
+                    split_and_promote(&buf.carry, at_start_here, at_end_here, &mut buf.promoted, &mut buf.merge_buf);
 
                 buf.out_left_nodes.extend_from_slice(&buf.carry[..prefix_len]);
                 buf.out_right_nodes
@@ -774,9 +784,7 @@ impl MerkleHashSubtree {
 
         self.levels.clear();
         self.levels.extend_from_slice(&buf.levels);
-        let (left_offsets, right_offsets) = compute_offsets(&self.levels);
-        self.left_offsets = left_offsets;
-        self.right_offsets = right_offsets;
+        compute_offsets_into(&self.levels, &mut self.left_offsets, &mut self.right_offsets);
         self.at_start = combined_at_start;
         self.at_end = combined_at_end;
 
@@ -872,6 +880,7 @@ struct CHRMergeBuffers {
     carry: Vec<Node>,
     full: Vec<Node>,
     promoted: Vec<Node>,
+    merge_buf: [u8; MAX_MERGE_BUF_SIZE],
 }
 
 impl CHRMergeBuffers {
@@ -883,6 +892,7 @@ impl CHRMergeBuffers {
             carry: Vec::new(),
             full: Vec::new(),
             promoted: Vec::new(),
+            merge_buf: [0u8; MAX_MERGE_BUF_SIZE],
         }
     }
 }
@@ -900,45 +910,70 @@ impl CHRMergeBuffers {
 /// Terminates when promotion produces 0 nodes (everything went to
 /// prefix/suffix) or exactly 1 node (the root of the hump).
 fn build_hump(chunks: &[Node], at_start: bool, at_end: bool) -> (Vec<Node>, Vec<(usize, usize)>) {
-    let est_side = MAX_GROUP_SIZE * 12;
+    if chunks.len() <= 1 {
+        return (chunks.to_vec(), vec![(chunks.len(), 0)]);
+    }
+
+    let est_side = (chunks.len() / 4).clamp(8, MAX_GROUP_SIZE * 12);
     let mut out_left_nodes: Vec<Node> = Vec::with_capacity(est_side);
     let mut out_right_nodes: Vec<Node> = Vec::with_capacity(est_side);
     let mut levels: Vec<(usize, usize)> = Vec::with_capacity(12);
-    let mut current = chunks.to_vec();
-    let mut promoted: Vec<Node> = Vec::new();
+    let mut promoted: Vec<Node> = Vec::with_capacity(chunks.len() / 2 + 1);
+    let mut merge_buf = [0u8; MAX_MERGE_BUF_SIZE];
 
     let mut all_lefts_empty = true;
     let mut all_rights_empty = true;
 
-    loop {
-        let level_at_start = at_start && all_lefts_empty;
-        let level_at_end = at_end && all_rights_empty;
+    // Level 0 reads directly from `chunks` without cloning the full input slice.
+    let (prefix_len, suffix_len) = split_and_promote(chunks, at_start, at_end, &mut promoted, &mut merge_buf);
+    out_left_nodes.extend_from_slice(&chunks[..prefix_len]);
+    out_right_nodes.extend_from_slice(&chunks[chunks.len() - suffix_len..]);
+    if prefix_len > 0 {
+        all_lefts_empty = false;
+    }
+    if suffix_len > 0 {
+        all_rights_empty = false;
+    }
+    levels.push((prefix_len, suffix_len));
 
-        promoted.clear();
-        let (prefix_len, suffix_len) = split_and_promote(&current, level_at_start, level_at_end, &mut promoted);
-
-        out_left_nodes.extend_from_slice(&current[..prefix_len]);
-        out_right_nodes.extend_from_slice(&current[current.len() - suffix_len..]);
-
-        if prefix_len > 0 {
-            all_lefts_empty = false;
-        }
-        if suffix_len > 0 {
-            all_rights_empty = false;
-        }
-
-        levels.push((prefix_len, suffix_len));
-
-        if promoted.is_empty() {
-            break;
-        }
-        if promoted.len() == 1 {
-            out_left_nodes.extend_from_slice(&promoted);
-            levels.push((promoted.len(), 0));
-            break;
-        }
-
+    if promoted.len() == 1 {
+        out_left_nodes.extend_from_slice(&promoted);
+        levels.push((promoted.len(), 0));
+    } else if promoted.len() > 1 {
+        let mut current = Vec::with_capacity(promoted.len() / 2 + 1);
         std::mem::swap(&mut current, &mut promoted);
+
+        loop {
+            let level_at_start = at_start && all_lefts_empty;
+            let level_at_end = at_end && all_rights_empty;
+
+            promoted.clear();
+            let (prefix_len, suffix_len) =
+                split_and_promote(&current, level_at_start, level_at_end, &mut promoted, &mut merge_buf);
+
+            out_left_nodes.extend_from_slice(&current[..prefix_len]);
+            out_right_nodes.extend_from_slice(&current[current.len() - suffix_len..]);
+
+            if prefix_len > 0 {
+                all_lefts_empty = false;
+            }
+            if suffix_len > 0 {
+                all_rights_empty = false;
+            }
+
+            levels.push((prefix_len, suffix_len));
+
+            if promoted.is_empty() {
+                break;
+            }
+            if promoted.len() == 1 {
+                out_left_nodes.extend_from_slice(&promoted);
+                levels.push((promoted.len(), 0));
+                break;
+            }
+
+            std::mem::swap(&mut current, &mut promoted);
+        }
     }
 
     // Build final flat node array: all lefts, then rights in reverse level order
@@ -977,7 +1012,13 @@ fn build_hump(chunks: &[Node], at_start: bool, at_end: bool) -> (Vec<Node>, Vec<
 /// The caller can slice `nodes[..prefix_len]` and
 /// `nodes[nodes.len()-suffix_len..]` to get the actual data.
 #[inline]
-fn split_and_promote(nodes: &[Node], at_start: bool, at_end: bool, promoted: &mut Vec<Node>) -> (usize, usize) {
+fn split_and_promote(
+    nodes: &[Node],
+    at_start: bool,
+    at_end: bool,
+    promoted: &mut Vec<Node>,
+    merge_buf: &mut [u8; MAX_MERGE_BUF_SIZE],
+) -> (usize, usize) {
     if nodes.len() <= 1 {
         return (nodes.len(), 0);
     }
@@ -1012,7 +1053,7 @@ fn split_and_promote(nodes: &[Node], at_start: bool, at_end: bool, promoted: &mu
     while pos < mergeable.len() {
         let remaining = &mergeable[pos..];
         let cut_len = next_merge_cut(remaining);
-        promoted.push(merged_hash_of_sequence(&remaining[..cut_len]));
+        promoted.push(merged_hash_of_sequence_buf(&remaining[..cut_len], merge_buf));
         pos += cut_len;
     }
 

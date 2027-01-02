@@ -16,7 +16,7 @@ pub(super) fn is_natural_cut(h: MerkleHash) -> bool {
 
 /// Find the next cut point in a sequence of hashes at which to break.
 ///
-///   
+///
 /// We basically loop through the set of nodes tracking a window between
 /// cur_children_start_idx and idx (current index).
 /// [. . . . . . . . . . . ]
@@ -41,59 +41,51 @@ pub(super) fn next_merge_cut(hashes: &[(MerkleHash, u64)]) -> usize {
 
     let end = (2 * AGGREGATED_HASHES_MEAN_TREE_BRANCHING_FACTOR as usize + 1).min(hashes.len());
 
-    for i in 2..end {
-        let h = unsafe { hashes.get_unchecked(i).0 };
-
+    for (i, &(h, _)) in hashes[2..end].iter().enumerate() {
         if h % AGGREGATED_HASHES_MEAN_TREE_BRANCHING_FACTOR == 0 {
-            return i + 1;
+            return i + 3;
         }
     }
 
     end
 }
 
-const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+const DEC_DIGITS_LUT: [u8; 200] = {
+    let mut table = [0u8; 200];
+    let mut i = 0;
+    while i < 100 {
+        table[i * 2] = b'0' + (i / 10) as u8;
+        table[i * 2 + 1] = b'0' + (i % 10) as u8;
+        i += 1;
+    }
+    table
+};
 
-/// Write a u64 as 16 zero-padded lowercase hex chars directly into a fixed buffer.
-#[inline]
-fn write_hex_u64(buf: &mut [u8], pos: &mut usize, val: u64) {
-    let p = *pos;
-    buf[p] = HEX_DIGITS[((val >> 60) & 0xF) as usize];
-    buf[p + 1] = HEX_DIGITS[((val >> 56) & 0xF) as usize];
-    buf[p + 2] = HEX_DIGITS[((val >> 52) & 0xF) as usize];
-    buf[p + 3] = HEX_DIGITS[((val >> 48) & 0xF) as usize];
-    buf[p + 4] = HEX_DIGITS[((val >> 44) & 0xF) as usize];
-    buf[p + 5] = HEX_DIGITS[((val >> 40) & 0xF) as usize];
-    buf[p + 6] = HEX_DIGITS[((val >> 36) & 0xF) as usize];
-    buf[p + 7] = HEX_DIGITS[((val >> 32) & 0xF) as usize];
-    buf[p + 8] = HEX_DIGITS[((val >> 28) & 0xF) as usize];
-    buf[p + 9] = HEX_DIGITS[((val >> 24) & 0xF) as usize];
-    buf[p + 10] = HEX_DIGITS[((val >> 20) & 0xF) as usize];
-    buf[p + 11] = HEX_DIGITS[((val >> 16) & 0xF) as usize];
-    buf[p + 12] = HEX_DIGITS[((val >> 12) & 0xF) as usize];
-    buf[p + 13] = HEX_DIGITS[((val >> 8) & 0xF) as usize];
-    buf[p + 14] = HEX_DIGITS[((val >> 4) & 0xF) as usize];
-    buf[p + 15] = HEX_DIGITS[(val & 0xF) as usize];
-    *pos = p + 16;
-}
-
-/// Write a u64 as decimal digits into a fixed buffer.
+/// Write a u64 as decimal digits into a fixed buffer using a 2-digit LUT.
 #[inline]
 fn write_decimal_u64(buf: &mut [u8], pos: &mut usize, val: u64) {
-    if val == 0 {
-        buf[*pos] = b'0';
-        *pos += 1;
-        return;
-    }
-    // Write digits in reverse into a small stack buffer, then copy forward.
     let mut digits = [0u8; 20]; // u64 max is 20 digits
-    let mut dpos = 20;
+    let mut dpos = 20usize;
     let mut v = val;
-    while v > 0 {
-        dpos -= 1;
-        digits[dpos] = b'0' + (v % 10) as u8;
-        v /= 10;
+
+    while v >= 100 {
+        let rem = (v % 100) as usize * 2;
+        v /= 100;
+        dpos -= 2;
+        digits[dpos] = DEC_DIGITS_LUT[rem];
+        digits[dpos + 1] = DEC_DIGITS_LUT[rem + 1];
     }
+
+    if v >= 10 {
+        let rem = (v as usize) * 2;
+        dpos -= 2;
+        digits[dpos] = DEC_DIGITS_LUT[rem];
+        digits[dpos + 1] = DEC_DIGITS_LUT[rem + 1];
+    } else {
+        dpos -= 1;
+        digits[dpos] = b'0' + (v as u8);
+    }
+
     let len = 20 - dpos;
     buf[*pos..*pos + len].copy_from_slice(&digits[dpos..]);
     *pos += len;
@@ -101,15 +93,14 @@ fn write_decimal_u64(buf: &mut [u8], pos: &mut usize, val: u64) {
 
 /// Max bytes per entry: 64 hex + 3 " : " + 20 decimal digits + 1 newline = 88.
 /// Max group size: 2 * BRANCHING_FACTOR + 1 = 9.
-const MAX_MERGE_BUF_SIZE: usize = (2 * AGGREGATED_HASHES_MEAN_TREE_BRANCHING_FACTOR as usize + 1) * 88;
+pub(super) const MAX_MERGE_BUF_SIZE: usize = (2 * AGGREGATED_HASHES_MEAN_TREE_BRANCHING_FACTOR as usize + 1) * 88;
 
 /// Write one (hash, size) entry into the merge buffer.
 #[inline]
 fn write_hash_entry(buf: &mut [u8], pos: &mut usize, total_len: &mut u64, h: &MerkleHash, s: u64) {
-    write_hex_u64(buf, pos, h[0].to_le());
-    write_hex_u64(buf, pos, h[1].to_le());
-    write_hex_u64(buf, pos, h[2].to_le());
-    write_hex_u64(buf, pos, h[3].to_le());
+    h.write_hex_to_slice(&mut buf[*pos..*pos + 64]);
+    *pos += 64;
+
     buf[*pos] = b' ';
     buf[*pos + 1] = b':';
     buf[*pos + 2] = b' ';
@@ -120,17 +111,16 @@ fn write_hash_entry(buf: &mut [u8], pos: &mut usize, total_len: &mut u64, h: &Me
     *total_len += s;
 }
 
-/// Merge the hashes together, including the size information and returning the new (hash, size) pair.
-///
-/// Formats each entry as `"{hash_hex} : {size}\n"` and computes the internal node hash.
-/// Uses direct byte writing to a stack buffer to avoid allocation and TLS overhead.
+/// Merge the hashes together into a caller-provided scratch buffer, returning the new (hash, size) pair.
 #[inline]
-pub(super) fn merged_hash_of_sequence(hash: &[(MerkleHash, u64)]) -> (MerkleHash, u64) {
-    let mut buf = [0u8; MAX_MERGE_BUF_SIZE];
+pub(super) fn merged_hash_of_sequence_buf(
+    hash: &[(MerkleHash, u64)],
+    buf: &mut [u8; MAX_MERGE_BUF_SIZE],
+) -> (MerkleHash, u64) {
     let mut pos = 0usize;
     let mut total_len = 0u64;
     for &(ref h, s) in hash.iter() {
-        write_hash_entry(&mut buf, &mut pos, &mut total_len, h, s);
+        write_hash_entry(buf, &mut pos, &mut total_len, h, s);
     }
     (compute_internal_node_hash(&buf[..pos]), total_len)
 }
@@ -144,25 +134,33 @@ pub(super) fn aggregated_node_hash(chunks: &[(MerkleHash, u64)]) -> MerkleHash {
     if chunks.is_empty() {
         return MerkleHash::default();
     }
+    if chunks.len() == 1 {
+        return chunks[0].0;
+    }
 
-    let mut hv = chunks.to_vec();
+    let mut buf = [0u8; MAX_MERGE_BUF_SIZE];
+
+    // Collapse level 0 directly from `chunks` without cloning the full input slice.
+    let mut hv = Vec::with_capacity(chunks.len() / 2 + 1);
+    let mut read_idx = 0;
+    while read_idx < chunks.len() {
+        let next_cut = read_idx + next_merge_cut(&chunks[read_idx..]);
+        hv.push(merged_hash_of_sequence_buf(&chunks[read_idx..next_cut], &mut buf));
+        read_idx = next_cut;
+    }
 
     while hv.len() > 1 {
         let mut write_idx = 0;
         let mut read_idx = 0;
 
-        while read_idx != hv.len() {
-            // Find the next cut point of hashes at which to merge.
+        while read_idx < hv.len() {
             let next_cut = read_idx + next_merge_cut(&hv[read_idx..]);
-
-            // Get the merged hash of this block.
-            hv[write_idx] = merged_hash_of_sequence(&hv[read_idx..next_cut]);
+            hv[write_idx] = merged_hash_of_sequence_buf(&hv[read_idx..next_cut], &mut buf);
             write_idx += 1;
-
             read_idx = next_cut;
         }
 
-        hv.resize(write_idx, Default::default());
+        hv.truncate(write_idx);
     }
 
     hv[0].0
@@ -890,6 +888,37 @@ mod tests {
             for (salt, h) in file_hash_list {
                 assert_eq!(file_hash_with_salt(&v2, &MerkleHash::from_hex(salt).unwrap().into()).hex(), h);
             }
+        }
+    }
+
+    #[test]
+    fn test_merged_hash_matches_format_for_boundary_sizes() {
+        let h = MerkleHash::from_hex("0123456789abcdef10fedcba98765432112233445566778899aabbccddeeff00").unwrap();
+        let boundary_sizes = [
+            0u64,
+            1,
+            9,
+            10,
+            11,
+            99,
+            100,
+            101,
+            999,
+            1000,
+            123_456,
+            9_999_999,
+            100_000_000,
+            1_000_000_000_000,
+            u64::MAX - 1,
+            u64::MAX,
+        ];
+        let mut buf = [0u8; MAX_MERGE_BUF_SIZE];
+        for &sz in &boundary_sizes {
+            let (got_hash, got_len) = merged_hash_of_sequence_buf(&[(h, sz)], &mut buf);
+            let expected_str = format!("{h:x} : {sz}\n");
+            let expected_hash = compute_internal_node_hash(expected_str.as_bytes());
+            assert_eq!(got_hash, expected_hash, "mismatch for size={sz}");
+            assert_eq!(got_len, sz);
         }
     }
 }
