@@ -587,6 +587,64 @@ async fn async_download_invalid_hash_fails() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_download_missing_hash_without_size_fails() {
+    let temp = tempdir().unwrap();
+    let session = XetSessionBuilder::new().build().unwrap();
+    let endpoint = local_endpoint(&temp);
+    // A well-formed hash that was never uploaded. Size is omitted, matching
+    // XetFileInfo::new_hash_only and a hash-only download request.
+    let missing = XetFileInfo::new_hash_only("ab".repeat(32));
+    let dest = temp.path().join("missing_nosize.bin");
+
+    let group = session
+        .new_file_download_group()
+        .unwrap()
+        .with_endpoint(&endpoint)
+        .build()
+        .await
+        .unwrap();
+    group
+        .start_download_file(missing, dest.clone(), FileDownloadOptions::default())
+        .unwrap();
+
+    assert!(group.finish().await.is_err(), "missing hash must not download as an empty file");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_stream_missing_hash_fails() {
+    let temp = tempdir().unwrap();
+    let session = XetSessionBuilder::new().build().unwrap();
+    let endpoint = local_endpoint(&temp);
+    let missing = XetFileInfo {
+        hash: "cd".repeat(32),
+        file_size: Some(12),
+        sha256: None,
+    };
+
+    let group = async_stream_group(&session, &endpoint).await;
+    match group.open_stream(missing, None) {
+        Err(_) => {},
+        Ok(mut stream) => {
+            let mut collected = Vec::new();
+            let mut saw_error = false;
+            loop {
+                match stream.next().await {
+                    Ok(Some(chunk)) => collected.extend_from_slice(&chunk),
+                    Ok(None) => break,
+                    Err(_) => {
+                        saw_error = true;
+                        break;
+                    },
+                }
+            }
+
+            assert!(saw_error, "streaming a missing hash must fail, got {} bytes", collected.len());
+            assert!(collected.is_empty());
+        },
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn async_upload_from_path_multiple_files() {
     let temp = tempdir().unwrap();
     let session = XetSessionBuilder::new().build().unwrap();

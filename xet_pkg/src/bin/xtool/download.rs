@@ -298,8 +298,12 @@ pub(crate) mod tests {
             write_range: None,
             size: None,
         };
-        let _ = run_download(&session, &endpoint, &args, false, None, None).await;
-        let content = std::fs::read(&dest).unwrap_or_default();
-        assert!(content.is_empty());
+        let err = run_download(&session, &endpoint, &args, false, None, None)
+            .await
+            .expect_err("downloading a missing hash must fail");
+        assert!(
+            err.to_string().contains("not found") || err.to_string().contains("File not found"),
+            "missing hash download should fail as not found, got: {err}"
+        );
     }
 }

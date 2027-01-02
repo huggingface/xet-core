@@ -32,6 +32,7 @@ where
     test_xorb_ranges(factory().await).await;
     test_xorb_length(factory().await).await;
     test_missing_xorb(factory().await).await;
+    test_missing_file_reconstruction(factory().await).await;
     test_xorb_list_and_delete(factory().await).await;
     test_get_file_data(factory().await).await;
     test_get_file_data_with_ranges(factory().await).await;
@@ -546,6 +547,29 @@ pub async fn test_missing_xorb(client: Arc<dyn DirectAccessClient>) {
     // get_xorb_ranges should return XORBNotFound
     let result = client.get_xorb_ranges(&fake_hash, vec![(0, 1)]).await;
     assert!(matches!(result, Err(ClientError::XORBNotFound(_))));
+}
+
+/// Tests that reconstruction of a missing file is FileNotFound, while a range
+/// past the end of an existing file is still Ok(None).
+pub async fn test_missing_file_reconstruction(client: Arc<dyn DirectAccessClient>) {
+    let fake_hash = xet_core_structures::merklehash::MerkleHash::from_hex(
+        "d760aaf4beb07581956e24c847c47f1abd2e419166aa68259035bc412232e9da",
+    )
+    .unwrap();
+
+    let missing = client.get_reconstruction(&fake_hash, None).await;
+    // Direct local/memory clients return FileNotFound. HTTP clients surface the
+    // same miss as a 404 error. Either way this must not be Ok(None), which
+    // reconstruction treats as "range past EOF" and turns into empty content.
+    assert!(missing.is_err(), "missing file reconstruction must fail, got {missing:?}");
+
+    let file = client.upload_random_file(&[(1, (0, 3))], 2048).await.unwrap();
+    let file_size = file.data.len() as u64;
+    let past_eof = client
+        .get_reconstruction(&file.file_hash, Some(FileRange::new(file_size, file_size + 10)))
+        .await
+        .unwrap();
+    assert!(past_eof.is_none(), "a range past EOF must remain Ok(None)");
 }
 
 /// Tests list_xorbs operations.

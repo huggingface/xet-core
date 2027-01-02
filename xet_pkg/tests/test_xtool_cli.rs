@@ -342,6 +342,7 @@ fn test_cli_download_bad_hash() {
 
     let fake_hash = "0".repeat(64);
     let out = xtool_cmd(cas_dir.path(), &["file", "download", &fake_hash]);
+    assert!(!out.status.success(), "downloading a nonexistent hash should fail");
     assert!(out.stdout.is_empty(), "expected no stdout for nonexistent hash");
 }
 
@@ -392,13 +393,13 @@ fn test_cli_query_with_bytes_range() {
 fn test_cli_query_nonexistent_hash() {
     let cas_dir = tempdir().unwrap();
     let fake_hash = "0".repeat(64);
-    let stdout = xtool_ok(cas_dir.path(), &["query", &fake_hash]);
-    let parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-    if !parsed.is_null()
-        && let Some(t) = parsed["terms"].as_array()
-    {
-        assert!(t.is_empty());
-    }
+    let out = xtool_cmd(cas_dir.path(), &["query", &fake_hash]);
+    assert!(!out.status.success(), "querying a missing hash should fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("not found") || stderr.contains("File not found"),
+        "expected a not-found error, got: {stderr}"
+    );
 }
 
 #[test]
@@ -491,8 +492,9 @@ fn test_cli_endpoint_flag_overrides_hf_endpoint() {
     let downloaded = xtool_ok(flag_cas_dir.path(), &["file", "download", &hash]);
     assert_eq!(downloaded.as_bytes(), content);
 
-    let env_downloaded = xtool_ok(env_cas_dir.path(), &["file", "download", &hash]);
-    assert!(env_downloaded.is_empty());
+    // The upload went to the flag endpoint, so the env CAS never received this hash.
+    let env_out = xtool_cmd(env_cas_dir.path(), &["file", "download", &hash]);
+    assert!(!env_out.status.success(), "download from the unused env CAS should fail");
 }
 
 #[test]

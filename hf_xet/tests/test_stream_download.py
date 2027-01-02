@@ -69,6 +69,17 @@ class TestDownloadStream:
         chunks = list(group.download_stream(info))
         assert b"".join(chunks) == data
 
+    def test_missing_hash_fails(self, endpoint):
+        missing = hf_xet.XetFileInfo("cd" * 32, 12)
+        group = hf_xet.XetSession().new_download_stream_group(endpoint=endpoint)
+        try:
+            chunks = list(group.download_stream(missing))
+            raised = False
+        except Exception:
+            raised = True
+            chunks = []
+        assert raised, f"streaming a missing hash must fail, got {chunks!r}"
+
     def test_bounded_range(self, endpoint):
         info = upload_bytes_get_info(endpoint, DATA)
         group = hf_xet.XetSession().new_download_stream_group(endpoint=endpoint)
