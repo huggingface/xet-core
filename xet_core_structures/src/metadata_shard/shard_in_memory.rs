@@ -272,7 +272,7 @@ impl MDBInMemoryShard {
 
     /// Serializes the shard to a vector of bytes.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(self.shard_file_size() as usize);
         MDBShardInfo::serialize_from(&mut buf, self, None)?;
         Ok(buf)
     }
