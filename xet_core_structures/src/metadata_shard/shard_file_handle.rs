@@ -367,7 +367,7 @@ impl MDBShardFile {
         include_chunk_lookup_table: bool,
         cache: &ShardFileCache,
     ) -> Result<Arc<Self>> {
-        let mut output_bytes = Vec::<u8>::new();
+        let mut output_bytes = Vec::<u8>::with_capacity(self.shard.num_bytes() as usize);
 
         self.shard.export_as_keyed_shard(
             &mut self.get_reader()?,
@@ -391,7 +391,7 @@ impl MDBShardFile {
     }
 
     pub fn get_reader(&self) -> Result<BufReader<std::fs::File>> {
-        Ok(BufReader::with_capacity(2048, std::fs::File::open(&self.path)?))
+        Ok(BufReader::with_capacity(8192, std::fs::File::open(&self.path)?))
     }
 
     // Helper function to swallow io::ErrorKind::NotFound errors. In the xorbe of

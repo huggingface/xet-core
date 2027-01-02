@@ -7,6 +7,9 @@ use super::hash_is_global_dedup_eligible;
 use crate::merklehash::MerkleHash;
 use crate::serialization_utils::*;
 
+const XORB_ENTRY_SIZE: usize = size_of::<XorbChunkSequenceEntry>();
+const XORB_IO_BATCH_ENTRIES: usize = 341; // 341 * 48 = 16,368 bytes (fits in L1d)
+
 pub const MDB_DEFAULT_XORB_FLAG: u32 = 0;
 
 pub const MDB_CHUNK_WITH_GLOBAL_DEDUP_FLAG: u32 = 1 << 31;
@@ -52,6 +55,16 @@ impl XorbChunkSequenceHeader {
 
     pub fn is_bookend(&self) -> bool {
         self.xorb_hash == [!0u64; 4].into()
+    }
+
+    #[inline]
+    pub(crate) fn write_to_slice(&self, buf: &mut [u8]) {
+        debug_assert!(buf.len() >= size_of::<Self>());
+        write_hash_to_bytes(&mut buf[0..32], &self.xorb_hash);
+        buf[32..36].copy_from_slice(&self.xorb_flags.to_le_bytes());
+        buf[36..40].copy_from_slice(&self.num_entries.to_le_bytes());
+        buf[40..44].copy_from_slice(&self.num_bytes_in_xorb.to_le_bytes());
+        buf[44..48].copy_from_slice(&self.num_bytes_on_disk.to_le_bytes());
     }
 
     pub fn serialize<W: Write>(&self, writer: &mut W) -> Result<usize, std::io::Error> {
@@ -136,6 +149,28 @@ impl XorbChunkSequenceEntry {
         (self.flags & MDB_CHUNK_WITH_GLOBAL_DEDUP_FLAG) != 0 || hash_is_global_dedup_eligible(&self.chunk_hash)
     }
 
+    #[inline]
+    pub(crate) fn write_to_slice(&self, buf: &mut [u8]) {
+        debug_assert!(buf.len() >= size_of::<Self>());
+        write_hash_to_bytes(&mut buf[0..32], &self.chunk_hash);
+        buf[32..36].copy_from_slice(&self.chunk_byte_range_start.to_le_bytes());
+        buf[36..40].copy_from_slice(&self.unpacked_segment_bytes.to_le_bytes());
+        buf[40..44].copy_from_slice(&self.flags.to_le_bytes());
+        buf[44..48].copy_from_slice(&self._unused.to_le_bytes());
+    }
+
+    #[inline]
+    pub(crate) fn from_bytes(v: &[u8]) -> Self {
+        debug_assert!(v.len() >= size_of::<Self>());
+        Self {
+            chunk_hash: read_hash_from_bytes(&v[0..32]),
+            chunk_byte_range_start: u32::from_le_bytes(v[32..36].try_into().unwrap()),
+            unpacked_segment_bytes: u32::from_le_bytes(v[36..40].try_into().unwrap()),
+            flags: u32::from_le_bytes(v[40..44].try_into().unwrap()),
+            _unused: u32::from_le_bytes(v[44..48].try_into().unwrap()),
+        }
+    }
+
     pub fn serialize<W: Write>(&self, writer: &mut W) -> Result<usize, std::io::Error> {
         let mut buf = [0u8; size_of::<Self>()];
         {
@@ -189,23 +224,45 @@ impl MDBXorbInfo {
             return Ok(None);
         }
 
-        let mut chunks = Vec::with_capacity(metadata.num_entries as usize);
-        for _ in 0..metadata.num_entries {
-            chunks.push(XorbChunkSequenceEntry::deserialize(reader)?);
+        let num_entries = metadata.num_entries as usize;
+        let mut chunks = Vec::with_capacity(num_entries);
+        let mut buf = [0u8; XORB_IO_BATCH_ENTRIES * XORB_ENTRY_SIZE];
+        let mut remaining = num_entries;
+        while remaining > 0 {
+            let batch = remaining.min(XORB_IO_BATCH_ENTRIES);
+            let batch_bytes = batch * XORB_ENTRY_SIZE;
+            reader.read_exact(&mut buf[..batch_bytes])?;
+            for raw in buf[..batch_bytes].as_chunks::<XORB_ENTRY_SIZE>().0 {
+                chunks.push(XorbChunkSequenceEntry::from_bytes(raw));
+            }
+            remaining -= batch;
         }
 
         Ok(Some(Self { metadata, chunks }))
     }
 
     pub fn serialize<W: Write>(&self, writer: &mut W) -> Result<usize, std::io::Error> {
-        let mut n_out_bytes = 0;
-        n_out_bytes += self.metadata.serialize(writer)?;
+        let mut buf = [0u8; XORB_IO_BATCH_ENTRIES * XORB_ENTRY_SIZE];
+        let mut filled = 0usize;
 
-        for chunk in self.chunks.iter() {
-            n_out_bytes += chunk.serialize(writer)?;
+        self.metadata
+            .write_to_slice(&mut buf[filled..filled + size_of::<XorbChunkSequenceHeader>()]);
+        filled += size_of::<XorbChunkSequenceHeader>();
+
+        for chunk in &self.chunks {
+            if filled == buf.len() {
+                writer.write_all(&buf)?;
+                filled = 0;
+            }
+            chunk.write_to_slice(&mut buf[filled..filled + XORB_ENTRY_SIZE]);
+            filled += XORB_ENTRY_SIZE;
         }
 
-        Ok(n_out_bytes)
+        if filled != 0 {
+            writer.write_all(&buf[..filled])?;
+        }
+
+        Ok(size_of::<XorbChunkSequenceHeader>() + self.chunks.len() * XORB_ENTRY_SIZE)
     }
 
     pub fn chunks_and_boundaries(&self) -> Vec<(MerkleHash, u32)> {
@@ -269,7 +326,7 @@ impl MDBXorbInfoView {
     #[inline]
     pub fn byte_size(&self) -> usize {
         let n = self.num_entries();
-        size_of::<XorbChunkSequenceHeader>() + n * size_of::<XorbChunkSequenceEntry>()
+        size_of::<XorbChunkSequenceHeader>() + n * XORB_ENTRY_SIZE
     }
 
     #[inline]
@@ -285,21 +342,41 @@ impl MDBXorbInfoView {
         writer: &mut W,
         chunk_rewrite_fn: impl Fn(usize, XorbChunkSequenceEntry) -> XorbChunkSequenceEntry,
     ) -> std::io::Result<usize> {
-        let mut n_out_bytes = 0;
-        n_out_bytes += self.header.serialize(writer)?;
+        let mut buf = [0u8; XORB_IO_BATCH_ENTRIES * XORB_ENTRY_SIZE];
+        let mut filled = 0usize;
+
+        self.header
+            .write_to_slice(&mut buf[filled..filled + size_of::<XorbChunkSequenceHeader>()]);
+        filled += size_of::<XorbChunkSequenceHeader>();
 
         for idx in 0..self.num_entries() {
+            if filled == buf.len() {
+                writer.write_all(&buf)?;
+                filled = 0;
+            }
             let rewritten_chunk = chunk_rewrite_fn(idx, self.chunk(idx));
-            n_out_bytes += rewritten_chunk.serialize(writer)?;
+            rewritten_chunk.write_to_slice(&mut buf[filled..filled + XORB_ENTRY_SIZE]);
+            filled += XORB_ENTRY_SIZE;
         }
 
-        Ok(n_out_bytes)
+        if filled != 0 {
+            writer.write_all(&buf[..filled])?;
+        }
+
+        Ok(self.byte_size())
     }
 }
 
 impl From<&MDBXorbInfoView> for MDBXorbInfo {
     fn from(view: &MDBXorbInfoView) -> Self {
-        let chunks: Vec<XorbChunkSequenceEntry> = (0..view.num_entries()).map(|i| view.chunk(i)).collect();
+        let header_size = size_of::<XorbChunkSequenceHeader>();
+        let total_bytes_end = view.byte_size();
+        let chunks: Vec<XorbChunkSequenceEntry> = view.data[header_size..total_bytes_end]
+            .as_chunks::<XORB_ENTRY_SIZE>()
+            .0
+            .iter()
+            .map(|c| XorbChunkSequenceEntry::from_bytes(c))
+            .collect();
         let total_bytes = chunks
             .last()
             .map(|c| c.chunk_byte_range_start + c.unpacked_segment_bytes)

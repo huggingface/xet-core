@@ -12,6 +12,8 @@ use crate::merklehash::data_hash::hex;
 use crate::merklehash::{DataHash, MerkleHash};
 use crate::serialization_utils::*;
 
+const FILE_IO_BATCH_ENTRIES: usize = 341; // 341 * 48 = 16,368 bytes (fits in L1d)
+
 pub const MDB_DEFAULT_FILE_FLAG: u32 = 0;
 pub const MDB_FILE_FLAG_WITH_VERIFICATION: u32 = 1 << 31;
 pub const MDB_FILE_FLAG_VERIFICATION_MASK: u32 = 1 << 31;
@@ -78,6 +80,15 @@ impl FileDataSequenceHeader {
 
     pub fn is_bookend(&self) -> bool {
         self.file_hash == [!0u64; 4].into()
+    }
+
+    #[inline]
+    pub(crate) fn write_to_slice(&self, buf: &mut [u8]) {
+        debug_assert!(buf.len() >= size_of::<Self>());
+        write_hash_to_bytes(&mut buf[0..32], &self.file_hash);
+        buf[32..36].copy_from_slice(&self.file_flags.to_le_bytes());
+        buf[36..40].copy_from_slice(&self.num_entries.to_le_bytes());
+        buf[40..48].copy_from_slice(&self._unused.to_le_bytes());
     }
 
     pub fn serialize<W: Write>(&self, writer: &mut W) -> Result<usize, std::io::Error> {
@@ -226,6 +237,28 @@ impl FileDataSequenceEntry {
         }
     }
 
+    #[inline]
+    pub(crate) fn write_to_slice(&self, buf: &mut [u8]) {
+        debug_assert!(buf.len() >= size_of::<Self>());
+        write_hash_to_bytes(&mut buf[0..32], &self.xorb_hash);
+        buf[32..36].copy_from_slice(&self.xorb_flags.to_le_bytes());
+        buf[36..40].copy_from_slice(&self.unpacked_segment_bytes.to_le_bytes());
+        buf[40..44].copy_from_slice(&self.chunk_index_start.to_le_bytes());
+        buf[44..48].copy_from_slice(&self.chunk_index_end.to_le_bytes());
+    }
+
+    #[inline]
+    pub(crate) fn from_bytes(v: &[u8]) -> Self {
+        debug_assert!(v.len() >= size_of::<Self>());
+        Self {
+            xorb_hash: read_hash_from_bytes(&v[0..32]),
+            xorb_flags: u32::from_le_bytes(v[32..36].try_into().unwrap()),
+            unpacked_segment_bytes: u32::from_le_bytes(v[36..40].try_into().unwrap()),
+            chunk_index_start: u32::from_le_bytes(v[40..44].try_into().unwrap()),
+            chunk_index_end: u32::from_le_bytes(v[44..48].try_into().unwrap()),
+        }
+    }
+
     pub fn serialize<W: Write>(&self, writer: &mut W) -> Result<usize, std::io::Error> {
         let mut buf = [0u8; size_of::<Self>()];
         {
@@ -276,6 +309,23 @@ impl FileVerificationEntry {
         }
     }
 
+    #[inline]
+    pub(crate) fn write_to_slice(&self, buf: &mut [u8]) {
+        debug_assert!(buf.len() >= size_of::<Self>());
+        write_hash_to_bytes(&mut buf[0..32], &self.range_hash);
+        buf[32..40].copy_from_slice(&self._unused[0].to_le_bytes());
+        buf[40..48].copy_from_slice(&self._unused[1].to_le_bytes());
+    }
+
+    #[inline]
+    pub(crate) fn from_bytes(v: &[u8]) -> Self {
+        debug_assert!(v.len() >= size_of::<Self>());
+        Self {
+            range_hash: read_hash_from_bytes(&v[0..32]),
+            _unused: Default::default(),
+        }
+    }
+
     pub fn serialize<W: Write>(&self, writer: &mut W) -> Result<usize, std::io::Error> {
         let mut buf = [0u8; size_of::<Self>()];
 
@@ -318,6 +368,14 @@ impl FileMetadataExt {
             sha256,
             _unused: Default::default(),
         }
+    }
+
+    #[inline]
+    pub(crate) fn write_to_slice(&self, buf: &mut [u8]) {
+        debug_assert!(buf.len() >= size_of::<Self>());
+        write_hash_to_bytes(&mut buf[0..32], &self.sha256);
+        buf[32..40].copy_from_slice(&self._unused[0].to_le_bytes());
+        buf[40..48].copy_from_slice(&self._unused[1].to_le_bytes());
     }
 
     pub fn serialize<W: Write>(&self, writer: &mut W) -> Result<usize, std::io::Error> {
@@ -372,24 +430,55 @@ impl MDBFileInfo {
             debug_assert!(self.segments.len() == self.verification.len());
         }
 
-        let mut bytes_written = 0;
+        let mut buf = [0u8; FILE_IO_BATCH_ENTRIES * MDB_FILE_INFO_ENTRY_SIZE];
+        let mut filled = 0usize;
 
-        bytes_written += self.metadata.serialize(writer)?;
+        self.metadata
+            .write_to_slice(&mut buf[filled..filled + MDB_FILE_INFO_ENTRY_SIZE]);
+        filled += MDB_FILE_INFO_ENTRY_SIZE;
 
-        for file_segment in self.segments.iter() {
-            bytes_written += file_segment.serialize(writer)?;
+        for file_segment in &self.segments {
+            if filled == buf.len() {
+                writer.write_all(&buf)?;
+                filled = 0;
+            }
+            file_segment.write_to_slice(&mut buf[filled..filled + MDB_FILE_INFO_ENTRY_SIZE]);
+            filled += MDB_FILE_INFO_ENTRY_SIZE;
         }
 
         if self.contains_verification() {
-            for verification in self.verification.iter() {
-                bytes_written += verification.serialize(writer)?;
+            for verification in &self.verification {
+                if filled == buf.len() {
+                    writer.write_all(&buf)?;
+                    filled = 0;
+                }
+                verification.write_to_slice(&mut buf[filled..filled + MDB_FILE_INFO_ENTRY_SIZE]);
+                filled += MDB_FILE_INFO_ENTRY_SIZE;
             }
         }
         if let Some(metadata_ext) = self.metadata_ext.as_ref() {
-            bytes_written += metadata_ext.serialize(writer)?;
+            if filled == buf.len() {
+                writer.write_all(&buf)?;
+                filled = 0;
+            }
+            metadata_ext.write_to_slice(&mut buf[filled..filled + MDB_FILE_INFO_ENTRY_SIZE]);
+            filled += MDB_FILE_INFO_ENTRY_SIZE;
         }
 
-        Ok(bytes_written)
+        if filled != 0 {
+            writer.write_all(&buf[..filled])?;
+        }
+
+        let total_entries = 1
+            + self.segments.len()
+            + if self.contains_verification() {
+                self.verification.len()
+            } else {
+                0
+            }
+            + usize::from(self.metadata_ext.is_some());
+
+        Ok(total_entries * MDB_FILE_INFO_ENTRY_SIZE)
     }
 
     pub fn deserialize<R: Read>(reader: &mut R) -> Result<Option<Self>, std::io::Error> {
@@ -402,17 +491,37 @@ impl MDBFileInfo {
 
         let num_entries = metadata.num_entries as usize;
 
+        let mut buf = [0u8; FILE_IO_BATCH_ENTRIES * MDB_FILE_INFO_ENTRY_SIZE];
+
         let mut segments = Vec::with_capacity(num_entries);
-        for _ in 0..num_entries {
-            segments.push(FileDataSequenceEntry::deserialize(reader)?);
+        let mut remaining = num_entries;
+        while remaining > 0 {
+            let batch = remaining.min(FILE_IO_BATCH_ENTRIES);
+            let batch_bytes = batch * MDB_FILE_INFO_ENTRY_SIZE;
+            reader.read_exact(&mut buf[..batch_bytes])?;
+            for chunk in buf[..batch_bytes].as_chunks::<MDB_FILE_INFO_ENTRY_SIZE>().0 {
+                segments.push(FileDataSequenceEntry::from_bytes(chunk));
+            }
+            remaining -= batch;
         }
 
-        let mut verification = Vec::with_capacity(num_entries);
-        if metadata.contains_verification() {
-            for _ in 0..num_entries {
-                verification.push(FileVerificationEntry::deserialize(reader)?);
+        let verification = if metadata.contains_verification() {
+            let mut v = Vec::with_capacity(num_entries);
+            let mut remaining = num_entries;
+            while remaining > 0 {
+                let batch = remaining.min(FILE_IO_BATCH_ENTRIES);
+                let batch_bytes = batch * MDB_FILE_INFO_ENTRY_SIZE;
+                reader.read_exact(&mut buf[..batch_bytes])?;
+                for chunk in buf[..batch_bytes].as_chunks::<MDB_FILE_INFO_ENTRY_SIZE>().0 {
+                    v.push(FileVerificationEntry::from_bytes(chunk));
+                }
+                remaining -= batch;
             }
-        }
+            v
+        } else {
+            Vec::new()
+        };
+
         let metadata_ext = metadata
             .contains_metadata_ext()
             .then(|| FileMetadataExt::deserialize(reader))
@@ -614,11 +723,25 @@ impl MDBFileInfoView {
 
 impl From<&MDBFileInfoView> for MDBFileInfo {
     fn from(view: &MDBFileInfoView) -> Self {
-        let segments: Vec<FileDataSequenceEntry> = (0..view.num_entries()).map(|i| view.entry(i)).collect();
+        let num_entries = view.num_entries();
+        let seg_end = (1 + num_entries) * MDB_FILE_INFO_ENTRY_SIZE;
+        let segments: Vec<FileDataSequenceEntry> = view.data[MDB_FILE_INFO_ENTRY_SIZE..seg_end]
+            .as_chunks::<MDB_FILE_INFO_ENTRY_SIZE>()
+            .0
+            .iter()
+            .map(|c| FileDataSequenceEntry::from_bytes(c))
+            .collect();
+
         let verification = if view.contains_verification() {
-            (0..view.num_entries()).map(|i| view.verification(i)).collect()
+            let verif_end = seg_end + num_entries * MDB_FILE_INFO_ENTRY_SIZE;
+            view.data[seg_end..verif_end]
+                .as_chunks::<MDB_FILE_INFO_ENTRY_SIZE>()
+                .0
+                .iter()
+                .map(|c| FileVerificationEntry::from_bytes(c))
+                .collect()
         } else {
-            vec![]
+            Vec::new()
         };
         MDBFileInfo {
             metadata: FileDataSequenceHeader::new(

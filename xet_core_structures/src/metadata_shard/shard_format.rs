@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::{Read, Seek, SeekFrom, Write, copy};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::ops::Add;
 use std::sync::Arc;
@@ -31,6 +31,162 @@ const_assert!(MDB_XORB_INFO_ENTRY_SIZE == size_of::<XorbChunkSequenceHeader>());
 const_assert!(MDB_XORB_INFO_ENTRY_SIZE == size_of::<XorbChunkSequenceEntry>());
 
 const MDB_SHARD_FOOTER_SIZE: i64 = size_of::<MDBShardFileFooter>() as i64;
+const_assert!(size_of::<MDBShardFileHeader>() == 48);
+const_assert!(size_of::<MDBShardFileFooter>() == 200);
+
+const LOOKUP_U64_U32_BATCH: usize = 1365; // 1365 * 12 = 16,380 bytes (fits in L1d)
+const CHUNK_LOOKUP_BATCH: usize = 1024; // 1024 * 16 = 16,384 bytes (fits in L1d)
+const DEDUP_SCAN_BATCH: usize = 64; // 64 * 48 = 3,072 bytes
+
+const RADIX_SORT_THRESHOLD: usize = 16_384;
+
+/// Sorts chunk lookup entries by truncated 64-bit hash key.
+///
+/// For large uniformly distributed hash tables, a single 16-bit MSB radix partition
+/// scatters entries into 65,536 small buckets (avoiding branch mispredictions on random
+/// 64-bit comparisons), followed by per-bucket `sort_unstable_by_key`. Falls back directly
+/// to `sort_unstable_by_key` for small tables or skewed keys.
+fn sort_chunk_lookup(entries: &mut Vec<(u64, (u32, u32))>) {
+    let n = entries.len();
+    if n < RADIX_SORT_THRESHOLD {
+        entries.sort_unstable_by_key(|&(k, _)| k);
+        return;
+    }
+
+    let mut counts = vec![0u32; 65_536];
+    for &(k, _) in entries.iter() {
+        counts[(k >> 48) as usize] += 1;
+    }
+
+    // If all keys fall into a single bucket (e.g. synthetic low-entropy keys), sort in-place.
+    if counts.iter().any(|&c| c as usize == n) {
+        entries.sort_unstable_by_key(|&(k, _)| k);
+        return;
+    }
+
+    let mut offsets = vec![0usize; 65_536];
+    let mut sum = 0usize;
+    for (off, &cnt) in offsets.iter_mut().zip(counts.iter()) {
+        *off = sum;
+        sum += cnt as usize;
+    }
+
+    let mut buckets = vec![(0u64, (0u32, 0u32)); n];
+    for &entry in entries.iter() {
+        let b = (entry.0 >> 48) as usize;
+        let pos = offsets[b];
+        buckets[pos] = entry;
+        offsets[b] = pos + 1;
+    }
+
+    let mut start = 0usize;
+    for cnt in counts {
+        let len = cnt as usize;
+        if len > 1 {
+            buckets[start..start + len].sort_unstable_by_key(|&(k, _)| k);
+        }
+        start += len;
+    }
+
+    *entries = buckets;
+}
+
+fn write_u64_u32_lookup<W: Write>(writer: &mut W, keys: &[u64], vals: &[u32]) -> Result<()> {
+    debug_assert_eq!(keys.len(), vals.len());
+    const BATCH: usize = 1024;
+    let mut buf = [0u8; BATCH * 12];
+    for (k_chunk, v_chunk) in keys.chunks(BATCH).zip(vals.chunks(BATCH)) {
+        let out_len = k_chunk.len() * 12;
+        let out = &mut buf[..out_len];
+        for ((dst, &k), &v) in out.as_chunks_mut::<12>().0.iter_mut().zip(k_chunk).zip(v_chunk) {
+            dst[0..8].copy_from_slice(&k.to_le_bytes());
+            dst[8..12].copy_from_slice(&v.to_le_bytes());
+        }
+        writer.write_all(out)?;
+    }
+    Ok(())
+}
+
+fn read_u64_u32_lookup<R: Read>(reader: &mut R, count: usize) -> Result<Vec<(u64, u32)>> {
+    let mut ret = Vec::with_capacity(count);
+    let mut buf = [0u8; LOOKUP_U64_U32_BATCH * 12];
+    let mut remaining = count;
+    while remaining > 0 {
+        let batch = remaining.min(LOOKUP_U64_U32_BATCH);
+        let bytes = batch * 12;
+        reader.read_exact(&mut buf[..bytes])?;
+        for raw in buf[..bytes].as_chunks::<12>().0 {
+            let k = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+            let v = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            ret.push((k, v));
+        }
+        remaining -= batch;
+    }
+    Ok(ret)
+}
+
+fn write_u64_u32_pairs<W: Write>(writer: &mut W, pairs: &[(u64, u32)]) -> Result<()> {
+    const BATCH: usize = 1024;
+    let mut buf = [0u8; BATCH * 12];
+    for chunk in pairs.chunks(BATCH) {
+        let out_len = chunk.len() * 12;
+        let out = &mut buf[..out_len];
+        for (dst, &(k, v)) in out.as_chunks_mut::<12>().0.iter_mut().zip(chunk) {
+            dst[0..8].copy_from_slice(&k.to_le_bytes());
+            dst[8..12].copy_from_slice(&v.to_le_bytes());
+        }
+        writer.write_all(out)?;
+    }
+    Ok(())
+}
+
+fn write_chunk_lookup<W: Write>(writer: &mut W, entries: &[(u64, (u32, u32))]) -> Result<()> {
+    let mut buf = [0u8; CHUNK_LOOKUP_BATCH * 16];
+    for chunk in entries.chunks(CHUNK_LOOKUP_BATCH) {
+        let out_len = chunk.len() * 16;
+        let out = &mut buf[..out_len];
+        for (dst, &(h, (a, b))) in out.as_chunks_mut::<16>().0.iter_mut().zip(chunk) {
+            dst[0..8].copy_from_slice(&h.to_le_bytes());
+            dst[8..12].copy_from_slice(&a.to_le_bytes());
+            dst[12..16].copy_from_slice(&b.to_le_bytes());
+        }
+        writer.write_all(out)?;
+    }
+    Ok(())
+}
+
+fn read_chunk_lookup<R: Read>(reader: &mut R, count: usize) -> Result<Vec<(u64, (u32, u32))>> {
+    const SMALL_BATCH: usize = 256;
+    let mut ret = Vec::with_capacity(count);
+    if count <= SMALL_BATCH {
+        let mut buf = [0u8; SMALL_BATCH * 16];
+        let bytes = count * 16;
+        reader.read_exact(&mut buf[..bytes])?;
+        for raw in buf[..bytes].as_chunks::<16>().0 {
+            let h = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+            let a = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            let b = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+            ret.push((h, (a, b)));
+        }
+        return Ok(ret);
+    }
+
+    let mut buf = [0u8; CHUNK_LOOKUP_BATCH * 16];
+    let mut remaining = count;
+    while remaining > 0 {
+        let batch = remaining.min(CHUNK_LOOKUP_BATCH);
+        let bytes = batch * 16;
+        reader.read_exact(&mut buf[..bytes])?;
+        for raw in buf[..bytes].as_chunks::<16>().0 {
+            let h = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+            let a = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+            let b = u32::from_le_bytes(raw[12..16].try_into().unwrap());
+            ret.push((h, (a, b)));
+        }
+        remaining -= batch;
+    }
+    Ok(ret)
+}
 
 const MDB_SHARD_HEADER_VERSION: u64 = 2;
 
@@ -73,29 +229,37 @@ impl Default for MDBShardFileHeader {
 }
 
 impl MDBShardFileHeader {
-    pub fn serialize<W: Write>(&self, writer: &mut W) -> Result<usize> {
-        writer.write_all(&MDB_SHARD_HEADER_TAG)?;
-        write_u64(writer, self.version)?;
-        write_u64(writer, self.footer_size)?;
-
-        Ok(size_of::<MDBShardFileHeader>())
-    }
-
-    pub fn deserialize<R: Read>(reader: &mut R) -> Result<Self> {
-        let mut tag = [0u8; 32];
-        reader.read_exact(&mut tag)?;
-
-        if tag != MDB_SHARD_HEADER_TAG {
+    #[inline]
+    pub(crate) fn from_bytes(v: &[u8]) -> Result<Self> {
+        debug_assert!(v.len() >= size_of::<Self>());
+        if v[..32] != MDB_SHARD_HEADER_TAG {
             return Err(CoreError::ShardVersion(
                 "File does not appear to be a valid Merkle DB Shard file (Wrong Magic Number).".to_owned(),
             ));
         }
 
         Ok(Self {
-            tag,
-            version: read_u64(reader)?,
-            footer_size: read_u64(reader)?,
+            tag: MDB_SHARD_HEADER_TAG,
+            version: u64::from_le_bytes(v[32..40].try_into().unwrap()),
+            footer_size: u64::from_le_bytes(v[40..48].try_into().unwrap()),
         })
+    }
+
+    pub fn serialize<W: Write>(&self, writer: &mut W) -> Result<usize> {
+        let mut buf = [0u8; size_of::<MDBShardFileHeader>()];
+        buf[..32].copy_from_slice(&MDB_SHARD_HEADER_TAG);
+        buf[32..40].copy_from_slice(&self.version.to_le_bytes());
+        buf[40..48].copy_from_slice(&self.footer_size.to_le_bytes());
+        writer.write_all(&buf)?;
+
+        Ok(size_of::<MDBShardFileHeader>())
+    }
+
+    pub fn deserialize<R: Read>(reader: &mut R) -> Result<Self> {
+        let mut buf = [0u8; size_of::<MDBShardFileHeader>()];
+        reader.read_exact(&mut buf)?;
+
+        Self::from_bytes(&buf)
     }
 }
 
@@ -162,23 +326,28 @@ impl Default for MDBShardFileFooter {
 
 impl MDBShardFileFooter {
     pub fn serialize<W: Write>(&self, writer: &mut W) -> Result<usize> {
-        write_u64(writer, self.version)?;
-        write_u64(writer, self.file_info_offset)?;
-        write_u64(writer, self.xorb_info_offset)?;
-        write_u64(writer, self.file_lookup_offset)?;
-        write_u64(writer, self.file_lookup_num_entry)?;
-        write_u64(writer, self.xorb_lookup_offset)?;
-        write_u64(writer, self.xorb_lookup_num_entry)?;
-        write_u64(writer, self.chunk_lookup_offset)?;
-        write_u64(writer, self.chunk_lookup_num_entry)?;
-        write_hash(writer, &self.chunk_hash_hmac_key)?;
-        write_u64(writer, self.shard_creation_timestamp)?;
-        write_u64(writer, self.shard_key_expiry)?;
-        write_u64s(writer, &self._buffer)?;
-        write_u64(writer, self.stored_bytes_on_disk)?;
-        write_u64(writer, self.materialized_bytes)?;
-        write_u64(writer, self.stored_bytes)?;
-        write_u64(writer, self.footer_offset)?;
+        let mut buf = [0u8; size_of::<Self>()];
+        buf[0..8].copy_from_slice(&self.version.to_le_bytes());
+        buf[8..16].copy_from_slice(&self.file_info_offset.to_le_bytes());
+        buf[16..24].copy_from_slice(&self.xorb_info_offset.to_le_bytes());
+        buf[24..32].copy_from_slice(&self.file_lookup_offset.to_le_bytes());
+        buf[32..40].copy_from_slice(&self.file_lookup_num_entry.to_le_bytes());
+        buf[40..48].copy_from_slice(&self.xorb_lookup_offset.to_le_bytes());
+        buf[48..56].copy_from_slice(&self.xorb_lookup_num_entry.to_le_bytes());
+        buf[56..64].copy_from_slice(&self.chunk_lookup_offset.to_le_bytes());
+        buf[64..72].copy_from_slice(&self.chunk_lookup_num_entry.to_le_bytes());
+        write_hash_to_bytes(&mut buf[72..104], &self.chunk_hash_hmac_key);
+        buf[104..112].copy_from_slice(&self.shard_creation_timestamp.to_le_bytes());
+        buf[112..120].copy_from_slice(&self.shard_key_expiry.to_le_bytes());
+        for (i, &val) in self._buffer.iter().enumerate() {
+            let off = 120 + i * 8;
+            buf[off..off + 8].copy_from_slice(&val.to_le_bytes());
+        }
+        buf[168..176].copy_from_slice(&self.stored_bytes_on_disk.to_le_bytes());
+        buf[176..184].copy_from_slice(&self.materialized_bytes.to_le_bytes());
+        buf[184..192].copy_from_slice(&self.stored_bytes.to_le_bytes());
+        buf[192..200].copy_from_slice(&self.footer_offset.to_le_bytes());
+        writer.write_all(&buf)?;
 
         Ok(size_of::<MDBShardFileFooter>())
     }
@@ -193,28 +362,34 @@ impl MDBShardFileFooter {
             )));
         }
 
-        let mut obj = Self {
-            version,
-            file_info_offset: read_u64(reader)?,
-            xorb_info_offset: read_u64(reader)?,
-            file_lookup_offset: read_u64(reader)?,
-            file_lookup_num_entry: read_u64(reader)?,
-            xorb_lookup_offset: read_u64(reader)?,
-            xorb_lookup_num_entry: read_u64(reader)?,
-            chunk_lookup_offset: read_u64(reader)?,
-            chunk_lookup_num_entry: read_u64(reader)?,
-            chunk_hash_hmac_key: read_hash(reader)?,
-            shard_creation_timestamp: read_u64(reader)?,
-            shard_key_expiry: read_u64(reader)?,
-            ..Default::default()
-        };
-        read_u64s(reader, &mut obj._buffer)?;
-        obj.stored_bytes_on_disk = read_u64(reader)?;
-        obj.materialized_bytes = read_u64(reader)?;
-        obj.stored_bytes = read_u64(reader)?;
-        obj.footer_offset = read_u64(reader)?;
+        let mut buf = [0u8; size_of::<Self>() - 8];
+        reader.read_exact(&mut buf)?;
 
-        Ok(obj)
+        let mut _buffer = [0u64; 6];
+        for (i, slot) in _buffer.iter_mut().enumerate() {
+            let off = 112 + i * 8;
+            *slot = u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
+        }
+
+        Ok(Self {
+            version,
+            file_info_offset: u64::from_le_bytes(buf[0..8].try_into().unwrap()),
+            xorb_info_offset: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+            file_lookup_offset: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
+            file_lookup_num_entry: u64::from_le_bytes(buf[24..32].try_into().unwrap()),
+            xorb_lookup_offset: u64::from_le_bytes(buf[32..40].try_into().unwrap()),
+            xorb_lookup_num_entry: u64::from_le_bytes(buf[40..48].try_into().unwrap()),
+            chunk_lookup_offset: u64::from_le_bytes(buf[48..56].try_into().unwrap()),
+            chunk_lookup_num_entry: u64::from_le_bytes(buf[56..64].try_into().unwrap()),
+            chunk_hash_hmac_key: read_hash_from_bytes(&buf[64..96]),
+            shard_creation_timestamp: u64::from_le_bytes(buf[96..104].try_into().unwrap()),
+            shard_key_expiry: u64::from_le_bytes(buf[104..112].try_into().unwrap()),
+            _buffer,
+            stored_bytes_on_disk: u64::from_le_bytes(buf[160..168].try_into().unwrap()),
+            materialized_bytes: u64::from_le_bytes(buf[168..176].try_into().unwrap()),
+            stored_bytes: u64::from_le_bytes(buf[176..184].try_into().unwrap()),
+            footer_offset: u64::from_le_bytes(buf[184..192].try_into().unwrap()),
+        })
     }
 
     pub async fn deserialize_async<R: futures::io::AsyncRead + Unpin>(reader: &mut R) -> Result<Self> {
@@ -320,17 +495,14 @@ impl MDBShardInfo {
 
         // Write XORB info.
         shard.metadata.xorb_info_offset = bytes_pos as u64;
-        let ((xorb_lookup_keys, xorb_lookup_vals), (chunk_lookup_keys, chunk_lookup_vals), bytes_written) =
+        let ((xorb_lookup_keys, xorb_lookup_vals), chunk_lookup, bytes_written) =
             Self::convert_and_save_xorb_info(writer, &mdb.xorb_content)?;
         bytes_pos += bytes_written;
 
         // Write file info lookup table.
         shard.metadata.file_lookup_offset = bytes_pos as u64;
         shard.metadata.file_lookup_num_entry = file_lookup_keys.len() as u64;
-        for (&e1, &e2) in file_lookup_keys.iter().zip(file_lookup_vals.iter()) {
-            write_u64(writer, e1)?;
-            write_u32(writer, e2)?;
-        }
+        write_u64_u32_lookup(writer, &file_lookup_keys, &file_lookup_vals)?;
         bytes_pos += size_of::<u64>() * file_lookup_keys.len() + size_of::<u32>() * file_lookup_vals.len();
 
         // Release memory.
@@ -340,21 +512,14 @@ impl MDBShardInfo {
         // Write xorb info lookup table.
         shard.metadata.xorb_lookup_offset = bytes_pos as u64;
         shard.metadata.xorb_lookup_num_entry = xorb_lookup_keys.len() as u64;
-        for (&e1, &e2) in xorb_lookup_keys.iter().zip(xorb_lookup_vals.iter()) {
-            write_u64(writer, e1)?;
-            write_u32(writer, e2)?;
-        }
+        write_u64_u32_lookup(writer, &xorb_lookup_keys, &xorb_lookup_vals)?;
         bytes_pos += size_of::<u64>() * xorb_lookup_keys.len() + size_of::<u32>() * xorb_lookup_vals.len();
 
         // Write chunk lookup table.
         shard.metadata.chunk_lookup_offset = bytes_pos as u64;
-        shard.metadata.chunk_lookup_num_entry = chunk_lookup_keys.len() as u64;
-        for (&e1, &e2) in chunk_lookup_keys.iter().zip(chunk_lookup_vals.iter()) {
-            write_u64(writer, e1)?;
-            write_u32(writer, e2.0)?;
-            write_u32(writer, e2.1)?;
-        }
-        bytes_pos += size_of::<u64>() * chunk_lookup_keys.len() + size_of::<u64>() * chunk_lookup_vals.len();
+        shard.metadata.chunk_lookup_num_entry = chunk_lookup.len() as u64;
+        write_chunk_lookup(writer, &chunk_lookup)?;
+        bytes_pos += size_of::<u64>() * chunk_lookup.len() + size_of::<u64>() * chunk_lookup.len();
 
         // Update repo size information.
         shard.metadata.stored_bytes_on_disk = mdb.stored_bytes_on_disk();
@@ -413,17 +578,17 @@ impl MDBShardInfo {
         writer: &mut W,
         xorb_content: &BTreeMap<MerkleHash, Arc<MDBXorbInfo>>,
     ) -> Result<(
-        (Vec<u64>, Vec<u32>),        // XORB Lookup Info
-        (Vec<u64>, Vec<(u32, u32)>), // Chunk Lookup Info
-        usize,                       // Bytes used for XORB Content Info
+        (Vec<u64>, Vec<u32>),   // XORB Lookup Info
+        Vec<(u64, (u32, u32))>, // Chunk Lookup Info
+        usize,                  // Bytes used for XORB Content Info
     )> {
         // XORB info lookup table.
         let mut xorb_lookup_keys = Vec::<u64>::with_capacity(xorb_content.len());
         let mut xorb_lookup_vals = Vec::<u32>::with_capacity(xorb_content.len());
 
-        // Chunk lookup table.
-        let mut chunk_lookup_keys = Vec::<u64>::with_capacity(xorb_content.len()); // may grow
-        let mut chunk_lookup_vals = Vec::<(u32, u32)>::with_capacity(xorb_content.len()); // may grow
+        // Pre-count chunks so the lookup table is allocated once with no reallocations.
+        let total_chunks: usize = xorb_content.values().map(|x| x.chunks.len()).sum();
+        let mut chunk_lookup = Vec::<(u64, (u32, u32))>::with_capacity(total_chunks);
 
         let mut index: u32 = 0;
         let mut bytes_written = 0;
@@ -432,13 +597,10 @@ impl MDBShardInfo {
             xorb_lookup_keys.push(truncate_hash(xorb_hash));
             xorb_lookup_vals.push(index);
 
-            bytes_written += content.metadata.serialize(writer)?;
+            bytes_written += content.serialize(writer)?;
 
             for (i, chunk) in content.chunks.iter().enumerate() {
-                bytes_written += chunk.serialize(writer)?;
-
-                chunk_lookup_keys.push(truncate_hash(&chunk.chunk_hash));
-                chunk_lookup_vals.push((index, i as u32));
+                chunk_lookup.push((truncate_hash(&chunk.chunk_hash), (index, i as u32)));
             }
 
             index += 1 + content.chunks.len() as u32;
@@ -450,18 +612,9 @@ impl MDBShardInfo {
         // No need to sort xorb_lookup_ because BTreeMap is ordered and we truncate by the first 8 bytes.
 
         // Sort chunk lookup table by key.
-        let mut chunk_lookup_combined = chunk_lookup_keys.iter().zip(chunk_lookup_vals.iter()).collect::<Vec<_>>();
+        sort_chunk_lookup(&mut chunk_lookup);
 
-        chunk_lookup_combined.sort_unstable_by_key(|&(k, _)| k);
-
-        Ok((
-            (xorb_lookup_keys, xorb_lookup_vals),
-            (
-                chunk_lookup_combined.iter().map(|&(k, _)| *k).collect(),
-                chunk_lookup_combined.iter().map(|&(_, v)| *v).collect(),
-            ),
-            bytes_written,
-        ))
+        Ok(((xorb_lookup_keys, xorb_lookup_vals), chunk_lookup, bytes_written))
     }
 
     pub fn chunk_hashes_protected(&self) -> bool {
@@ -582,10 +735,10 @@ impl MDBShardInfo {
         let mut xorb_blocks =
             Vec::<(XorbChunkSequenceHeader, u64)>::with_capacity(self.metadata.xorb_lookup_num_entry as usize);
 
-        reader.seek(SeekFrom::Start(self.metadata.xorb_info_offset))?;
+        let mut pos = self.metadata.xorb_info_offset;
+        reader.seek(SeekFrom::Start(pos))?;
 
         loop {
-            let pos = reader.stream_position()?;
             let xorb_block = XorbChunkSequenceHeader::deserialize(reader)?;
             if xorb_block.is_bookend() {
                 break;
@@ -593,7 +746,8 @@ impl MDBShardInfo {
             let n = xorb_block.num_entries;
             xorb_blocks.push((xorb_block, pos));
 
-            reader.seek(SeekFrom::Current((size_of::<XorbChunkSequenceEntry>() as i64) * (n as i64)))?;
+            pos += (size_of::<XorbChunkSequenceHeader>() + (n as usize) * size_of::<XorbChunkSequenceEntry>()) as u64;
+            reader.seek(SeekFrom::Start(pos))?;
         }
         Ok(xorb_blocks)
     }
@@ -613,34 +767,25 @@ impl MDBShardInfo {
     pub fn read_all_xorb_blocks_full<R: Read + Seek>(&self, reader: &mut R) -> Result<Vec<MDBXorbInfo>> {
         let mut ret = Vec::with_capacity(self.num_xorb_entries());
 
-        let (xorb_info_start, _xorb_info_end) = self.xorb_info_byte_range();
+        let (xorb_info_start, xorb_info_end) = self.xorb_info_byte_range();
+        let mut pos = xorb_info_start;
 
         reader.seek(SeekFrom::Start(xorb_info_start))?;
 
         while let Some(xorb_info) = MDBXorbInfo::deserialize(reader)? {
-            debug_assert!(reader.stream_position()? < _xorb_info_end);
+            pos += xorb_info.num_bytes();
+            debug_assert!(pos < xorb_info_end);
             ret.push(xorb_info);
         }
-        debug_assert_eq!(reader.stream_position()?, _xorb_info_end);
+        pos += size_of::<XorbChunkSequenceHeader>() as u64;
+        debug_assert_eq!(pos, xorb_info_end);
 
         Ok(ret)
     }
 
     pub fn read_full_xorb_lookup<R: Read + Seek>(&self, reader: &mut R) -> Result<Vec<(u64, u32)>> {
-        // Reads all the xorb blocks, returning a list of the xorb info and the
-        // starting position of that xorb block.
-
-        let mut xorb_lookup: Vec<(u64, u32)> = Vec::with_capacity(self.metadata.xorb_lookup_num_entry as usize);
-
         reader.seek(SeekFrom::Start(self.metadata.xorb_lookup_offset))?;
-
-        for _ in 0..self.metadata.xorb_lookup_num_entry {
-            let trunc_xorb_hash: u64 = read_u64(reader)?;
-            let idx: u32 = read_u32(reader)?;
-            xorb_lookup.push((trunc_xorb_hash, idx));
-        }
-
-        Ok(xorb_lookup)
+        read_u64_u32_lookup(reader, self.metadata.xorb_lookup_num_entry as usize)
     }
 
     // Given a file pointer, returns the information needed to reconstruct the file.
@@ -695,29 +840,58 @@ impl MDBShardInfo {
         }
 
         // Now, read in data while the query hashes match.
-        let first_chunk = XorbChunkSequenceEntry::deserialize(reader)?;
+        let has_hmac = self.metadata.chunk_hash_hmac_key != HMACKey::default();
+        let max_possible = (xorb_header.num_entries - xorb_chunk_offset) as usize;
+        let limit = max_possible.min(unkeyed_query_hashes.len());
+        if limit == 0 {
+            return Ok(None);
+        }
+
+        let first_batch = limit.min(DEDUP_SCAN_BATCH);
+        let mut buf = [0u8; (DEDUP_SCAN_BATCH + 1) * MDB_XORB_INFO_ENTRY_SIZE];
+        reader.read_exact(&mut buf[..first_batch * MDB_XORB_INFO_ENTRY_SIZE])?;
+
+        let first_chunk = XorbChunkSequenceEntry::from_bytes(&buf[0..MDB_XORB_INFO_ENTRY_SIZE]);
         if first_chunk.chunk_hash != self.keyed_chunk_hash(unkeyed_query_hashes[0]) {
             return Ok(None);
         }
 
         let mut n_bytes = first_chunk.unpacked_segment_bytes;
+        let mut end_idx = 1usize;
 
-        // Read everything else until the XORB block end.
-        let mut end_idx = 0;
-        for i in 1.. {
-            if xorb_chunk_offset as usize + i == xorb_header.num_entries as usize {
-                end_idx = i;
-                break;
+        if limit > 1 {
+            let mut scan_idx = 1usize;
+            'outer: while scan_idx < limit {
+                let wanted = (limit - scan_idx).min(DEDUP_SCAN_BATCH);
+                let slice_start = if scan_idx == 1 {
+                    if wanted > first_batch - 1 {
+                        let extra = wanted - (first_batch - 1);
+                        let start_byte = first_batch * MDB_XORB_INFO_ENTRY_SIZE;
+                        let end_byte = (first_batch + extra) * MDB_XORB_INFO_ENTRY_SIZE;
+                        reader.read_exact(&mut buf[start_byte..end_byte])?;
+                    }
+                    1
+                } else {
+                    reader.read_exact(&mut buf[..wanted * MDB_XORB_INFO_ENTRY_SIZE])?;
+                    0
+                };
+
+                for j in 0..wanted {
+                    let off = (slice_start + j) * MDB_XORB_INFO_ENTRY_SIZE;
+                    let entry = XorbChunkSequenceEntry::from_bytes(&buf[off..off + MDB_XORB_INFO_ENTRY_SIZE]);
+                    let expected = if has_hmac {
+                        unkeyed_query_hashes[scan_idx + j].hmac(self.metadata.chunk_hash_hmac_key)
+                    } else {
+                        unkeyed_query_hashes[scan_idx + j]
+                    };
+                    if entry.chunk_hash != expected {
+                        break 'outer;
+                    }
+                    n_bytes += entry.unpacked_segment_bytes;
+                    end_idx += 1;
+                }
+                scan_idx += wanted;
             }
-
-            let chunk = XorbChunkSequenceEntry::deserialize(reader)?;
-
-            if i == unkeyed_query_hashes.len() || chunk.chunk_hash != self.keyed_chunk_hash(unkeyed_query_hashes[i]) {
-                end_idx = i;
-                break;
-            }
-
-            n_bytes += chunk.unpacked_segment_bytes;
         }
 
         Ok(Some((
@@ -759,37 +933,45 @@ impl MDBShardInfo {
     }
 
     pub fn read_all_truncated_hashes<R: Read + Seek>(&self, reader: &mut R) -> Result<Vec<(u64, (u32, u32))>> {
-        let mut ret;
         if self.metadata.chunk_lookup_num_entry != 0 {
-            ret = Vec::with_capacity(self.metadata.chunk_lookup_num_entry as usize);
             reader.seek(SeekFrom::Start(self.metadata.chunk_lookup_offset))?;
-
-            for _ in 0..self.metadata.chunk_lookup_num_entry {
-                ret.push((read_u64(reader)?, (read_u32(reader)?, read_u32(reader)?)));
-            }
+            read_chunk_lookup(reader, self.metadata.chunk_lookup_num_entry as usize)
         } else {
             let (xorb_info_start, xorb_info_end) = self.xorb_info_byte_range();
 
-            // We don't have the lookup table, so
+            // We don't have the lookup table, so estimate from xorb info byte range.
             let n_elements_cap = (xorb_info_end - xorb_info_start) as usize / size_of::<XorbChunkSequenceEntry>();
 
-            ret = Vec::with_capacity(n_elements_cap);
-
-            let mut xorb_index = 0;
+            let mut ret = Vec::with_capacity(n_elements_cap);
+            let mut buf = [0u8; 341 * MDB_XORB_INFO_ENTRY_SIZE];
+            let mut pos = xorb_info_start;
+            let mut xorb_index = 0u32;
 
             reader.seek(SeekFrom::Start(xorb_info_start))?;
-            while reader.stream_position()? < xorb_info_end {
+            while pos < xorb_info_end {
                 let xorb_header = XorbChunkSequenceHeader::deserialize(reader)?;
+                pos += size_of::<XorbChunkSequenceHeader>() as u64;
 
-                for chunk_index in 0..xorb_header.num_entries {
-                    let chunk = XorbChunkSequenceEntry::deserialize(reader)?;
-                    ret.push((truncate_hash(&chunk.chunk_hash), (xorb_index, chunk_index)));
+                let num_entries = xorb_header.num_entries as usize;
+                let mut remaining = num_entries;
+                let mut chunk_index = 0u32;
+                while remaining > 0 {
+                    let batch = remaining.min(341);
+                    let batch_bytes = batch * MDB_XORB_INFO_ENTRY_SIZE;
+                    reader.read_exact(&mut buf[..batch_bytes])?;
+                    for raw in buf[..batch_bytes].as_chunks::<MDB_XORB_INFO_ENTRY_SIZE>().0 {
+                        let trunc = u64::from_le_bytes(raw[0..8].try_into().unwrap());
+                        ret.push((trunc, (xorb_index, chunk_index)));
+                        chunk_index += 1;
+                    }
+                    remaining -= batch;
                 }
+                pos += (num_entries * MDB_XORB_INFO_ENTRY_SIZE) as u64;
                 xorb_index += 1 + xorb_header.num_entries;
             }
-        }
 
-        Ok(ret)
+            Ok(ret)
+        }
     }
 
     pub fn num_xorb_entries(&self) -> usize {
@@ -890,33 +1072,39 @@ impl MDBShardInfo {
         let mut ret = Vec::new();
 
         let _shard_header = MDBShardFileHeader::deserialize(reader)?;
+        let mut pos = size_of::<MDBShardFileHeader>() as u64;
 
         loop {
             let header = FileDataSequenceHeader::deserialize(reader)?;
+            pos += size_of::<FileDataSequenceHeader>() as u64;
 
             if header.is_bookend() {
                 break;
             }
 
-            let byte_start = reader.stream_position()?;
-            reader.seek(SeekFrom::Current(header.num_entries as i64 * size_of::<FileDataSequenceEntry>() as i64))?;
-            let byte_end = reader.stream_position()?;
+            let byte_start = pos;
+            let seq_bytes = (header.num_entries as u64) * (size_of::<FileDataSequenceEntry>() as u64);
+            reader.seek(SeekFrom::Current(seq_bytes as i64))?;
+            pos += seq_bytes;
+            let byte_end = pos;
 
             let data_sequence_entry_byte_range = (byte_start, byte_end);
 
             let verification_entry_byte_range = if header.contains_verification() {
-                let byte_start = byte_end;
-                reader
-                    .seek(SeekFrom::Current(header.num_entries as i64 * size_of::<FileVerificationEntry>() as i64))?;
-                let byte_end = reader.stream_position()?;
+                let v_start = byte_end;
+                let verif_bytes = (header.num_entries as u64) * (size_of::<FileVerificationEntry>() as u64);
+                reader.seek(SeekFrom::Current(verif_bytes as i64))?;
+                pos += verif_bytes;
+                let v_end = pos;
 
-                Some((byte_start, byte_end))
+                Some((v_start, v_end))
             } else {
                 None
             };
 
             let sha256 = if header.contains_metadata_ext() {
                 let metadata_ext = FileMetadataExt::deserialize(reader)?;
+                pos += size_of::<FileMetadataExt>() as u64;
                 Some(metadata_ext.sha256)
             } else {
                 None
@@ -1010,58 +1198,81 @@ impl MDBShardInfo {
         out_footer.file_info_offset = byte_pos as u64;
 
         // Possibly save the lookup info here.
-        let mut file_lookup = Vec::<(u64, u32)>::new();
+        let mut file_lookup = if include_file_info {
+            Vec::with_capacity(self_verification.map_or(0, |s| s.metadata.file_lookup_num_entry.min(1 << 24) as usize))
+        } else {
+            Vec::new()
+        };
 
         // Index of entry for lookup table
         let mut index: u32 = 0;
 
         // materialized bytes for later storage
-
         let mut materialized_bytes = 0;
 
-        loop {
-            let file_metadata = FileDataSequenceHeader::deserialize(reader)?;
+        // Shared 16 KiB L1-resident staging buffer for bulk I/O across file & xorb sections.
+        let mut io_buf = [0u8; 341 * MDB_XORB_INFO_ENTRY_SIZE];
 
-            if file_metadata.is_bookend() {
-                // Serialize the bookend struct and move on.
-                byte_pos += file_metadata.serialize(writer)?;
-                break;
-            }
+        if !include_file_info && let Some(self_) = self_verification {
+            reader.seek(SeekFrom::Start(self_.metadata.xorb_info_offset))?;
+        } else {
+            loop {
+                let file_metadata = FileDataSequenceHeader::deserialize(reader)?;
 
-            let num_entries = file_metadata.num_entries as usize;
-
-            let mut n_extended_bytes = 0;
-
-            if file_metadata.contains_verification() {
-                n_extended_bytes += num_entries * size_of::<FileVerificationEntry>();
-            }
-
-            if file_metadata.contains_metadata_ext() {
-                n_extended_bytes += size_of::<FileMetadataExt>();
-            }
-
-            if include_file_info {
-                byte_pos += file_metadata.serialize(writer)?;
-
-                // Need to read in the metadata values so we can calculate the materialized bytes
-                for _ in 0..num_entries {
-                    let entry = FileDataSequenceEntry::deserialize(reader)?;
-                    materialized_bytes += entry.unpacked_segment_bytes as u64;
-                    byte_pos += entry.serialize(writer)?;
+                if file_metadata.is_bookend() {
+                    // Serialize the bookend struct and move on.
+                    byte_pos += file_metadata.serialize(writer)?;
+                    break;
                 }
 
-                // Okay to just copy the rest of values over as there is nothing different between the two shards
-                // up to this point.
-                if n_extended_bytes != 0 {
-                    byte_pos += copy(&mut reader.take(n_extended_bytes as u64), writer)? as usize;
+                let num_entries = file_metadata.num_entries as usize;
+                let seq_bytes = num_entries * size_of::<FileDataSequenceEntry>();
+
+                let mut n_extended_bytes = 0;
+
+                if file_metadata.contains_verification() {
+                    n_extended_bytes += num_entries * size_of::<FileVerificationEntry>();
                 }
 
-                // Put in the lookup information
-                file_lookup.push((truncate_hash(&file_metadata.file_hash), index));
-                index += (1 + num_entries + n_extended_bytes / MDB_FILE_INFO_ENTRY_SIZE) as u32;
-            } else {
-                // Discard values until the next reader break.
-                copy(&mut reader.take(n_extended_bytes as u64), &mut std::io::sink())?;
+                if file_metadata.contains_metadata_ext() {
+                    n_extended_bytes += size_of::<FileMetadataExt>();
+                }
+
+                if include_file_info {
+                    byte_pos += file_metadata.serialize(writer)?;
+
+                    // Stream raw FileDataSequenceEntry bytes while summing unpacked_segment_bytes (offset 36..40).
+                    let mut remaining = num_entries;
+                    while remaining > 0 {
+                        let batch = remaining.min(341);
+                        let batch_bytes = batch * size_of::<FileDataSequenceEntry>();
+                        reader.read_exact(&mut io_buf[..batch_bytes])?;
+                        for raw in io_buf[..batch_bytes].as_chunks::<{ size_of::<FileDataSequenceEntry>() }>().0 {
+                            materialized_bytes += u32::from_le_bytes(raw[36..40].try_into().unwrap()) as u64;
+                        }
+                        writer.write_all(&io_buf[..batch_bytes])?;
+                        remaining -= batch;
+                    }
+                    byte_pos += seq_bytes;
+
+                    // Copy any verification / metadata_ext bytes verbatim using the same staging buffer.
+                    let mut ext_remaining = n_extended_bytes;
+                    while ext_remaining > 0 {
+                        let chunk = ext_remaining.min(io_buf.len());
+                        reader.read_exact(&mut io_buf[..chunk])?;
+                        writer.write_all(&io_buf[..chunk])?;
+                        ext_remaining -= chunk;
+                    }
+                    byte_pos += n_extended_bytes;
+
+                    // Put in the lookup information
+                    file_lookup.push((truncate_hash(&file_metadata.file_hash), index));
+                    index += (1 + num_entries + n_extended_bytes / MDB_FILE_INFO_ENTRY_SIZE) as u32;
+                } else {
+                    // Skip sequence entries and extended metadata directly without allocating or reading.
+                    let skip_bytes = (seq_bytes + n_extended_bytes) as i64;
+                    reader.seek(SeekFrom::Current(skip_bytes))?;
+                }
             }
         }
 
@@ -1069,8 +1280,16 @@ impl MDBShardInfo {
             debug_assert_eq!(reader.stream_position()?, self_.metadata.xorb_info_offset);
         }
 
-        let mut xorb_lookup = Vec::<(u64, u32)>::new();
-        let mut chunk_lookup = Vec::<(u64, (u32, u32))>::new();
+        let mut xorb_lookup = if include_xorb_lookup_table {
+            Vec::with_capacity(self_verification.map_or(0, |s| s.metadata.xorb_lookup_num_entry.min(1 << 24) as usize))
+        } else {
+            Vec::new()
+        };
+        let mut chunk_lookup = if include_chunk_lookup_table {
+            Vec::with_capacity(self_verification.map_or(0, |s| s.metadata.chunk_lookup_num_entry.min(1 << 24) as usize))
+        } else {
+            Vec::new()
+        };
 
         // Now deal with all the xorb information
         out_footer.xorb_info_offset = byte_pos as u64;
@@ -1078,6 +1297,7 @@ impl MDBShardInfo {
         let mut xorb_index = 0;
         let mut stored_bytes_on_disk = 0;
         let mut stored_bytes = 0;
+        let has_hmac = hmac_key != HMACKey::default();
 
         loop {
             let xorb_metadata = XorbChunkSequenceHeader::deserialize(reader)?;
@@ -1093,20 +1313,34 @@ impl MDBShardInfo {
                 xorb_lookup.push((truncate_hash(&xorb_metadata.xorb_hash), xorb_index));
             }
 
-            for chunk_index in 0..xorb_metadata.num_entries {
-                let mut chunk = XorbChunkSequenceEntry::deserialize(reader)?;
+            let mut remaining = xorb_metadata.num_entries as usize;
+            let mut base_chunk_index = 0u32;
+            while remaining > 0 {
+                let batch = remaining.min(341);
+                let batch_bytes = batch * MDB_XORB_INFO_ENTRY_SIZE;
+                reader.read_exact(&mut io_buf[..batch_bytes])?;
 
-                // MAke sure we don't actually put things into an unusable state.
-                if hmac_key != HMACKey::default() {
-                    chunk.chunk_hash = chunk.chunk_hash.hmac(hmac_key);
+                for (j, raw) in io_buf[..batch_bytes]
+                    .as_chunks_mut::<MDB_XORB_INFO_ENTRY_SIZE>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                {
+                    let mut hash = read_hash_from_bytes(&raw[0..32]);
+                    if has_hmac {
+                        hash = hash.hmac(hmac_key);
+                        write_hash_to_bytes(&mut raw[0..32], &hash);
+                    }
+                    if include_chunk_lookup_table {
+                        chunk_lookup.push((truncate_hash(&hash), (xorb_index, base_chunk_index + j as u32)));
+                    }
                 }
 
-                if include_chunk_lookup_table {
-                    chunk_lookup.push((truncate_hash(&chunk.chunk_hash), (xorb_index, chunk_index)));
-                }
-
-                byte_pos += chunk.serialize(writer)?;
+                writer.write_all(&io_buf[..batch_bytes])?;
+                remaining -= batch;
+                base_chunk_index += batch as u32;
             }
+            byte_pos += (xorb_metadata.num_entries as usize) * MDB_XORB_INFO_ENTRY_SIZE;
 
             xorb_index += 1 + xorb_metadata.num_entries;
             stored_bytes_on_disk += xorb_metadata.num_bytes_on_disk as u64;
@@ -1125,11 +1359,7 @@ impl MDBShardInfo {
                 debug_assert_eq!(file_lookup.len(), self_.metadata.file_lookup_num_entry as usize);
             }
 
-            for &(key, idx) in file_lookup.iter() {
-                write_u64(writer, key)?;
-                write_u32(writer, idx)?;
-            }
-
+            write_u64_u32_pairs(writer, &file_lookup)?;
             byte_pos += file_lookup.len() * (size_of::<u64>() + size_of::<u32>());
 
             out_footer.file_lookup_num_entry = file_lookup.len() as u64;
@@ -1145,11 +1375,7 @@ impl MDBShardInfo {
                 debug_assert_eq!(xorb_lookup.len(), self_.metadata.xorb_lookup_num_entry as usize);
             }
 
-            for &(key, idx) in xorb_lookup.iter() {
-                write_u64(writer, key)?;
-                write_u32(writer, idx)?;
-            }
-
+            write_u64_u32_pairs(writer, &xorb_lookup)?;
             byte_pos += xorb_lookup.len() * (size_of::<u64>() + size_of::<u32>());
 
             out_footer.xorb_lookup_num_entry = xorb_lookup.len() as u64;
@@ -1162,13 +1388,8 @@ impl MDBShardInfo {
         // Chunk lookup section.
         if include_chunk_lookup_table {
             // This one is different now that it's hmac keyed, so we need to rebuild it.
-            chunk_lookup.sort_by_key(|s| s.0);
-
-            for &(h, (a, b)) in chunk_lookup.iter() {
-                write_u64(writer, h)?;
-                write_u32(writer, a)?;
-                write_u32(writer, b)?;
-            }
+            sort_chunk_lookup(&mut chunk_lookup);
+            write_chunk_lookup(writer, &chunk_lookup)?;
 
             byte_pos += chunk_lookup.len() * (size_of::<u64>() + 2 * size_of::<u32>());
 
@@ -1695,7 +1916,10 @@ pub mod test_routines {
 #[cfg(test)]
 mod tests {
 
+    use std::time::Duration;
+
     use super::test_routines::*;
+    use super::*;
     use crate::error::Result;
 
     #[test]
@@ -1784,6 +2008,264 @@ mod tests {
         let shard = gen_random_shard(0, &[5, 6, 0, 10, 0], &[3, 4, 5, 0, 4, 0], true, true)?;
         verify_metadata_shard(&shard)?;
 
+        Ok(())
+    }
+
+    struct SliceReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> SliceReader<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self { data, pos: 0 }
+        }
+    }
+
+    impl Read for SliceReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let rem = &self.data[self.pos..];
+            let n = rem.len().min(buf.len());
+            buf[..n].copy_from_slice(&rem[..n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl Seek for SliceReader<'_> {
+        fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+            let next = match style {
+                SeekFrom::Start(n) => n as i128,
+                SeekFrom::End(delta) => self.data.len() as i128 + delta as i128,
+                SeekFrom::Current(delta) => self.pos as i128 + delta as i128,
+            };
+            if next < 0 {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "seek before start"));
+            }
+            self.pos = next as usize;
+            Ok(self.pos as u64)
+        }
+    }
+
+    #[test]
+    fn test_header_footer_wire_roundtrip() -> Result<()> {
+        let mut footer = MDBShardFileFooter {
+            file_info_offset: 11,
+            xorb_info_offset: 22,
+            file_lookup_offset: 33,
+            file_lookup_num_entry: 44,
+            xorb_lookup_offset: 55,
+            xorb_lookup_num_entry: 66,
+            chunk_lookup_offset: 77,
+            chunk_lookup_num_entry: 88,
+            chunk_hash_hmac_key: HMACKey::from([1, 2, 3, 4]),
+            shard_creation_timestamp: 1_700_000_000,
+            shard_key_expiry: 1_800_000_000,
+            stored_bytes_on_disk: 999,
+            materialized_bytes: 1000,
+            stored_bytes: 1001,
+            footer_offset: 2002,
+            ..Default::default()
+        };
+        footer._buffer = [10, 20, 30, 40, 50, 60];
+
+        let mut buf = Vec::new();
+        let n = footer.serialize(&mut buf)?;
+        assert_eq!(n, size_of::<MDBShardFileFooter>());
+        assert_eq!(buf.len(), size_of::<MDBShardFileFooter>());
+        let decoded = MDBShardFileFooter::deserialize(&mut SliceReader::new(&buf))?;
+        assert_eq!(decoded, footer);
+
+        let mut hdr_buf = Vec::new();
+        let hdr = MDBShardFileHeader {
+            footer_size: 200,
+            ..Default::default()
+        };
+        let hn = hdr.serialize(&mut hdr_buf)?;
+        assert_eq!(hn, size_of::<MDBShardFileHeader>());
+        assert_eq!(MDBShardFileHeader::deserialize(&mut SliceReader::new(&hdr_buf))?, hdr);
+
+        let mut bad = hdr_buf.clone();
+        bad[0] ^= 0xff;
+        assert!(matches!(
+            MDBShardFileHeader::deserialize(&mut SliceReader::new(&bad)),
+            Err(CoreError::ShardVersion(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_export_as_keyed_shard_exclude_file_info_nonzero_chunk_offset() -> Result<()> {
+        let mut shard = MDBInMemoryShard::default();
+        let chunks: Vec<XorbChunkSequenceEntry> = (0..700u64)
+            .map(|i| XorbChunkSequenceEntry::new(rng_hash(i + 1), 4096u32, (i as u32) * 4096))
+            .collect();
+        let xorb_hash = rng_hash(9999);
+        shard.add_xorb_block(MDBXorbInfo {
+            metadata: XorbChunkSequenceHeader::new(xorb_hash, chunks.len(), (chunks.len() * 4096) as u32),
+            chunks: chunks.clone(),
+        })?;
+
+        // Non-zero chunk_index_start (500..504) with verification and metadata_ext used to fail or corrupt
+        // when include_file_info == false because sequence entries were not skipped.
+        let segs = vec![FileDataSequenceEntry::new(xorb_hash, 4096u32 * 4, 500u32, 504u32)];
+        let verif = vec![FileVerificationEntry::new(rng_hash(8888))];
+        let file_hash = rng_hash(7777);
+        shard.add_file_reconstruction_info(MDBFileInfo {
+            metadata: FileDataSequenceHeader::new(file_hash, segs.len(), true, true),
+            segments: segs,
+            verification: verif,
+            metadata_ext: Some(FileMetadataExt::new(rng_hash(6666))),
+        })?;
+
+        let raw = convert_to_file(&shard)?;
+        let info = MDBShardInfo::load_from_reader(&mut SliceReader::new(&raw))?;
+        let key = rng_hash(42);
+        let expiry = Duration::from_secs(3600);
+
+        let mut out_known = Vec::new();
+        info.export_as_keyed_shard(&mut SliceReader::new(&raw), &mut out_known, key, expiry, false, true, true)?;
+
+        let mut out_streaming = Vec::new();
+        MDBShardInfo::export_as_keyed_shard_streaming(
+            &mut SliceReader::new(&raw),
+            &mut out_streaming,
+            key,
+            expiry,
+            false,
+            true,
+            true,
+        )?;
+
+        let parsed_known = MDBShardInfo::load_from_reader(&mut SliceReader::new(&out_known))?;
+        let parsed_streaming = MDBShardInfo::load_from_reader(&mut SliceReader::new(&out_streaming))?;
+
+        assert_eq!(parsed_known.num_file_entries(), 0);
+        assert_eq!(parsed_streaming.num_file_entries(), 0);
+        assert_eq!(parsed_known.materialized_bytes(), 0);
+        assert_eq!(parsed_streaming.materialized_bytes(), 0);
+        assert_eq!(parsed_known.stored_bytes(), parsed_streaming.stored_bytes());
+        assert_eq!(parsed_known.total_num_chunks(), 700);
+        assert_eq!(parsed_streaming.total_num_chunks(), 700);
+
+        let xorbs_known = parsed_known.read_all_xorb_blocks_full(&mut SliceReader::new(&out_known))?;
+        let xorbs_streaming = parsed_streaming.read_all_xorb_blocks_full(&mut SliceReader::new(&out_streaming))?;
+        assert_eq!(xorbs_known, xorbs_streaming);
+        assert_eq!(xorbs_known.len(), 1);
+        assert_eq!(xorbs_known[0].chunks.len(), 700);
+        for (orig, keyed) in chunks.iter().zip(xorbs_known[0].chunks.iter()) {
+            assert_eq!(keyed.chunk_hash, orig.chunk_hash.hmac(key));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_chunk_hash_dedup_query_direct_multi_batch() -> Result<()> {
+        let chunk_hashes: Vec<MerkleHash> = (0..200u64).map(|i| rng_hash(10_000 + i)).collect();
+        let chunks: Vec<XorbChunkSequenceEntry> = chunk_hashes
+            .iter()
+            .enumerate()
+            .map(|(i, h)| XorbChunkSequenceEntry::new(*h, 1024u32 + i as u32, (i as u32) * 1024))
+            .collect();
+        let mut shard = MDBInMemoryShard::default();
+        shard.add_xorb_block(MDBXorbInfo {
+            metadata: XorbChunkSequenceHeader::new(
+                rng_hash(999),
+                chunks.len(),
+                chunks.iter().map(|c| c.unpacked_segment_bytes).sum::<u32>(),
+            ),
+            chunks,
+        })?;
+
+        let raw = convert_to_file(&shard)?;
+        let key = rng_hash(314);
+        let mut keyed_bytes = Vec::new();
+        MDBShardInfo::export_as_keyed_shard_streaming(
+            &mut SliceReader::new(&raw),
+            &mut keyed_bytes,
+            key,
+            Duration::from_secs(3600),
+            true,
+            true,
+            true,
+        )?;
+
+        let unkeyed_info = MDBShardInfo::load_from_reader(&mut SliceReader::new(&raw))?;
+        let keyed_info = MDBShardInfo::load_from_reader(&mut SliceReader::new(&keyed_bytes))?;
+
+        for run_len in [1usize, 2, 63, 64, 65, 127, 128, 129, 150] {
+            for start in [0usize, 5, 49] {
+                let query = &chunk_hashes[start..start + run_len];
+                let expected_bytes: u32 = (start..start + run_len).map(|i| 1024u32 + i as u32).sum();
+
+                let (n, fse) = unkeyed_info
+                    .chunk_hash_dedup_query_direct(&mut SliceReader::new(&raw), query, 0, start as u32)?
+                    .expect("unkeyed match");
+                assert_eq!(n, run_len);
+                assert_eq!(fse.chunk_index_start, start as u32);
+                assert_eq!(fse.chunk_index_end, (start + run_len) as u32);
+                assert_eq!(fse.unpacked_segment_bytes, expected_bytes);
+
+                let (kn, kfse) = keyed_info
+                    .chunk_hash_dedup_query_direct(&mut SliceReader::new(&keyed_bytes), query, 0, start as u32)?
+                    .expect("keyed match");
+                assert_eq!(kn, run_len);
+                assert_eq!(kfse, fse);
+            }
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_read_all_truncated_hashes_indexed_and_unindexed_large() -> Result<()> {
+        let shard = gen_random_shard(7, &[250, 400, 10], &[3, 5], true, true)?;
+        let indexed_bytes = convert_to_file(&shard)?;
+        let indexed_info = MDBShardInfo::load_from_reader(&mut SliceReader::new(&indexed_bytes))?;
+
+        let mut unindexed_bytes = Vec::new();
+        indexed_info.export_as_keyed_shard(
+            &mut SliceReader::new(&indexed_bytes),
+            &mut unindexed_bytes,
+            HMACKey::default(),
+            Duration::from_secs(3600),
+            true,
+            true,
+            false,
+        )?;
+        let unindexed_info = MDBShardInfo::load_from_reader(&mut SliceReader::new(&unindexed_bytes))?;
+
+        let mut from_indexed = indexed_info.read_all_truncated_hashes(&mut SliceReader::new(&indexed_bytes))?;
+        let mut from_unindexed = unindexed_info.read_all_truncated_hashes(&mut SliceReader::new(&unindexed_bytes))?;
+
+        assert_eq!(from_indexed.len(), 660);
+        assert_eq!(from_unindexed.len(), 660);
+        from_indexed.sort();
+        from_unindexed.sort();
+        assert_eq!(from_indexed, from_unindexed);
+        Ok(())
+    }
+
+    #[test]
+    fn test_large_shard_radix_sort_uniform_and_skewed() -> Result<()> {
+        // 20,000 uniformly distributed random chunk hashes exercises the 16-bit MSB radix sort path.
+        let uniform_shard = gen_random_shard(99, &[10_000, 10_000], &[2, 3], false, false)?;
+        verify_metadata_shard(&uniform_shard)?;
+
+        // 20,000 low-entropy keys sharing top 16 bits exercises the single-bucket fallback path.
+        let skewed_chunks: Vec<XorbChunkSequenceEntry> = (0..20_000u64)
+            .map(|i| {
+                let h = MerkleHash::from([i, 0, 0, 0]);
+                XorbChunkSequenceEntry::new(h, 64u32, (i as u32) * 64)
+            })
+            .collect();
+        let mut skewed_shard = MDBInMemoryShard::default();
+        skewed_shard.add_xorb_block(MDBXorbInfo {
+            metadata: XorbChunkSequenceHeader::new(rng_hash(123), skewed_chunks.len(), 64 * 20_000),
+            chunks: skewed_chunks,
+        })?;
+        verify_metadata_shard(&skewed_shard)?;
         Ok(())
     }
 }

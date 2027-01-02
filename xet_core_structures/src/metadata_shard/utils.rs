@@ -1,30 +1,27 @@
 use std::ffi::OsStr;
 use std::ops::Deref;
 use std::path::Path;
-use std::sync::LazyLock;
 use std::time::Duration;
 
-use regex::Regex;
 use uuid::Uuid;
 
 use crate::merklehash::MerkleHash;
 
-static MERKLE_DB_FILE_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?P<hash>[0-9a-fA-F]{64})\.mdb$").unwrap());
+const SHARD_FILENAME_LEN: usize = 64 + ".mdb".len();
 
 /// Parses a shard filename.  If the filename matches the shard filename pattern,
-/// then Some(hash) is returned, where hash is the XORB hash of the merkledb file.  
+/// then Some(hash) is returned, where hash is the XORB hash of the merkledb file.
 /// If the filename does not match, None is returned.
 #[inline]
 pub fn parse_shard_filename<P: AsRef<Path>>(path: P) -> Option<MerkleHash> {
     let path: &Path = path.as_ref();
-    let filename = path.file_name()?;
+    let filename = path.file_name()?.to_str()?;
 
-    let filename = filename.to_str().unwrap_or_default();
+    if filename.len() != SHARD_FILENAME_LEN || !filename.ends_with(".mdb") {
+        return None;
+    }
 
-    MERKLE_DB_FILE_PATTERN
-        .captures(filename)
-        .map(|capture| MerkleHash::from_hex(capture.name("hash").unwrap().as_str()).unwrap())
+    MerkleHash::from_hex(&filename[..64]).ok()
 }
 
 #[inline]
@@ -67,9 +64,24 @@ mod tests {
     #[test]
     fn test_regex() {
         let mh = rng_hash(0);
+        let hex_lower = mh.hex();
+        let hex_upper = hex_lower.to_uppercase();
+        let hex_mixed: String = hex_lower
+            .chars()
+            .enumerate()
+            .map(|(i, c)| if i % 2 == 0 { c.to_ascii_uppercase() } else { c })
+            .collect();
 
-        assert!(parse_shard_filename(format!("/Users/me/temp/{}.mdb", mh.hex())).is_some());
-        assert!(parse_shard_filename(format!("{}.mdb", mh.hex())).is_some());
-        assert!(parse_shard_filename(format!("other_{}.mdb", mh.hex())).is_none());
+        assert_eq!(parse_shard_filename(format!("/Users/me/temp/{hex_lower}.mdb")), Some(mh));
+        assert_eq!(parse_shard_filename(format!("{hex_lower}.mdb")), Some(mh));
+        assert_eq!(parse_shard_filename(format!("{hex_upper}.mdb")), Some(mh));
+        assert_eq!(parse_shard_filename(format!("{hex_mixed}.mdb")), Some(mh));
+
+        assert_eq!(parse_shard_filename(format!("other_{hex_lower}.mdb")), None);
+        assert_eq!(parse_shard_filename(format!("{}.mdb", &hex_lower[..63])), None);
+        assert_eq!(parse_shard_filename(format!("{hex_lower}0.mdb")), None);
+        assert_eq!(parse_shard_filename(format!("{}g.mdb", &hex_lower[..63])), None);
+        assert_eq!(parse_shard_filename(format!("{hex_lower}.mdb_temp")), None);
+        assert_eq!(parse_shard_filename(""), None);
     }
 }
